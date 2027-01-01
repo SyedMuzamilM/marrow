@@ -1,0 +1,791 @@
+// Apple Silicon Metal GPU + Apple Accelerate AMX native backend for Marrow.
+// Uses MTLResourceStorageModeShared persistent reusable buffer pool for zero-fragmentation
+// Apple Silicon unified memory execution + tiled shared-memory Metal compute shaders!
+#if !__has_feature(objc_arc)
+#error "marrow_metal.m requires -fobjc-arc"
+#endif
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <Accelerate/Accelerate.h>
+#include <math.h>
+#include <pthread.h>
+#include <string.h>
+#include "marrow_native.h"
+
+// Embedded Metal Shading Language (MSL) compute kernels compiled once per process.
+static NSString *const kMarrowMetalSource = @R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct GemmParams {
+    uint M;
+    uint N;
+    uint K;
+    uint trans_a;
+    uint trans_b;
+    float beta;
+    uint has_bias;
+    uint act; // 0=None, 1=Relu, 2=Gelu, 3=Silu, 4=Tanh
+};
+
+// 16x16 threadgroup shared-memory tiled SGEMM with fused epilogue (bias + ReLU/GELU/SiLU/Tanh)
+// Single kernel dispatch — zero intermediate global memory traffic and zero barrier hazard!
+kernel void marrow_sgemm_tiled(
+    device const float* A [[buffer(0)]],
+    device const float* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    constant GemmParams& p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]])
+{
+    constexpr uint TILE = 16;
+    threadgroup float As[TILE][TILE];
+    threadgroup float Bs[TILE][TILE];
+
+    uint row = tg_id.y * TILE + tid.y;
+    uint col = tg_id.x * TILE + tid.x;
+    float acc = 0.0f;
+
+    uint num_tiles = (p.K + TILE - 1) / TILE;
+    for (uint t = 0; t < num_tiles; ++t) {
+        uint k_a = t * TILE + tid.x;
+        uint k_b = t * TILE + tid.y;
+
+        if (row < p.M && k_a < p.K) {
+            As[tid.y][tid.x] = p.trans_a ? A[k_a * p.M + row] : A[row * p.K + k_a];
+        } else {
+            As[tid.y][tid.x] = 0.0f;
+        }
+
+        if (k_b < p.K && col < p.N) {
+            Bs[tid.y][tid.x] = p.trans_b ? B[col * p.K + k_b] : B[k_b * p.N + col];
+        } else {
+            Bs[tid.y][tid.x] = 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint k = 0; k < TILE; ++k) {
+            acc = fma(As[tid.y][k], Bs[k][tid.x], acc);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row < p.M && col < p.N) {
+        uint idx = row * p.N + col;
+        float v = (p.beta == 0.0f) ? acc : (p.beta * C[idx] + acc);
+        if (p.has_bias) {
+            v += bias[col];
+        }
+        if (p.act == 1) {
+            v = v > 0.0f ? v : 0.0f;
+        } else if (p.act == 2) {
+            float inner = clamp(0.7978845608f * (v + 0.044715f * v * v * v), -10.0f, 10.0f);
+            v = 0.5f * v * (1.0f + tanh(inner));
+        } else if (p.act == 3) {
+            v = v / (1.0f + exp(clamp(-v, -80.0f, 80.0f)));
+        } else if (p.act == 4) {
+            v = tanh(clamp(v, -10.0f, 10.0f));
+        }
+        C[idx] = v;
+    }
+}
+
+struct BiasActParams {
+    uint M;
+    uint N;
+    uint has_bias;
+    uint act; // 0=None, 1=Relu, 2=Gelu, 3=Silu, 4=Tanh
+};
+
+kernel void marrow_bias_act_inplace(
+    device float* C [[buffer(0)]],
+    device const float* bias [[buffer(1)]],
+    constant BiasActParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.M * p.N;
+    if (gid >= total) return;
+    float v = C[gid];
+    if (p.has_bias) {
+        v += bias[gid % p.N];
+    }
+    if (p.act == 1) {
+        v = v > 0.0f ? v : 0.0f;
+    } else if (p.act == 2) {
+        float inner = clamp(0.7978845608f * (v + 0.044715f * v * v * v), -10.0f, 10.0f);
+        v = 0.5f * v * (1.0f + tanh(inner));
+    } else if (p.act == 3) {
+        v = v / (1.0f + exp(clamp(-v, -80.0f, 80.0f)));
+    } else if (p.act == 4) {
+        v = tanh(clamp(v, -10.0f, 10.0f));
+    }
+    C[gid] = v;
+}
+
+struct RmsParams {
+    uint rows;
+    uint cols;
+    float eps;
+};
+
+kernel void marrow_rmsnorm_fwd(
+    device const float* X [[buffer(0)]],
+    device const float* gamma [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    device float* rstd [[buffer(3)]],
+    constant RmsParams& p [[buffer(4)]],
+    uint row [[thread_position_in_grid]])
+{
+    if (row >= p.rows) return;
+    uint off = row * p.cols;
+    float ss = 0.0f;
+    for (uint c = 0; c < p.cols; ++c) {
+        float v = X[off + c];
+        ss = fma(v, v, ss);
+    }
+    float inv = rsqrt(ss / float(p.cols) + p.eps);
+    rstd[row] = inv;
+    for (uint c = 0; c < p.cols; ++c) {
+        out[off + c] = X[off + c] * inv * gamma[c];
+    }
+}
+
+struct FlashParams {
+    uint batch_heads;
+    uint seq_len;
+    uint head_dim;
+    uint causal;
+    float scale;
+};
+
+// Metal GPU Online-Softmax FlashAttention-2: O(T) VRAM, zero [B*H, T, T] matrix allocation!
+kernel void marrow_flash_attn_fwd(
+    device const float* Q [[buffer(0)]],
+    device const float* K [[buffer(1)]],
+    device const float* V [[buffer(2)]],
+    device float* O [[buffer(3)]],
+    device float* LSE [[buffer(4)]],
+    constant FlashParams& p [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint qi = gid.x;
+    uint bh = gid.y;
+    if (qi >= p.seq_len || bh >= p.batch_heads) return;
+
+    uint base = bh * p.seq_len * p.head_dim;
+    uint q_off = base + qi * p.head_dim;
+    uint o_off = q_off;
+
+    for (uint d = 0; d < p.head_dim; ++d) {
+        O[o_off + d] = 0.0f;
+    }
+
+    float m_i = -1.0e30f;
+    float l_i = 0.0f;
+    uint k_end = p.causal ? (qi + 1) : p.seq_len;
+
+    for (uint kj = 0; kj < k_end; ++kj) {
+        uint k_off = base + kj * p.head_dim;
+        float score = 0.0f;
+        for (uint d = 0; d < p.head_dim; ++d) {
+            score = fma(Q[q_off + d], K[k_off + d], score);
+        }
+        score *= p.scale;
+        float m_new = max(m_i, score);
+        float alpha = exp(m_i - m_new);
+        float prob = exp(score - m_new);
+
+        if (l_i > 0.0f) {
+            for (uint d = 0; d < p.head_dim; ++d) {
+                O[o_off + d] = fma(prob, V[k_off + d], O[o_off + d] * alpha);
+            }
+        } else {
+            for (uint d = 0; d < p.head_dim; ++d) {
+                O[o_off + d] = prob * V[k_off + d];
+            }
+        }
+        l_i = l_i * alpha + prob;
+        m_i = m_new;
+    }
+
+    float inv_l = l_i > 0.0f ? (1.0f / l_i) : 0.0f;
+    for (uint d = 0; d < p.head_dim; ++d) {
+        O[o_off + d] *= inv_l;
+    }
+    LSE[bh * p.seq_len + qi] = m_i + log(l_i);
+}
+
+struct AdamWParams {
+    uint n;
+    float lr;
+    float beta1;
+    float beta2;
+    float eps;
+    float wd;
+    float inv_bc1;
+    float inv_bc2;
+};
+
+kernel void marrow_adamw_step(
+    device float* param [[buffer(0)]],
+    device const float* grad [[buffer(1)]],
+    device float* m [[buffer(2)]],
+    device float* v [[buffer(3)]],
+    constant AdamWParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n) return;
+    float g = grad[gid];
+    float mi = p.beta1 * m[gid] + (1.0f - p.beta1) * g;
+    float vi = p.beta2 * v[gid] + (1.0f - p.beta2) * g * g;
+    m[gid] = mi;
+    v[gid] = vi;
+    float m_hat = mi * p.inv_bc1;
+    float v_hat = vi * p.inv_bc2;
+    param[gid] = param[gid] * (1.0f - p.lr * p.wd) - p.lr * m_hat / (sqrt(v_hat) + p.eps);
+}
+
+struct LionParams {
+    uint n;
+    float lr;
+    float beta1;
+    float beta2;
+    float wd;
+};
+
+kernel void marrow_lion_step(
+    device float* param [[buffer(0)]],
+    device const float* grad [[buffer(1)]],
+    device float* m [[buffer(2)]],
+    constant LionParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n) return;
+    float g = grad[gid];
+    float mi = m[gid];
+    float interp = p.beta1 * mi + (1.0f - p.beta1) * g;
+    float sgn = interp > 0.0f ? 1.0f : (interp < 0.0f ? -1.0f : 0.0f);
+    param[gid] = param[gid] * (1.0f - p.lr * p.wd) - p.lr * sgn;
+    m[gid] = p.beta2 * mi + (1.0f - p.beta2) * g;
+}
+)MSL";
+
+// Persistent singleton Metal context + reusable unified-memory scratch buffer pool (5 slots).
+typedef struct {
+    int initialized;
+    int available;
+    id<MTLDevice> device;
+    id<MTLCommandQueue> queue;
+    id<MTLComputePipelineState> pso_sgemm;
+    id<MTLComputePipelineState> pso_bias_act;
+    id<MTLComputePipelineState> pso_rmsnorm;
+    id<MTLComputePipelineState> pso_flash_attn;
+    id<MTLComputePipelineState> pso_adamw;
+    id<MTLComputePipelineState> pso_lion;
+    // Reusable MTLResourceStorageModeShared pool (avoids per-op Metal allocations & fragmentation!)
+    id<MTLBuffer> pool[5];
+    size_t pool_cap[5];
+} MarrowMetalCtx;
+
+static MarrowMetalCtx g_mtl;
+static pthread_mutex_t g_mtl_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int marrow_mtl_init_locked(void) {
+    if (g_mtl.initialized) return g_mtl.available;
+    g_mtl.initialized = 1;
+    g_mtl.available = 0;
+
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return 0;
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        if (!q) return 0;
+
+        NSError *err = nil;
+        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+        id<MTLLibrary> lib = [dev newLibraryWithSource:kMarrowMetalSource options:opts error:&err];
+        if (!lib) return 0;
+
+        id<MTLFunction> f_sgemm = [lib newFunctionWithName:@"marrow_sgemm_tiled"];
+        id<MTLFunction> f_ba    = [lib newFunctionWithName:@"marrow_bias_act_inplace"];
+        id<MTLFunction> f_rms   = [lib newFunctionWithName:@"marrow_rmsnorm_fwd"];
+        id<MTLFunction> f_fa    = [lib newFunctionWithName:@"marrow_flash_attn_fwd"];
+        id<MTLFunction> f_adamw = [lib newFunctionWithName:@"marrow_adamw_step"];
+        id<MTLFunction> f_lion  = [lib newFunctionWithName:@"marrow_lion_step"];
+        if (!f_sgemm || !f_ba || !f_rms || !f_fa || !f_adamw || !f_lion) return 0;
+
+        g_mtl.pso_sgemm      = [dev newComputePipelineStateWithFunction:f_sgemm error:&err];
+        g_mtl.pso_bias_act   = [dev newComputePipelineStateWithFunction:f_ba error:&err];
+        g_mtl.pso_rmsnorm    = [dev newComputePipelineStateWithFunction:f_rms error:&err];
+        g_mtl.pso_flash_attn = [dev newComputePipelineStateWithFunction:f_fa error:&err];
+        g_mtl.pso_adamw      = [dev newComputePipelineStateWithFunction:f_adamw error:&err];
+        g_mtl.pso_lion       = [dev newComputePipelineStateWithFunction:f_lion error:&err];
+        if (!g_mtl.pso_sgemm || !g_mtl.pso_bias_act || !g_mtl.pso_rmsnorm ||
+            !g_mtl.pso_flash_attn || !g_mtl.pso_adamw || !g_mtl.pso_lion) {
+            return 0;
+        }
+
+        g_mtl.device = dev;
+        g_mtl.queue = q;
+        g_mtl.available = 1;
+        return 1;
+    }
+}
+
+// Acquire a pooled shared-memory Metal buffer >= `bytes`, growing geometrically only when needed.
+static id<MTLBuffer> marrow_mtl_buf_locked(int slot, size_t bytes) {
+    if (bytes < 64) bytes = 64;
+    if (g_mtl.pool[slot] && g_mtl.pool_cap[slot] >= bytes) {
+        return g_mtl.pool[slot];
+    }
+    size_t alloc_bytes = bytes;
+    // Align to 4096-byte Apple Silicon page boundary
+    alloc_bytes = (alloc_bytes + 4095u) & ~((size_t)4095u);
+    id<MTLBuffer> b = [g_mtl.device newBufferWithLength:alloc_bytes options:MTLResourceStorageModeShared];
+    if (b) {
+        g_mtl.pool[slot] = b;
+        g_mtl.pool_cap[slot] = alloc_bytes;
+    }
+    return b;
+}
+
+int32_t marrow_native_probe_metal(void) {
+    pthread_mutex_lock(&g_mtl_lock);
+    int ok = marrow_mtl_init_locked();
+    pthread_mutex_unlock(&g_mtl_lock);
+    return ok ? 1 : 0;
+}
+
+int32_t marrow_native_probe_cuda(void) {
+    return 0; // CUDA is not available on macOS arm64
+}
+
+int32_t marrow_native_probe_accel(void) {
+    return 1; // Apple Accelerate AMX is always available on macOS
+}
+
+uint64_t marrow_native_device_name(int32_t backend, uint8_t *buf, uint64_t cap) {
+    if (!buf || cap == 0) return 0;
+    const char *name = "Pure Blood SIMD";
+    char tmp[128];
+    if (backend == 1) {
+        pthread_mutex_lock(&g_mtl_lock);
+        if (marrow_mtl_init_locked()) {
+            const char *mtl_name = [[g_mtl.device name] UTF8String];
+            if (mtl_name) {
+                snprintf(tmp, sizeof(tmp), "Metal GPU (%s)", mtl_name);
+                name = tmp;
+            } else {
+                name = "Metal GPU";
+            }
+        }
+        pthread_mutex_unlock(&g_mtl_lock);
+    } else if (backend == 2) {
+        name = "Apple Accelerate AMX (CBLAS)";
+    } else if (backend == 3) {
+        name = "CUDA (unavailable on macOS)";
+    }
+    size_t len = strlen(name);
+    if (len >= cap) len = (size_t)cap - 1;
+    memcpy(buf, name, len);
+    buf[len] = 0;
+    return (uint64_t)len;
+}
+
+uint64_t marrow_native_gpu_allocated_bytes(int32_t backend) {
+    if (backend != 1) return 0;
+    pthread_mutex_lock(&g_mtl_lock);
+    uint64_t bytes = 0;
+    if (marrow_mtl_init_locked()) {
+        bytes = (uint64_t)[g_mtl.device currentAllocatedSize];
+    }
+    pthread_mutex_unlock(&g_mtl_lock);
+    return bytes;
+}
+
+uint64_t marrow_native_gpu_working_set_bytes(int32_t backend) {
+    if (backend != 1) return 0;
+    pthread_mutex_lock(&g_mtl_lock);
+    uint64_t bytes = 0;
+    if (marrow_mtl_init_locked()) {
+        bytes = (uint64_t)[g_mtl.device recommendedMaxWorkingSetSize];
+    }
+    pthread_mutex_unlock(&g_mtl_lock);
+    return bytes;
+}
+
+int32_t marrow_native_accel_sgemm(
+    uint64_t m, uint64_t n, uint64_t k,
+    const float *a, const float *b, float *c,
+    int32_t trans_a, int32_t trans_b, float beta)
+{
+    if (m == 0 || n == 0 || k == 0) {
+        if (beta == 0.0f && c) memset(c, 0, (size_t)(m * n) * sizeof(float));
+        return 0;
+    }
+    enum CBLAS_TRANSPOSE ta = trans_a ? CblasTrans : CblasNoTrans;
+    enum CBLAS_TRANSPOSE tb = trans_b ? CblasTrans : CblasNoTrans;
+    int lda = trans_a ? (int)m : (int)k;
+    int ldb = trans_b ? (int)k : (int)n;
+    int ldc = (int)n;
+    cblas_sgemm(CblasRowMajor, ta, tb, (int)m, (int)n, (int)k,
+                1.0f, a, lda, b, ldb, beta, c, ldc);
+    return 0;
+}
+
+typedef struct {
+    uint32_t M, N, K, trans_a, trans_b;
+    float beta;
+    uint32_t has_bias, act;
+} HostGemmParams;
+
+typedef struct {
+    uint32_t M, N, has_bias, act;
+} HostBiasActParams;
+
+typedef struct {
+    uint32_t rows, cols;
+    float eps;
+} HostRmsParams;
+
+typedef struct {
+    uint32_t batch_heads, seq_len, head_dim, causal;
+    float scale;
+} HostFlashParams;
+
+typedef struct {
+    uint32_t n;
+    float lr, beta1, beta2, eps, wd, inv_bc1, inv_bc2;
+} HostAdamWParams;
+
+typedef struct {
+    uint32_t n;
+    float lr, beta1, beta2, wd;
+} HostLionParams;
+
+int32_t marrow_native_gpu_sgemm(
+    int32_t backend,
+    uint64_t m, uint64_t n, uint64_t k,
+    const float *a, const float *b, float *c,
+    int32_t trans_a, int32_t trans_b, float beta)
+{
+    if (backend != 1) return -1;
+    if (m == 0 || n == 0 || k == 0) return 0;
+
+    pthread_mutex_lock(&g_mtl_lock);
+    if (!marrow_mtl_init_locked()) {
+        pthread_mutex_unlock(&g_mtl_lock);
+        return -1;
+    }
+
+    @autoreleasepool {
+        size_t bytes_a = (size_t)(m * k) * sizeof(float);
+        size_t bytes_b = (size_t)(k * n) * sizeof(float);
+        size_t bytes_c = (size_t)(m * n) * sizeof(float);
+        id<MTLBuffer> ba = marrow_mtl_buf_locked(0, bytes_a);
+        id<MTLBuffer> bb = marrow_mtl_buf_locked(1, bytes_b);
+        id<MTLBuffer> bc = marrow_mtl_buf_locked(2, bytes_c);
+        id<MTLBuffer> bbias = marrow_mtl_buf_locked(3, 64u);
+        if (!ba || !bb || !bc || !bbias) {
+            pthread_mutex_unlock(&g_mtl_lock);
+            return -2;
+        }
+
+        memcpy([ba contents], a, bytes_a);
+        memcpy([bb contents], b, bytes_b);
+        if (beta != 0.0f) memcpy([bc contents], c, bytes_c);
+
+        HostGemmParams gp = { (uint32_t)m, (uint32_t)n, (uint32_t)k, (uint32_t)trans_a, (uint32_t)trans_b, beta, 0u, 0u };
+
+        id<MTLCommandBuffer> cb = [g_mtl.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:g_mtl.pso_sgemm];
+        [enc setBuffer:ba offset:0 atIndex:0];
+        [enc setBuffer:bb offset:0 atIndex:1];
+        [enc setBuffer:bc offset:0 atIndex:2];
+        [enc setBuffer:bbias offset:0 atIndex:3];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+
+        MTLSize tg = MTLSizeMake(16, 16, 1);
+        MTLSize grid = MTLSizeMake((NSUInteger)((n + 15) / 16), (NSUInteger)((m + 15) / 16), 1);
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        memcpy(c, [bc contents], bytes_c);
+    }
+
+    pthread_mutex_unlock(&g_mtl_lock);
+    return 0;
+}
+
+int32_t marrow_native_gpu_fused_linear_bias_act(
+    int32_t backend,
+    uint64_t m, uint64_t n, uint64_t k,
+    const float *x, const float *w, const float *bias,
+    int32_t has_bias, int32_t trans_b, int32_t act,
+    float *out)
+{
+    if (backend != 1) return -1;
+    if (m == 0 || n == 0 || k == 0) return 0;
+
+    pthread_mutex_lock(&g_mtl_lock);
+    if (!marrow_mtl_init_locked()) {
+        pthread_mutex_unlock(&g_mtl_lock);
+        return -1;
+    }
+
+    // Batched in ONE single MTLCommandBuffer: SGEMM + Fused Bias+Activation!
+    @autoreleasepool {
+        size_t bytes_x = (size_t)(m * k) * sizeof(float);
+        size_t bytes_w = (size_t)(k * n) * sizeof(float);
+        size_t bytes_o = (size_t)(m * n) * sizeof(float);
+        size_t bytes_b = has_bias ? (size_t)n * sizeof(float) : 64u;
+        id<MTLBuffer> bx = marrow_mtl_buf_locked(0, bytes_x);
+        id<MTLBuffer> bw = marrow_mtl_buf_locked(1, bytes_w);
+        id<MTLBuffer> bo = marrow_mtl_buf_locked(2, bytes_o);
+        id<MTLBuffer> bb = marrow_mtl_buf_locked(3, bytes_b);
+        if (!bx || !bw || !bo || !bb) {
+            pthread_mutex_unlock(&g_mtl_lock);
+            return -2;
+        }
+
+        memcpy([bx contents], x, bytes_x);
+        memcpy([bw contents], w, bytes_w);
+        if (has_bias && bias) memcpy([bb contents], bias, (size_t)n * sizeof(float));
+
+        HostGemmParams gp = { (uint32_t)m, (uint32_t)n, (uint32_t)k, 0u, (uint32_t)trans_b, 0.0f, (uint32_t)has_bias, (uint32_t)act };
+
+        id<MTLCommandBuffer> cb = [g_mtl.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        // Single fused kernel dispatch: Tiled SGEMM + Bias + Activation epilogue!
+        [enc setComputePipelineState:g_mtl.pso_sgemm];
+        [enc setBuffer:bx offset:0 atIndex:0];
+        [enc setBuffer:bw offset:0 atIndex:1];
+        [enc setBuffer:bo offset:0 atIndex:2];
+        [enc setBuffer:bb offset:0 atIndex:3];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((n + 15) / 16), (NSUInteger)((m + 15) / 16), 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        memcpy(out, [bo contents], bytes_o);
+    }
+
+    pthread_mutex_unlock(&g_mtl_lock);
+    return 0;
+}
+
+int32_t marrow_native_gpu_rmsnorm_fwd(
+    int32_t backend,
+    uint64_t rows, uint64_t cols, float eps,
+    const float *x, const float *gamma,
+    float *out, float *rstd)
+{
+    if (backend != 1) return -1;
+    if (rows == 0 || cols == 0) return 0;
+
+    pthread_mutex_lock(&g_mtl_lock);
+    if (!marrow_mtl_init_locked()) {
+        pthread_mutex_unlock(&g_mtl_lock);
+        return -1;
+    }
+
+    @autoreleasepool {
+        size_t bytes_x = (size_t)(rows * cols) * sizeof(float);
+        size_t bytes_g = (size_t)cols * sizeof(float);
+        size_t bytes_r = (size_t)rows * sizeof(float);
+        id<MTLBuffer> bx = marrow_mtl_buf_locked(0, bytes_x);
+        id<MTLBuffer> bg = marrow_mtl_buf_locked(1, bytes_g);
+        id<MTLBuffer> bo = marrow_mtl_buf_locked(2, bytes_x);
+        id<MTLBuffer> br = marrow_mtl_buf_locked(3, bytes_r);
+        memcpy([bx contents], x, bytes_x);
+        memcpy([bg contents], gamma, bytes_g);
+
+        HostRmsParams rp = { (uint32_t)rows, (uint32_t)cols, eps };
+        id<MTLCommandBuffer> cb = [g_mtl.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:g_mtl.pso_rmsnorm];
+        [enc setBuffer:bx offset:0 atIndex:0];
+        [enc setBuffer:bg offset:0 atIndex:1];
+        [enc setBuffer:bo offset:0 atIndex:2];
+        [enc setBuffer:br offset:0 atIndex:3];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+        NSUInteger tgs = rows < 64 ? (NSUInteger)rows : 64;
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgs, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        memcpy(out, [bo contents], bytes_x);
+        memcpy(rstd, [br contents], bytes_r);
+    }
+
+    pthread_mutex_unlock(&g_mtl_lock);
+    return 0;
+}
+
+int32_t marrow_native_gpu_flash_attn_fwd(
+    int32_t backend,
+    uint64_t batch_heads, uint64_t seq_len, uint64_t head_dim,
+    int32_t causal,
+    const float *q, const float *k, const float *v,
+    float *out, float *lse)
+{
+    if (backend != 1) return -1;
+    if (batch_heads == 0 || seq_len == 0 || head_dim == 0) return 0;
+
+    pthread_mutex_lock(&g_mtl_lock);
+    if (!marrow_mtl_init_locked()) {
+        pthread_mutex_unlock(&g_mtl_lock);
+        return -1;
+    }
+
+    @autoreleasepool {
+        size_t bytes_qkv = (size_t)(batch_heads * seq_len * head_dim) * sizeof(float);
+        size_t bytes_lse = (size_t)(batch_heads * seq_len) * sizeof(float);
+        id<MTLBuffer> bq = marrow_mtl_buf_locked(0, bytes_qkv);
+        id<MTLBuffer> bk = marrow_mtl_buf_locked(1, bytes_qkv);
+        id<MTLBuffer> bv = marrow_mtl_buf_locked(2, bytes_qkv);
+        id<MTLBuffer> bo = marrow_mtl_buf_locked(3, bytes_qkv);
+        id<MTLBuffer> bl = marrow_mtl_buf_locked(4, bytes_lse);
+
+        memcpy([bq contents], q, bytes_qkv);
+        memcpy([bk contents], k, bytes_qkv);
+        memcpy([bv contents], v, bytes_qkv);
+
+        HostFlashParams fp = {
+            (uint32_t)batch_heads, (uint32_t)seq_len, (uint32_t)head_dim,
+            (uint32_t)causal, 1.0f / sqrtf((float)head_dim)
+        };
+        id<MTLCommandBuffer> cb = [g_mtl.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:g_mtl.pso_flash_attn];
+        [enc setBuffer:bq offset:0 atIndex:0];
+        [enc setBuffer:bk offset:0 atIndex:1];
+        [enc setBuffer:bv offset:0 atIndex:2];
+        [enc setBuffer:bo offset:0 atIndex:3];
+        [enc setBuffer:bl offset:0 atIndex:4];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:5];
+
+        NSUInteger tx = seq_len < 32 ? (NSUInteger)seq_len : 32;
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)seq_len, (NSUInteger)batch_heads, 1)
+       threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        memcpy(out, [bo contents], bytes_qkv);
+        memcpy(lse, [bl contents], bytes_lse);
+    }
+
+    pthread_mutex_unlock(&g_mtl_lock);
+    return 0;
+}
+
+int32_t marrow_native_gpu_adamw_step(
+    int32_t backend,
+    uint64_t n,
+    float *param, const float *grad, float *m_buf, float *v_buf,
+    float lr, float beta1, float beta2, float eps,
+    float weight_decay, float bc1, float bc2)
+{
+    if (backend != 1) return -1;
+    if (n == 0) return 0;
+
+    pthread_mutex_lock(&g_mtl_lock);
+    if (!marrow_mtl_init_locked()) {
+        pthread_mutex_unlock(&g_mtl_lock);
+        return -1;
+    }
+
+    @autoreleasepool {
+        size_t bytes = (size_t)n * sizeof(float);
+        id<MTLBuffer> bp = marrow_mtl_buf_locked(0, bytes);
+        id<MTLBuffer> bg = marrow_mtl_buf_locked(1, bytes);
+        id<MTLBuffer> bm = marrow_mtl_buf_locked(2, bytes);
+        id<MTLBuffer> bv = marrow_mtl_buf_locked(3, bytes);
+        memcpy([bp contents], param, bytes);
+        memcpy([bg contents], grad, bytes);
+        memcpy([bm contents], m_buf, bytes);
+        memcpy([bv contents], v_buf, bytes);
+
+        HostAdamWParams ap = { (uint32_t)n, lr, beta1, beta2, eps, weight_decay, 1.0f / bc1, 1.0f / bc2 };
+        id<MTLCommandBuffer> cb = [g_mtl.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:g_mtl.pso_adamw];
+        [enc setBuffer:bp offset:0 atIndex:0];
+        [enc setBuffer:bg offset:0 atIndex:1];
+        [enc setBuffer:bm offset:0 atIndex:2];
+        [enc setBuffer:bv offset:0 atIndex:3];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+        NSUInteger tgs = n < 256 ? (NSUInteger)n : 256;
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgs, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        memcpy(param, [bp contents], bytes);
+        memcpy(m_buf, [bm contents], bytes);
+        memcpy(v_buf, [bv contents], bytes);
+    }
+
+    pthread_mutex_unlock(&g_mtl_lock);
+    return 0;
+}
+
+int32_t marrow_native_gpu_lion_step(
+    int32_t backend,
+    uint64_t n,
+    float *param, const float *grad, float *m_buf,
+    float lr, float beta1, float beta2, float weight_decay)
+{
+    if (backend != 1) return -1;
+    if (n == 0) return 0;
+
+    pthread_mutex_lock(&g_mtl_lock);
+    if (!marrow_mtl_init_locked()) {
+        pthread_mutex_unlock(&g_mtl_lock);
+        return -1;
+    }
+
+    @autoreleasepool {
+        size_t bytes = (size_t)n * sizeof(float);
+        id<MTLBuffer> bp = marrow_mtl_buf_locked(0, bytes);
+        id<MTLBuffer> bg = marrow_mtl_buf_locked(1, bytes);
+        id<MTLBuffer> bm = marrow_mtl_buf_locked(2, bytes);
+        memcpy([bp contents], param, bytes);
+        memcpy([bg contents], grad, bytes);
+        memcpy([bm contents], m_buf, bytes);
+
+        HostLionParams lp = { (uint32_t)n, lr, beta1, beta2, weight_decay };
+        id<MTLCommandBuffer> cb = [g_mtl.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:g_mtl.pso_lion];
+        [enc setBuffer:bp offset:0 atIndex:0];
+        [enc setBuffer:bg offset:0 atIndex:1];
+        [enc setBuffer:bm offset:0 atIndex:2];
+        [enc setBytes:&lp length:sizeof(lp) atIndex:3];
+        NSUInteger tgs = n < 256 ? (NSUInteger)n : 256;
+        [enc dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgs, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        memcpy(param, [bp contents], bytes);
+        memcpy(m_buf, [bm contents], bytes);
+    }
+
+    pthread_mutex_unlock(&g_mtl_lock);
+    return 0;
+}

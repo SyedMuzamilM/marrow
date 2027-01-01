@@ -1,0 +1,758 @@
+/// MarrowGPT: Complete, modern decoder-only Transformer Language Model in Blood 0.0.30!
+///
+/// Modern LLaMA/Mistral-grade architecture:
+/// - Pre-RMSNorm (`Compute.fused_rmsnorm_fwd/bwd`)
+/// - Rotary Positional Embeddings (RoPE) applied in-place
+/// - Causal FlashAttention-2 (`Compute.fused_flash_attn_fwd/bwd`) — O(T) memory instead of O(T^2)!
+/// - SwiGLU Feed-Forward Networks (`SiLU(x @ W_gate^T) * (x @ W_up^T)`)
+/// - Weight-tied or untied LM head + Fused Softmax Cross-Entropy (zero `[T, V]` probs buffer!)
+/// - Full reverse-mode backpropagation through every single parameter!
+/// - Post-training Q8_0 / Q4_0 quantized inference (`QuantizedGPT`) for 3.5x-6.4x smaller deployment!
+namespace marrow_nn
+
+/// Hyperparameters for MarrowGPT.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct GptConfig {
+    pub vocab_size: u64
+    pub max_seq: u64
+    pub n_layers: u64
+    pub n_heads: u64
+    pub d_model: u64
+    pub d_ff: u64
+}
+
+pub fn GptConfig.head_dim(c: GptConfig) -> u64 {
+    c.d_model / c.n_heads
+}
+
+/// Deterministic character/byte tokenizer built from a training corpus.
+pub struct CharTokenizer {
+    pub vocab: Vec<u8>
+    pub byte_to_id: Vec<u32>
+}
+
+pub fn CharTokenizer.from_text(text: str) -> CharTokenizer {
+    let seen = Vec.filled<bool>(256u64, false)
+    let bytes: [u8] = text
+    for i in 0u64..bytes.len() {
+        seen[bytes[i].to_u64()] = true
+    }
+    let vocab: Vec<u8> = []
+    let byte_to_id = Vec.filled<u32>(256u64, 0u32)
+    for b in 0u64..256u64 {
+        if seen[b] {
+            byte_to_id[b] = vocab.len().to_u32()
+            vocab.push(b.to_u8())
+        }
+    }
+    if vocab.len() == 0u64 {
+        vocab.push(32u8)
+    }
+    CharTokenizer { vocab: move vocab, byte_to_id: move byte_to_id }
+}
+
+pub fn CharTokenizer.vocab_size(tok: CharTokenizer) -> u64 {
+    tok.vocab.len()
+}
+
+pub fn CharTokenizer.encode(tok: CharTokenizer, text: str) -> Vec<u32> {
+    let bytes: [u8] = text
+    let ids: Vec<u32> = Vec.with_capacity<u32>(bytes.len())
+    for i in 0u64..bytes.len() {
+        ids.push(tok.byte_to_id[bytes[i].to_u64()])
+    }
+    ids
+}
+
+pub fn CharTokenizer.decode(tok: CharTokenizer, ids: [u32]) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(ids.len())
+    for i in 0u64..ids.len() {
+        let idx = ids[i].to_u64()
+        if idx < tok.vocab.len() {
+            out.push(tok.vocab[idx])
+        }
+    }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => "" }
+}
+
+/// Apply Rotary Positional Embeddings (RoPE) in-place to `[n_heads, seq_len, head_dim]`.
+/// When `inverse == true`, applies inverse rotation for exact backward gradients!
+pub fn apply_rope_inplace(
+    mut x: [f32],
+    n_heads: u64,
+    seq_len: u64,
+    head_dim: u64,
+    inverse: bool,
+) {
+    let half = head_dim / 2u64
+    let theta_base: f64 = 10000.0
+    for pos in 0u64..seq_len {
+        let p_f = pos.to_f64()
+        for pair in 0u64..half {
+            let freq = 1.0 / std.f64.pow(theta_base, (2u64 * pair).to_f64() / head_dim.to_f64())
+            let angle = p_f * freq
+            let c = std.f64.cos(angle).to_f32()
+            let s_raw = std.f64.sin(angle).to_f32()
+            let s = if inverse { -s_raw } else { s_raw }
+            for h in 0u64..n_heads {
+                let off = (h * seq_len + pos) * head_dim + pair * 2u64
+                let x0 = x[off]
+                let x1 = x[off + 1u64]
+                x[off] = x0 * c - x1 * s
+                x[off + 1u64] = x0 * s + x1 * c
+            }
+        }
+    }
+}
+
+/// Transpose `[seq_len, n_heads * head_dim]` -> `[n_heads, seq_len, head_dim]`
+priv fn split_heads(src: [f32], mut dst: [f32], seq_len: u64, n_heads: u64, head_dim: u64) {
+    let d_model = n_heads * head_dim
+    for t in 0u64..seq_len {
+        for h in 0u64..n_heads {
+            let s_off = t * d_model + h * head_dim
+            let d_off = (h * seq_len + t) * head_dim
+            for d in 0u64..head_dim {
+                dst[d_off + d] = src[s_off + d]
+            }
+        }
+    }
+}
+
+/// Transpose `[n_heads, seq_len, head_dim]` -> `[seq_len, n_heads * head_dim]`
+priv fn merge_heads(src: [f32], mut dst: [f32], seq_len: u64, n_heads: u64, head_dim: u64) {
+    let d_model = n_heads * head_dim
+    for t in 0u64..seq_len {
+        for h in 0u64..n_heads {
+            let s_off = (h * seq_len + t) * head_dim
+            let d_off = t * d_model + h * head_dim
+            for d in 0u64..head_dim {
+                dst[d_off + d] = src[s_off + d]
+            }
+        }
+    }
+}
+
+/// One Transformer layer with Pre-RMSNorm, RoPE + Causal FlashAttention, and SwiGLU FFN.
+pub struct TransformerBlock {
+    pub norm1: RmsNorm
+    pub wq: Linear
+    pub wk: Linear
+    pub wv: Linear
+    pub wo: Linear
+    pub norm2: RmsNorm
+    pub w_gate: Linear
+    pub w_up: Linear
+    pub w_down: Linear
+    // Per-block saved activation cache for backward (reused across steps — 0 allocs/step!)
+    pub x_in: Vec<f32>
+    pub h1: Vec<f32>
+    pub rstd1: Vec<f32>
+    pub q_heads: Vec<f32>
+    pub k_heads: Vec<f32>
+    pub v_heads: Vec<f32>
+    pub attn_heads: Vec<f32>
+    pub attn_lse: Vec<f32>
+    pub attn_merged: Vec<f32>
+    pub x_mid: Vec<f32>
+    pub h2: Vec<f32>
+    pub rstd2: Vec<f32>
+    pub gate_pre: Vec<f32>
+    pub up_pre: Vec<f32>
+    pub swiglu_out: Vec<f32>
+}
+
+pub fn TransformerBlock.new(cfg: GptConfig, mut rng: std.rand.Rng) -> TransformerBlock {
+    let d = cfg.d_model
+    let ff = cfg.d_ff
+    let td = cfg.max_seq * d
+    let tff = cfg.max_seq * ff
+    TransformerBlock {
+        norm1: RmsNorm.new(d, 1.0e-5f32),
+        wq: Linear.new(d, d, false, mut rng),
+        wk: Linear.new(d, d, false, mut rng),
+        wv: Linear.new(d, d, false, mut rng),
+        wo: Linear.new(d, d, false, mut rng),
+        norm2: RmsNorm.new(d, 1.0e-5f32),
+        w_gate: Linear.new(d, ff, false, mut rng),
+        w_up: Linear.new(d, ff, false, mut rng),
+        w_down: Linear.new(ff, d, false, mut rng),
+        x_in: Vec.filled<f32>(td, 0.0f32),
+        h1: Vec.filled<f32>(td, 0.0f32),
+        rstd1: Vec.filled<f32>(cfg.max_seq, 0.0f32),
+        q_heads: Vec.filled<f32>(td, 0.0f32),
+        k_heads: Vec.filled<f32>(td, 0.0f32),
+        v_heads: Vec.filled<f32>(td, 0.0f32),
+        attn_heads: Vec.filled<f32>(td, 0.0f32),
+        attn_lse: Vec.filled<f32>(cfg.n_heads * cfg.max_seq, 0.0f32),
+        attn_merged: Vec.filled<f32>(td, 0.0f32),
+        x_mid: Vec.filled<f32>(td, 0.0f32),
+        h2: Vec.filled<f32>(td, 0.0f32),
+        rstd2: Vec.filled<f32>(cfg.max_seq, 0.0f32),
+        gate_pre: Vec.filled<f32>(tff, 0.0f32),
+        up_pre: Vec.filled<f32>(tff, 0.0f32),
+        swiglu_out: Vec.filled<f32>(tff, 0.0f32),
+    }
+}
+
+pub fn TransformerBlock.zero_grad(mut blk: TransformerBlock) {
+    blk.norm1.zero_grad()
+    blk.wq.zero_grad()
+    blk.wk.zero_grad()
+    blk.wv.zero_grad()
+    blk.wo.zero_grad()
+    blk.norm2.zero_grad()
+    blk.w_gate.zero_grad()
+    blk.w_up.zero_grad()
+    blk.w_down.zero_grad()
+}
+
+pub fn TransformerBlock.step(mut blk: TransformerBlock, opt: OptimConfig, lr: f32, step_num: u64) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    blk.norm1.step(opt, lr, step_num)?
+    blk.wq.step(opt, lr, step_num)?
+    blk.wk.step(opt, lr, step_num)?
+    blk.wv.step(opt, lr, step_num)?
+    blk.wo.step(opt, lr, step_num)?
+    blk.norm2.step(opt, lr, step_num)?
+    blk.w_gate.step(opt, lr, step_num)?
+    blk.w_up.step(opt, lr, step_num)?
+    blk.w_down.step(opt, lr, step_num)?
+}
+
+pub fn TransformerBlock.numel(blk: TransformerBlock) -> u64 {
+    blk.norm1.gamma.numel() + blk.wq.numel() + blk.wk.numel() + blk.wv.numel() + blk.wo.numel() +
+    blk.norm2.gamma.numel() + blk.w_gate.numel() + blk.w_up.numel() + blk.w_down.numel()
+}
+
+pub fn TransformerBlock.optim_state_bytes(blk: TransformerBlock) -> u64 {
+    blk.norm1.gamma.optim_state_bytes() + blk.wq.optim_state_bytes() + blk.wk.optim_state_bytes() +
+    blk.wv.optim_state_bytes() + blk.wo.optim_state_bytes() + blk.norm2.gamma.optim_state_bytes() +
+    blk.w_gate.optim_state_bytes() + blk.w_up.optim_state_bytes() + blk.w_down.optim_state_bytes()
+}
+
+pub fn TransformerBlock.grad_sq_norm(blk: TransformerBlock) -> f64 {
+    blk.norm1.gamma.grad_sq_norm() + blk.wq.w.grad_sq_norm() + blk.wk.w.grad_sq_norm() +
+    blk.wv.w.grad_sq_norm() + blk.wo.w.grad_sq_norm() + blk.norm2.gamma.grad_sq_norm() +
+    blk.w_gate.w.grad_sq_norm() + blk.w_up.w.grad_sq_norm() + blk.w_down.w.grad_sq_norm()
+}
+
+pub fn TransformerBlock.scale_grad(mut blk: TransformerBlock, s: f32) {
+    blk.norm1.gamma.scale_grad(s)
+    blk.wq.w.scale_grad(s)
+    blk.wk.w.scale_grad(s)
+    blk.wv.w.scale_grad(s)
+    blk.wo.w.scale_grad(s)
+    blk.norm2.gamma.scale_grad(s)
+    blk.w_gate.w.scale_grad(s)
+    blk.w_up.w.scale_grad(s)
+    blk.w_down.w.scale_grad(s)
+}
+
+/// Complete trainable & generative MarrowGPT Transformer!
+pub struct MarrowGPT {
+    pub cfg: GptConfig
+    pub tok_emb: Embedding
+    pub blocks: Vec<TransformerBlock>
+    pub final_norm: RmsNorm
+    pub lm_head: Linear
+    // Shared scratch buffers (reused across all layers & steps — zero allocs/step!)
+    pub x_cur: Vec<f32>
+    pub x_norm: Vec<f32>
+    pub final_rstd: Vec<f32>
+    pub logits: Vec<f32>
+    pub dlogits: Vec<f32>
+    pub tmp_td1: Vec<f32>
+    pub tmp_td2: Vec<f32>
+    pub tmp_td3: Vec<f32>
+    pub tmp_dq: Vec<f32>
+    pub tmp_dk: Vec<f32>
+    pub tmp_dv: Vec<f32>
+    pub tmp_tff1: Vec<f32>
+    pub tmp_tff2: Vec<f32>
+    pub dx_cur: Vec<f32>
+    pub dx_next: Vec<f32>
+}
+
+pub fn MarrowGPT.new(cfg: GptConfig, seed: u64) -> MarrowGPT {
+    let rng = std.rand.seeded(seed)
+    let tok_emb = Embedding.new(cfg.vocab_size, cfg.d_model, mut rng)
+    let blocks: Vec<TransformerBlock> = Vec.with_capacity<TransformerBlock>(cfg.n_layers)
+    for _l in 0u64..cfg.n_layers {
+        blocks.push(TransformerBlock.new(cfg, mut rng))
+    }
+    let final_norm = RmsNorm.new(cfg.d_model, 1.0e-5f32)
+    let lm_head = Linear.new(cfg.d_model, cfg.vocab_size, false, mut rng)
+
+    let td = cfg.max_seq * cfg.d_model
+    let tff = cfg.max_seq * cfg.d_ff
+    let tv = cfg.max_seq * cfg.vocab_size
+
+    MarrowGPT {
+        cfg: cfg,
+        tok_emb: move tok_emb,
+        blocks: move blocks,
+        final_norm: move final_norm,
+        lm_head: move lm_head,
+        x_cur: Vec.filled<f32>(td, 0.0f32),
+        x_norm: Vec.filled<f32>(td, 0.0f32),
+        final_rstd: Vec.filled<f32>(cfg.max_seq, 0.0f32),
+        logits: Vec.filled<f32>(tv, 0.0f32),
+        dlogits: Vec.filled<f32>(tv, 0.0f32),
+        tmp_td1: Vec.filled<f32>(td, 0.0f32),
+        tmp_td2: Vec.filled<f32>(td, 0.0f32),
+        tmp_td3: Vec.filled<f32>(td, 0.0f32),
+        tmp_dq: Vec.filled<f32>(td, 0.0f32),
+        tmp_dk: Vec.filled<f32>(td, 0.0f32),
+        tmp_dv: Vec.filled<f32>(td, 0.0f32),
+        tmp_tff1: Vec.filled<f32>(tff, 0.0f32),
+        tmp_tff2: Vec.filled<f32>(tff, 0.0f32),
+        dx_cur: Vec.filled<f32>(td, 0.0f32),
+        dx_next: Vec.filled<f32>(td, 0.0f32),
+    }
+}
+
+pub fn MarrowGPT.total_params(m: MarrowGPT) -> u64 {
+    let total = m.tok_emb.weight.numel() + m.final_norm.gamma.numel() + m.lm_head.numel()
+    for l in 0u64..m.blocks.len() {
+        total += m.blocks[l].numel()
+    }
+    total
+}
+
+pub fn MarrowGPT.optim_state_bytes(m: MarrowGPT) -> u64 {
+    let total = m.tok_emb.weight.optim_state_bytes() + m.final_norm.gamma.optim_state_bytes() + m.lm_head.optim_state_bytes()
+    for l in 0u64..m.blocks.len() {
+        total += m.blocks[l].optim_state_bytes()
+    }
+    total
+}
+
+/// Forward pass for a single TransformerBlock (disjoint field borrows — zero Vec indexing overhead!).
+pub fn TransformerBlock.forward_block(
+    mut blk: TransformerBlock,
+    seq: u64,
+    d: u64,
+    ff: u64,
+    nh: u64,
+    hd: u64,
+    mut x_cur: [f32],
+    mut tmp_td1: [f32],
+    mut tmp_td2: [f32],
+    mut tmp_td3: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let td = seq * d
+    let tff = seq * ff
+    for i in 0u64..td { blk.x_in[i] = x_cur[i] }
+
+    // 1. Pre-RMSNorm
+    blk.norm1.forward(x_cur, seq, mut blk.h1, mut blk.rstd1)?
+
+    // 2. Q, K, V projections
+    blk.wq.forward(blk.h1, seq, .None, mut tmp_td1)?
+    blk.wk.forward(blk.h1, seq, .None, mut tmp_td2)?
+    blk.wv.forward(blk.h1, seq, .None, mut tmp_td3)?
+
+    // 3. Split heads + apply RoPE to Q & K
+    split_heads(tmp_td1, mut blk.q_heads, seq, nh, hd)
+    split_heads(tmp_td2, mut blk.k_heads, seq, nh, hd)
+    split_heads(tmp_td3, mut blk.v_heads, seq, nh, hd)
+    apply_rope_inplace(mut blk.q_heads, nh, seq, hd, false)
+    apply_rope_inplace(mut blk.k_heads, nh, seq, hd, false)
+
+    // 4. Causal FlashAttention-2 (zero O(T^2) attention matrix!)
+    marrow_core.Compute.fused_flash_attn_fwd(
+        nh, seq, hd, true,
+        blk.q_heads, blk.k_heads, blk.v_heads,
+        mut blk.attn_heads, mut blk.attn_lse,
+    )?
+
+    // 5. Merge heads + output projection + residual add
+    merge_heads(blk.attn_heads, mut blk.attn_merged, seq, nh, hd)
+    blk.wo.forward(blk.attn_merged, seq, .None, mut tmp_td1)?
+    for i in 0u64..td {
+        let v = x_cur[i] + tmp_td1[i]
+        blk.x_mid[i] = v
+        x_cur[i] = v
+    }
+
+    // 6. Pre-RMSNorm 2 + SwiGLU FFN: down(silu(gate(h2)) * up(h2))
+    blk.norm2.forward(x_cur, seq, mut blk.h2, mut blk.rstd2)?
+    blk.w_gate.forward(blk.h2, seq, .None, mut blk.gate_pre)?
+    blk.w_up.forward(blk.h2, seq, .None, mut blk.up_pre)?
+    for i in 0u64..tff {
+        let g_act = marrow_core.eval_activation(.Silu, blk.gate_pre[i])
+        blk.swiglu_out[i] = g_act * blk.up_pre[i]
+    }
+    blk.w_down.forward(blk.swiglu_out, seq, .None, mut tmp_td1)?
+    for i in 0u64..td {
+        x_cur[i] = x_cur[i] + tmp_td1[i]
+    }
+}
+
+/// Backward pass for a single TransformerBlock.
+pub fn TransformerBlock.backward_block(
+    mut blk: TransformerBlock,
+    seq: u64,
+    d: u64,
+    ff: u64,
+    nh: u64,
+    hd: u64,
+    mut dx_cur: [f32],
+    mut dx_next: [f32],
+    mut tmp_td1: [f32],
+    mut tmp_td2: [f32],
+    mut tmp_td3: [f32],
+    mut tmp_dq: [f32],
+    mut tmp_dk: [f32],
+    mut tmp_dv: [f32],
+    mut tmp_tff1: [f32],
+    mut tmp_tff2: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let td = seq * d
+    let tff = seq * ff
+
+    // -- FFN Residual branch --
+    for i in 0u64..tff { tmp_tff1[i] = 0.0f32 }
+    blk.w_down.backward(blk.swiglu_out, dx_cur, seq, mut tmp_tff1, true)?
+
+    // Backward through SwiGLU: y = silu(gate) * up
+    for i in 0u64..tff {
+        let dy = tmp_tff1[i]
+        let g_pre = blk.gate_pre[i]
+        let u_pre = blk.up_pre[i]
+        let g_act = marrow_core.eval_activation(.Silu, g_pre)
+        let g_der = marrow_core.eval_activation_grad(.Silu, g_pre)
+        tmp_tff1[i] = dy * u_pre * g_der
+        tmp_tff2[i] = dy * g_act
+    }
+
+    // Backward through w_gate & w_up into dh2 (in dx_next)
+    for i in 0u64..td { dx_next[i] = 0.0f32 }
+    blk.w_gate.backward(blk.h2, tmp_tff1, seq, mut dx_next, true)?
+    blk.w_up.backward(blk.h2, tmp_tff2, seq, mut dx_next, true)?
+
+    // Backward through norm2 into dx_cur (adding onto residual path!)
+    blk.norm2.backward(blk.x_mid, blk.rstd2, dx_next, seq, mut dx_cur)?
+
+    // -- Attention Residual branch --
+    for i in 0u64..td { tmp_td1[i] = 0.0f32 }
+    blk.wo.backward(blk.attn_merged, dx_cur, seq, mut tmp_td1, true)?
+    split_heads(tmp_td1, mut tmp_td2, seq, nh, hd)
+
+    // FlashAttention backward (recomputes P on-the-fly, zero O(T^2) saved matrix!)
+    for i in 0u64..td { tmp_dq[i] = 0.0f32; tmp_dk[i] = 0.0f32; tmp_dv[i] = 0.0f32 }
+    marrow_core.Compute.fused_flash_attn_bwd(
+        nh, seq, hd, true,
+        blk.q_heads, blk.k_heads, blk.v_heads,
+        blk.attn_heads, blk.attn_lse, tmp_td2,
+        mut tmp_dq, mut tmp_dk, mut tmp_dv,
+    )?
+
+    // Inverse RoPE on dQ and dK
+    apply_rope_inplace(mut tmp_dq, nh, seq, hd, true)
+    apply_rope_inplace(mut tmp_dk, nh, seq, hd, true)
+
+    merge_heads(tmp_dq, mut tmp_td1, seq, nh, hd)
+    merge_heads(tmp_dk, mut tmp_td2, seq, nh, hd)
+    merge_heads(tmp_dv, mut tmp_td3, seq, nh, hd)
+
+    for i in 0u64..td { dx_next[i] = 0.0f32 }
+    blk.wq.backward(blk.h1, tmp_td1, seq, mut dx_next, true)?
+    blk.wk.backward(blk.h1, tmp_td2, seq, mut dx_next, true)?
+    blk.wv.backward(blk.h1, tmp_td3, seq, mut dx_next, true)?
+
+    // Backward through norm1 into dx_cur (adding onto residual path!)
+    blk.norm1.backward(blk.x_in, blk.rstd1, dx_next, seq, mut dx_cur)?
+}
+
+/// Forward pass over a token sequence `[seq_len]`, writing logits `[seq_len, vocab_size]` into `m.logits`.
+pub fn MarrowGPT.forward(mut m: MarrowGPT, tokens: [u32]) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let seq = tokens.len()
+    let d = m.cfg.d_model
+    let ff = m.cfg.d_ff
+    let nh = m.cfg.n_heads
+    let hd = m.cfg.head_dim()
+
+    if seq == 0u64 || seq > m.cfg.max_seq {
+        fail marrow_core.Error.InvalidShape { detail: "sequence length out of range" }
+    }
+
+    m.tok_emb.forward(tokens, mut m.x_cur)?
+
+    for l in 0u64..m.blocks.len() {
+        m.blocks[l].forward_block(
+            seq, d, ff, nh, hd,
+            mut m.x_cur, mut m.tmp_td1, mut m.tmp_td2, mut m.tmp_td3,
+        )?
+    }
+
+    // Final RMSNorm + LM Head
+    m.final_norm.forward(m.x_cur, seq, mut m.x_norm, mut m.final_rstd)?
+    m.lm_head.forward(m.x_norm, seq, .None, mut m.logits)?
+}
+
+/// Complete training step: Forward -> Fused Softmax-CE -> Full Backprop -> Grad Clip -> Optimizer Step.
+pub fn MarrowGPT.train_step(
+    mut m: MarrowGPT,
+    tokens: [u32],
+    targets: [u32],
+    opt: OptimConfig,
+    lr: f32,
+    step_num: u64,
+) -> f32 needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let seq = tokens.len()
+    let d = m.cfg.d_model
+    let ff = m.cfg.d_ff
+    let nh = m.cfg.n_heads
+    let hd = m.cfg.head_dim()
+    let td = seq * d
+
+    // 1. Forward pass
+    m.forward(tokens)?
+
+    // 2. Fused Softmax + Cross-Entropy loss + dlogits (zero [T, V] probability tensor!)
+    let loss = marrow_core.Compute.fused_softmax_ce(seq, m.cfg.vocab_size, m.logits, targets, mut m.dlogits, true)?
+
+    // 3. Zero all gradients
+    m.tok_emb.zero_grad()
+    m.final_norm.zero_grad()
+    m.lm_head.zero_grad()
+    for l in 0u64..m.blocks.len() {
+        m.blocks[l].zero_grad()
+    }
+
+    // 4. Backward through LM Head & Final RMSNorm
+    for i in 0u64..td { m.dx_cur[i] = 0.0f32; m.dx_next[i] = 0.0f32 }
+    m.lm_head.backward(m.x_norm, m.dlogits, seq, mut m.dx_next, true)?
+    m.final_norm.backward(m.x_cur, m.final_rstd, m.dx_next, seq, mut m.dx_cur)?
+
+    // 5. Backward through all Transformer blocks in reverse order
+    let l_idx = m.blocks.len()
+    while l_idx > 0u64 {
+        l_idx -= 1u64
+        m.blocks[l_idx].backward_block(
+            seq, d, ff, nh, hd,
+            mut m.dx_cur, mut m.dx_next,
+            mut m.tmp_td1, mut m.tmp_td2, mut m.tmp_td3,
+            mut m.tmp_dq, mut m.tmp_dk, mut m.tmp_dv,
+            mut m.tmp_tff1, mut m.tmp_tff2,
+        )?
+    }
+
+    // 6. Backward through Token Embeddings
+    m.tok_emb.backward(tokens, m.dx_cur)?
+
+    // 7. Global gradient norm clipping
+    if opt.grad_clip > 0.0f32 {
+        let sq: f64 = m.tok_emb.weight.grad_sq_norm() + m.final_norm.gamma.grad_sq_norm() + m.lm_head.w.grad_sq_norm()
+        for l in 0u64..m.blocks.len() {
+            sq = sq + m.blocks[l].grad_sq_norm()
+        }
+        let gnorm = std.f64.sqrt(sq).to_f32()
+        if gnorm > opt.grad_clip {
+            let scale = opt.grad_clip / (gnorm + 1.0e-6f32)
+            m.tok_emb.weight.scale_grad(scale)
+            m.final_norm.gamma.scale_grad(scale)
+            m.lm_head.w.scale_grad(scale)
+            for l in 0u64..m.blocks.len() {
+                m.blocks[l].scale_grad(scale)
+            }
+        }
+    }
+
+    // 8. Fused in-place optimizer step
+    m.tok_emb.step(opt, lr, step_num)?
+    m.final_norm.step(opt, lr, step_num)?
+    m.lm_head.step(opt, lr, step_num)?
+    for l in 0u64..m.blocks.len() {
+        m.blocks[l].step(opt, lr, step_num)?
+    }
+
+    loss
+}
+
+/// Autoregressive text generation from a prompt token sequence!
+pub fn MarrowGPT.generate(
+    mut m: MarrowGPT,
+    prompt: [u32],
+    max_new_tokens: u64,
+    temperature: f32,
+    mut rng: std.rand.Rng,
+) -> Vec<u32> needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let out: Vec<u32> = prompt.to_vec()
+    let vocab = m.cfg.vocab_size
+    let probs = Vec.filled<f32>(vocab, 0.0f32)
+
+    for _step in 0u64..max_new_tokens {
+        // Take sliding window of up to max_seq tokens
+        let start = if out.len() > m.cfg.max_seq { out.len() - m.cfg.max_seq } else { 0u64 }
+        let win = out.slice(start, out.len())
+        let win_len = win.len()
+        m.forward(win)?
+
+        let last_off = (win_len - 1u64) * vocab
+        let next_tok: u32 = 0u32
+        if temperature <= 0.01f32 {
+            // Greedy argmax
+            let best_v = m.logits[last_off]
+            let best_i: u64 = 0u64
+            for v in 1u64..vocab {
+                if m.logits[last_off + v] > best_v {
+                    best_v = m.logits[last_off + v]
+                    best_i = v
+                }
+            }
+            next_tok = best_i.to_u32()
+        } else {
+            // Temperature-scaled softmax sampling
+            let inv_t = 1.0f32 / temperature
+            let max_v = m.logits[last_off] * inv_t
+            for v in 1u64..vocab {
+                let s = m.logits[last_off + v] * inv_t
+                if s > max_v { max_v = s }
+            }
+            let sum: f32 = 0.0f32
+            for v in 0u64..vocab {
+                let e = std.f32.exp(m.logits[last_off + v] * inv_t - max_v)
+                probs[v] = e
+                sum = sum + e
+            }
+            let r = rng.unit_f32() * sum
+            let cdf: f32 = 0.0f32
+            let chosen: u64 = vocab - 1u64
+            for v in 0u64..vocab {
+                cdf = cdf + probs[v]
+                if cdf >= r {
+                    chosen = v
+                    break
+                }
+            }
+            next_tok = chosen.to_u32()
+        }
+        out.push(next_tok)
+    }
+    out
+}
+
+/// Post-training Q8_0 quantized Transformer block for ultra-low-memory inference (3.56x smaller weights!).
+pub struct QuantizedBlock {
+    pub norm1_gamma: Vec<f32>
+    pub wq: marrow_quant.Q8Tensor
+    pub wk: marrow_quant.Q8Tensor
+    pub wv: marrow_quant.Q8Tensor
+    pub wo: marrow_quant.Q8Tensor
+    pub norm2_gamma: Vec<f32>
+    pub w_gate: marrow_quant.Q8Tensor
+    pub w_up: marrow_quant.Q8Tensor
+    pub w_down: marrow_quant.Q8Tensor
+}
+
+/// Quantized Q8_0 inference-only GPT (3.5x smaller weights, zero optimizer/gradient buffers!).
+pub struct QuantizedGPT {
+    pub cfg: GptConfig
+    pub tok_emb: Vec<f32>
+    pub blocks: Vec<QuantizedBlock>
+    pub final_norm: Vec<f32>
+    pub lm_head: marrow_quant.Q8Tensor
+}
+
+pub fn QuantizedGPT.from_gpt(m: MarrowGPT) -> QuantizedGPT fails { marrow_core.Error } {
+    let qblocks: Vec<QuantizedBlock> = Vec.with_capacity<QuantizedBlock>(m.blocks.len())
+    for l in 0u64..m.blocks.len() {
+        qblocks.push(QuantizedBlock {
+            norm1_gamma: m.blocks[l].norm1.gamma.data.clone(),
+            wq: marrow_quant.Q8Tensor.quantize(m.blocks[l].wq.w.shape, m.blocks[l].wq.w.data)?,
+            wk: marrow_quant.Q8Tensor.quantize(m.blocks[l].wk.w.shape, m.blocks[l].wk.w.data)?,
+            wv: marrow_quant.Q8Tensor.quantize(m.blocks[l].wv.w.shape, m.blocks[l].wv.w.data)?,
+            wo: marrow_quant.Q8Tensor.quantize(m.blocks[l].wo.w.shape, m.blocks[l].wo.w.data)?,
+            norm2_gamma: m.blocks[l].norm2.gamma.data.clone(),
+            w_gate: marrow_quant.Q8Tensor.quantize(m.blocks[l].w_gate.w.shape, m.blocks[l].w_gate.w.data)?,
+            w_up: marrow_quant.Q8Tensor.quantize(m.blocks[l].w_up.w.shape, m.blocks[l].w_up.w.data)?,
+            w_down: marrow_quant.Q8Tensor.quantize(m.blocks[l].w_down.w.shape, m.blocks[l].w_down.w.data)?,
+        })
+    }
+    QuantizedGPT {
+        cfg: m.cfg,
+        tok_emb: m.tok_emb.weight.data.clone(),
+        blocks: move qblocks,
+        final_norm: m.final_norm.gamma.data.clone(),
+        lm_head: marrow_quant.Q8Tensor.quantize(m.lm_head.w.shape, m.lm_head.w.data)?,
+    }
+}
+
+pub fn QuantizedGPT.weight_bytes(q: QuantizedGPT) -> u64 {
+    let total = q.tok_emb.len() * 4u64 + q.final_norm.len() * 4u64 + q.lm_head.bytes()
+    for l in 0u64..q.blocks.len() {
+        total += q.blocks[l].norm1_gamma.len() * 4u64 + q.blocks[l].norm2_gamma.len() * 4u64
+        total += q.blocks[l].wq.bytes() + q.blocks[l].wk.bytes() + q.blocks[l].wv.bytes() + q.blocks[l].wo.bytes()
+        total += q.blocks[l].w_gate.bytes() + q.blocks[l].w_up.bytes() + q.blocks[l].w_down.bytes()
+    }
+    total
+}
+
+/// Forward pass using direct Q8_0 SIMD SDOT matmuls (requires `d_model % 32 == 0` and `d_ff % 32 == 0`).
+pub fn QuantizedGPT.forward_last_logits(q: QuantizedGPT, tokens: [u32]) -> Vec<f32> needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let seq = tokens.len()
+    let d = q.cfg.d_model
+    let ff = q.cfg.d_ff
+    let nh = q.cfg.n_heads
+    let hd = q.cfg.head_dim()
+    let td = seq * d
+    let tff = seq * ff
+
+    let x = Vec.filled<f32>(td, 0.0f32)
+    for t in 0u64..seq {
+        let tok = tokens[t].to_u64()
+        for c in 0u64..d {
+            x[t * d + c] = q.tok_emb[tok * d + c]
+        }
+    }
+
+    let h = Vec.filled<f32>(td, 0.0f32)
+    let rstd = Vec.filled<f32>(seq, 0.0f32)
+    let q_flat = Vec.filled<f32>(td, 0.0f32)
+    let k_flat = Vec.filled<f32>(td, 0.0f32)
+    let v_flat = Vec.filled<f32>(td, 0.0f32)
+    let q_h = Vec.filled<f32>(td, 0.0f32)
+    let k_h = Vec.filled<f32>(td, 0.0f32)
+    let v_h = Vec.filled<f32>(td, 0.0f32)
+    let a_h = Vec.filled<f32>(td, 0.0f32)
+    let lse = Vec.filled<f32>(nh * seq, 0.0f32)
+    let a_m = Vec.filled<f32>(td, 0.0f32)
+    let gate = Vec.filled<f32>(tff, 0.0f32)
+    let up = Vec.filled<f32>(tff, 0.0f32)
+
+    for l in 0u64..q.blocks.len() {
+        marrow_core.Compute.fused_rmsnorm_fwd(seq, d, 1.0e-5f32, x, q.blocks[l].norm1_gamma, mut h, mut rstd)?
+        marrow_quant.q8_matmul_t(seq, d, d, h, q.blocks[l].wq, mut q_flat)?
+        marrow_quant.q8_matmul_t(seq, d, d, h, q.blocks[l].wk, mut k_flat)?
+        marrow_quant.q8_matmul_t(seq, d, d, h, q.blocks[l].wv, mut v_flat)?
+        split_heads(q_flat, mut q_h, seq, nh, hd)
+        split_heads(k_flat, mut k_h, seq, nh, hd)
+        split_heads(v_flat, mut v_h, seq, nh, hd)
+        apply_rope_inplace(mut q_h, nh, seq, hd, false)
+        apply_rope_inplace(mut k_h, nh, seq, hd, false)
+        marrow_core.Compute.fused_flash_attn_fwd(nh, seq, hd, true, q_h, k_h, v_h, mut a_h, mut lse)?
+        merge_heads(a_h, mut a_m, seq, nh, hd)
+        marrow_quant.q8_matmul_t(seq, d, d, a_m, q.blocks[l].wo, mut q_flat)?
+        for i in 0u64..td { x[i] = x[i] + q_flat[i] }
+
+        marrow_core.Compute.fused_rmsnorm_fwd(seq, d, 1.0e-5f32, x, q.blocks[l].norm2_gamma, mut h, mut rstd)?
+        marrow_quant.q8_matmul_t(seq, ff, d, h, q.blocks[l].w_gate, mut gate)?
+        marrow_quant.q8_matmul_t(seq, ff, d, h, q.blocks[l].w_up, mut up)?
+        for i in 0u64..tff {
+            gate[i] = marrow_core.eval_activation(.Silu, gate[i]) * up[i]
+        }
+        marrow_quant.q8_matmul_t(seq, d, ff, gate, q.blocks[l].w_down, mut q_flat)?
+        for i in 0u64..td { x[i] = x[i] + q_flat[i] }
+    }
+
+    // Norm + LM head ONLY for the last token! (Huge inference speedup!)
+    let last_x = x.slice((seq - 1u64) * d, seq * d)
+    let last_h = Vec.filled<f32>(d, 0.0f32)
+    let last_rstd = Vec.filled<f32>(1u64, 0.0f32)
+    marrow_core.Compute.fused_rmsnorm_fwd(1u64, d, 1.0e-5f32, last_x, q.final_norm, mut last_h, mut last_rstd)?
+    let logits = Vec.filled<f32>(q.cfg.vocab_size, 0.0f32)
+    marrow_quant.q8_matmul_t(1u64, q.cfg.vocab_size, d, last_h, q.lm_head, mut logits)?
+    logits
+}

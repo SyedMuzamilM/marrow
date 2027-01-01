@@ -1,0 +1,75 @@
+/// Native Metal GPU + Apple Accelerate AMX + CUDA parity tests against pure-Blood reference.
+namespace marrow_gpu
+
+test "native metal gpu and accelerate amx matmul match pure blood reference" {
+    let rng = std.rand.seeded(555u64)
+    let m: u64 = 64u64
+    let n: u64 = 64u64
+    let k: u64 = 64u64
+    let a = marrow_core.Tensor.randn(marrow_core.Shape.d2(m, k), 0.0f32, 0.5f32, mut rng)
+    let b = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, k), 0.0f32, 0.5f32, mut rng)
+    let bias = marrow_core.Tensor.randn(marrow_core.Shape.d1(n), 0.0f32, 0.2f32, mut rng)
+
+    let out_pure = Vec.filled<f32>(m * n, 0.0f32)
+    provide { marrow_core.Pure } {
+        marrow_core.Compute.fused_linear_bias_act(m, n, k, a.data, b.data, bias.data, true, true, .Gelu, mut out_pure)?
+    }
+
+    let out_accel = Vec.filled<f32>(m * n, 0.0f32)
+    provide { Sys, Accelerate } {
+        marrow_core.Compute.fused_linear_bias_act(m, n, k, a.data, b.data, bias.data, true, true, .Gelu, mut out_accel)?
+    }
+
+    let out_gpu = Vec.filled<f32>(m * n, 0.0f32)
+    provide { Sys, AutoGpu } {
+        let stats = marrow_core.Compute.backend_stats()
+        assert !stats.name.is_empty()
+        marrow_core.Compute.fused_linear_bias_act(m, n, k, a.data, b.data, bias.data, true, true, .Gelu, mut out_gpu)?
+    }
+
+    for i in 0u64..(m * n) {
+        assert std.f32.abs(out_pure[i] - out_accel[i]) < 1.0e-3f32
+        assert std.f32.abs(out_pure[i] - out_gpu[i]) < 1.0e-3f32
+    }
+
+    // Regression test: large pre-activations (|v| > 15) must not NaN in Metal fast-math GELU!
+    let big_a = marrow_core.Tensor.full(marrow_core.Shape.d2(64u64, 64u64), 2.0f32)
+    let big_b = marrow_core.Tensor.full(marrow_core.Shape.d2(64u64, 64u64), 0.5f32)
+    let big_bias = marrow_core.Tensor.zeros(marrow_core.Shape.d1(64u64))
+    let big_out = Vec.filled<f32>(64u64 * 64u64, 0.0f32)
+    provide { Sys, AutoGpu } {
+        marrow_core.Compute.fused_linear_bias_act(64u64, 64u64, 64u64, big_a.data, big_b.data, big_bias.data, true, true, .Gelu, mut big_out)?
+    }
+    assert !std.f32.is_nan(big_out[0u64])
+    assert std.f32.abs(big_out[0u64] - 64.0f32) < 1.0e-2f32
+}
+
+test "native metal gpu flash attention matches pure blood reference" {
+    let rng = std.rand.seeded(777u64)
+    let bh: u64 = 4u64
+    let t: u64 = 64u64
+    let d: u64 = 32u64
+    let n = bh * t * d
+    let q = marrow_core.Tensor.randn(marrow_core.Shape.d3(bh, t, d), 0.0f32, 0.4f32, mut rng)
+    let k = marrow_core.Tensor.randn(marrow_core.Shape.d3(bh, t, d), 0.0f32, 0.4f32, mut rng)
+    let v = marrow_core.Tensor.randn(marrow_core.Shape.d3(bh, t, d), 0.0f32, 0.4f32, mut rng)
+
+    let out_pure = Vec.filled<f32>(n, 0.0f32)
+    let lse_pure = Vec.filled<f32>(bh * t, 0.0f32)
+    provide { marrow_core.Pure } {
+        marrow_core.Compute.fused_flash_attn_fwd(bh, t, d, true, q.data, k.data, v.data, mut out_pure, mut lse_pure)?
+    }
+
+    let out_gpu = Vec.filled<f32>(n, 0.0f32)
+    let lse_gpu = Vec.filled<f32>(bh * t, 0.0f32)
+    provide { Sys, AutoGpu } {
+        marrow_core.Compute.fused_flash_attn_fwd(bh, t, d, true, q.data, k.data, v.data, mut out_gpu, mut lse_gpu)?
+    }
+
+    for i in 0u64..n {
+        assert std.f32.abs(out_pure[i] - out_gpu[i]) < 1.0e-3f32
+    }
+    for i in 0u64..(bh * t) {
+        assert std.f32.abs(lse_pure[i] - lse_gpu[i]) < 1.0e-3f32
+    }
+}

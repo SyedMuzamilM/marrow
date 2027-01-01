@@ -1,0 +1,195 @@
+/// Trainable parameter container and memory-efficient optimizers (AdamW, Lion, SGD).
+///
+/// Key memory optimization:
+/// - `Param.v` (second moment) is allocated ONLY when using AdamW.
+/// - Choosing `OptimKind.Lion` or `OptimKind.Sgd` keeps `v` empty (0 bytes!), cutting
+///   optimizer state memory by 50% compared to PyTorch's default AdamW!
+namespace marrow_nn
+
+/// Optimizer algorithm selector.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum OptimKind {
+    /// Fused decoupled AdamW (2 state buffers per param: m, v).
+    AdamW,
+    /// Fused Lion (EvoLved Sign Momentum — 1 state buffer per param: 50% less RAM than AdamW!).
+    Lion,
+    /// SGD with momentum (1 state buffer per param).
+    Sgd,
+}
+
+/// Optimizer hyperparameters.
+@derive(Copy)
+pub struct OptimConfig {
+    pub kind: OptimKind
+    pub lr: f32
+    pub beta1: f32
+    pub beta2: f32
+    pub eps: f32
+    pub weight_decay: f32
+    pub grad_clip: f32
+}
+
+pub fn OptimConfig.adamw(lr: f32, weight_decay: f32 = 0.01f32) -> OptimConfig {
+    OptimConfig {
+        kind: .AdamW,
+        lr: lr,
+        beta1: 0.9f32,
+        beta2: 0.999f32,
+        eps: 1.0e-8f32,
+        weight_decay: weight_decay,
+        grad_clip: 1.0f32,
+    }
+}
+
+pub fn OptimConfig.lion(lr: f32, weight_decay: f32 = 0.05f32) -> OptimConfig {
+    OptimConfig {
+        kind: .Lion,
+        lr: lr,
+        beta1: 0.9f32,
+        beta2: 0.99f32,
+        eps: 1.0e-8f32,
+        weight_decay: weight_decay,
+        grad_clip: 1.0f32,
+    }
+}
+
+pub fn OptimConfig.sgd(lr: f32, momentum: f32 = 0.9f32, weight_decay: f32 = 0.0f32) -> OptimConfig {
+    OptimConfig {
+        kind: .Sgd,
+        lr: lr,
+        beta1: momentum,
+        beta2: 0.0f32,
+        eps: 1.0e-8f32,
+        weight_decay: weight_decay,
+        grad_clip: 1.0f32,
+    }
+}
+
+/// Cosine annealing LR schedule with linear warmup.
+pub fn cosine_lr(step: u64, warmup: u64, total: u64, max_lr: f32, min_lr: f32) -> f32 {
+    if step < warmup && warmup > 0u64 {
+        return max_lr * ((step + 1u64).to_f64() / warmup.to_f64()).to_f32()
+    }
+    if step >= total || total <= warmup {
+        return min_lr
+    }
+    let progress = (step - warmup).to_f64() / (total - warmup).to_f64()
+    let pi: f64 = 3.14159265358979323846
+    let cos_val = 0.5 * (1.0 + std.f64.cos(pi * progress))
+    min_lr + (max_lr - min_lr) * cos_val.to_f32()
+}
+
+/// Trainable parameter tensor with lazily allocated optimizer moment buffers.
+pub struct Param {
+    pub shape: marrow_core.Shape
+    pub data: Vec<f32>
+    pub grad: Vec<f32>
+    pub m: Vec<f32>
+    pub v: Vec<f32>
+}
+
+pub fn Param.from_tensor(move t: marrow_core.Tensor) -> Param {
+    let n = t.data.len()
+    Param {
+        shape: t.shape,
+        data: move t.data,
+        grad: Vec.filled<f32>(n, 0.0f32),
+        m: [],
+        v: [],
+    }
+}
+
+pub fn Param.zeros(shape: marrow_core.Shape) -> Param {
+    Param.from_tensor(marrow_core.Tensor.zeros(shape))
+}
+
+pub fn Param.ones(shape: marrow_core.Shape) -> Param {
+    Param.from_tensor(marrow_core.Tensor.ones(shape))
+}
+
+pub fn Param.numel(p: Param) -> u64 {
+    p.data.len()
+}
+
+/// Total resident bytes across weight + grad + allocated optimizer states.
+pub fn Param.resident_bytes(p: Param) -> u64 {
+    (p.data.len() + p.grad.len() + p.m.len() + p.v.len()) * 4u64
+}
+
+/// Optimizer state bytes ONLY (`m` + `v`).
+pub fn Param.optim_state_bytes(p: Param) -> u64 {
+    (p.m.len() + p.v.len()) * 4u64
+}
+
+/// Zero gradients in place (0 heap allocations).
+pub fn Param.zero_grad(mut p: Param) {
+    let n = p.grad.len()
+    for i in 0u64..n {
+        p.grad[i] = 0.0f32
+    }
+}
+
+/// Squared L2 norm of gradients (for global gradient clipping).
+pub fn Param.grad_sq_norm(p: Param) -> f64 {
+    let s: f64 = 0.0
+    for i in 0u64..p.grad.len() {
+        let g = p.grad[i].to_f64()
+        s = s + g * g
+    }
+    s
+}
+
+/// Scale gradient buffer in place.
+pub fn Param.scale_grad(mut p: Param, scale: f32) {
+    for i in 0u64..p.grad.len() {
+        p.grad[i] = p.grad[i] * scale
+    }
+}
+
+/// Run one fused optimizer update on `p` using the active `marrow_core.Compute` backend.
+pub fn step_param(
+    mut p: Param,
+    cfg: OptimConfig,
+    lr_override: f32,
+    step_num: u64,
+    apply_wd: bool,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let n = p.data.len()
+    if n == 0u64 { return }
+    let wd = if apply_wd { cfg.weight_decay } else { 0.0f32 }
+
+    // Lazily allocate `m` on first step
+    if p.m.len() != n {
+        p.m = Vec.filled<f32>(n, 0.0f32)
+    }
+
+    match cfg.kind {
+        .AdamW => {
+            if p.v.len() != n {
+                p.v = Vec.filled<f32>(n, 0.0f32)
+            }
+            let t = step_num.to_f64().to_f32()
+            let bc1 = 1.0f32 - std.f32.pow(cfg.beta1, t)
+            let bc2 = 1.0f32 - std.f32.pow(cfg.beta2, t)
+            marrow_core.Compute.fused_adamw_step(
+                mut p.data, p.grad, mut p.m, mut p.v,
+                lr_override, cfg.beta1, cfg.beta2, cfg.eps, wd, bc1, bc2,
+            )?
+        },
+        .Lion => {
+            // Notice: `p.v` stays empty (0 bytes) — 50% less optimizer memory!
+            marrow_core.Compute.fused_lion_step(
+                mut p.data, p.grad, mut p.m,
+                lr_override, cfg.beta1, cfg.beta2, wd,
+            )?
+        },
+        .Sgd => {
+            for i in 0u64..n {
+                let g = p.grad[i] + wd * p.data[i]
+                let mi = cfg.beta1 * p.m[i] + g
+                p.m[i] = mi
+                p.data[i] = p.data[i] - lr_override * mi
+            }
+        },
+    }
+}

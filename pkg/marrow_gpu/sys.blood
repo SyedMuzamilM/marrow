@@ -1,0 +1,63 @@
+/// Narrow C-ABI extern service bindings to Marrow's Metal / Accelerate / CUDA native backends.
+namespace marrow_gpu
+
+pub shareable extern service Sys {
+    priv fn probe_metal() -> i32 = "marrow_native_probe_metal";
+    priv fn probe_cuda() -> i32 = "marrow_native_probe_cuda";
+    priv fn probe_accel() -> i32 = "marrow_native_probe_accel";
+
+    priv fn device_name(backend: i32, @ptr mut buf: [u8], cap: u64) -> u64 = "marrow_native_device_name";
+    priv fn gpu_allocated_bytes(backend: i32) -> u64 = "marrow_native_gpu_allocated_bytes";
+    priv fn gpu_working_set_bytes(backend: i32) -> u64 = "marrow_native_gpu_working_set_bytes";
+
+    priv fn accel_sgemm(
+        m: u64, n: u64, k: u64,
+        @ptr a: [f32], @ptr b: [f32], @ptr mut c: [f32],
+        trans_a: i32, trans_b: i32, beta: f32,
+    ) -> i32 = "marrow_native_accel_sgemm";
+
+    priv fn gpu_sgemm(
+        backend: i32,
+        m: u64, n: u64, k: u64,
+        @ptr a: [f32], @ptr b: [f32], @ptr mut c: [f32],
+        trans_a: i32, trans_b: i32, beta: f32,
+    ) -> i32 = "marrow_native_gpu_sgemm";
+
+    priv fn gpu_fused_linear_bias_act(
+        backend: i32,
+        m: u64, n: u64, k: u64,
+        @ptr x: [f32], @ptr w: [f32], @ptr bias: [f32],
+        has_bias: i32, trans_b: i32, act: i32,
+        @ptr mut out: [f32],
+    ) -> i32 = "marrow_native_gpu_fused_linear_bias_act";
+
+    priv fn gpu_rmsnorm_fwd(
+        backend: i32,
+        rows: u64, cols: u64, eps: f32,
+        @ptr x: [f32], @ptr gamma: [f32],
+        @ptr mut out: [f32], @ptr mut rstd: [f32],
+    ) -> i32 = "marrow_native_gpu_rmsnorm_fwd";
+
+    priv fn gpu_flash_attn_fwd(
+        backend: i32,
+        batch_heads: u64, seq_len: u64, head_dim: u64,
+        causal: i32,
+        @ptr q: [f32], @ptr k: [f32], @ptr v: [f32],
+        @ptr mut out: [f32], @ptr mut lse: [f32],
+    ) -> i32 = "marrow_native_gpu_flash_attn_fwd";
+
+    priv fn gpu_adamw_step(
+        backend: i32,
+        n: u64,
+        @ptr mut param: [f32], @ptr grad: [f32], @ptr mut m_buf: [f32], @ptr mut v_buf: [f32],
+        lr: f32, beta1: f32, beta2: f32, eps: f32,
+        weight_decay: f32, bc1: f32, bc2: f32,
+    ) -> i32 = "marrow_native_gpu_adamw_step";
+
+    priv fn gpu_lion_step(
+        backend: i32,
+        n: u64,
+        @ptr mut param: [f32], @ptr grad: [f32], @ptr mut m_buf: [f32],
+        lr: f32, beta1: f32, beta2: f32, weight_decay: f32,
+    ) -> i32 = "marrow_native_gpu_lion_step";
+}

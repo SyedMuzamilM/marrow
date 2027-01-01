@@ -1,0 +1,9 @@
+/// marrow_core: pure-Blood tensor storage, shapes/strides, activation & compute service contract,
+/// and deterministic SIMD/cache-blocked pure-Blood CPU provider (`marrow_core.Pure`).
+/// Strictly `caps: []`, zero FFI, zero unsafe.
+Package {
+    name: "marrow_core"
+    src: "."
+    caps: []
+    test_caps: []
+}

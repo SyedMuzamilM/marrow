@@ -1,0 +1,79 @@
+#ifndef MARROW_NATIVE_H
+#define MARROW_NATIVE_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Backend kind codes:
+// 0 = None/Pure, 1 = Apple Metal, 2 = Apple Accelerate AMX, 3 = NVIDIA CUDA
+int32_t marrow_native_probe_metal(void);
+int32_t marrow_native_probe_cuda(void);
+int32_t marrow_native_probe_accel(void);
+
+// Copy NUL-terminated device name into `buf[0..cap]`; returns byte length written.
+uint64_t marrow_native_device_name(int32_t backend, uint8_t *buf, uint64_t cap);
+
+// Query live GPU memory telemetry in bytes (0 if unavailable).
+uint64_t marrow_native_gpu_allocated_bytes(int32_t backend);
+uint64_t marrow_native_gpu_working_set_bytes(int32_t backend);
+
+// Apple Accelerate AMX / CBLAS SGEMM
+int32_t marrow_native_accel_sgemm(
+    uint64_t m, uint64_t n, uint64_t k,
+    const float *a, const float *b, float *c,
+    int32_t trans_a, int32_t trans_b, float beta);
+
+// GPU SGEMM (backend: 1=Metal, 3=CUDA)
+int32_t marrow_native_gpu_sgemm(
+    int32_t backend,
+    uint64_t m, uint64_t n, uint64_t k,
+    const float *a, const float *b, float *c,
+    int32_t trans_a, int32_t trans_b, float beta);
+
+// GPU Fused Linear + Bias + Activation (act: 0=None,1=Relu,2=Gelu,3=Silu,4=Tanh)
+int32_t marrow_native_gpu_fused_linear_bias_act(
+    int32_t backend,
+    uint64_t m, uint64_t n, uint64_t k,
+    const float *x, const float *w, const float *bias,
+    int32_t has_bias, int32_t trans_b, int32_t act,
+    float *out);
+
+// GPU Fused RMSNorm forward
+int32_t marrow_native_gpu_rmsnorm_fwd(
+    int32_t backend,
+    uint64_t rows, uint64_t cols, float eps,
+    const float *x, const float *gamma,
+    float *out, float *rstd);
+
+// GPU Fused FlashAttention-2 forward (O(T) memory — zero O(T^2) VRAM allocation!)
+int32_t marrow_native_gpu_flash_attn_fwd(
+    int32_t backend,
+    uint64_t batch_heads, uint64_t seq_len, uint64_t head_dim,
+    int32_t causal,
+    const float *q, const float *k, const float *v,
+    float *out, float *lse);
+
+// GPU Fused in-place AdamW step
+int32_t marrow_native_gpu_adamw_step(
+    int32_t backend,
+    uint64_t n,
+    float *param, const float *grad, float *m_buf, float *v_buf,
+    float lr, float beta1, float beta2, float eps,
+    float weight_decay, float bc1, float bc2);
+
+// GPU Fused in-place Lion step (50% less VRAM/RAM than AdamW!)
+int32_t marrow_native_gpu_lion_step(
+    int32_t backend,
+    uint64_t n,
+    float *param, const float *grad, float *m_buf,
+    float lr, float beta1, float beta2, float weight_decay);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // MARROW_NATIVE_H

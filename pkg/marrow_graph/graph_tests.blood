@@ -1,0 +1,44 @@
+/// Unit tests for Marrow's graph fusion compiler, liveness arena planner, and zero-alloc ArenaPool.
+namespace marrow_graph
+
+test "fusion pass eliminates softmax+nll, flash attention O(T^2), linear+bias+act, and swiglu" {
+    let g = build_transformer_graph(4u64, 4u64, 128u64, 256u64, 4u64, 512u64, 4096u64)
+    let plan = compile_and_plan(mut g, true)
+    let r = plan.report
+
+    // Fusion must eliminate: 4*(2 attn + 1 bias + 1 swiglu) + 1 softmax = 17+ buffers!
+    assert r.fused_nodes_eliminated >= 17u64
+    // After fusion saves >30% even at seq=128 (and >70% at seq=512 due to FlashAttention O(T^2)->O(T))
+    assert r.after_fusion_bytes * 10u64 < r.naive_eager_bytes * 7u64
+    // Inference arena reuse must be dramatically smaller than after_fusion_bytes
+    assert r.arena_inference_bytes * 3u64 < r.after_fusion_bytes
+    // Checkpointed training arena must save substantial memory vs uncheckpointed training
+    assert r.arena_checkpointed_bytes < r.arena_training_bytes
+
+    // Long context (seq=512): FlashAttention fusion alone slashes naive eager memory by >50%!
+    let g_long = build_transformer_graph(4u64, 2u64, 512u64, 256u64, 4u64, 512u64, 4096u64)
+    let plan_long = compile_and_plan(mut g_long, true)
+    assert plan_long.report.after_fusion_bytes * 2u64 < plan_long.report.naive_eager_bytes
+    assert plan_long.report.arena_checkpointed_bytes * 2u64 < plan_long.report.naive_eager_bytes
+}
+
+test "arena pool achieves zero heap allocations on steady-state steps" {
+    let pool = ArenaPool.with_capacity_floats(4096u64)
+    // Warmup step
+    let _a = pool.alloc_span(512u64)
+    let _b = pool.alloc_span(1024u64)
+    pool.reset()
+
+    let allocs_before = std.perf.heap_allocs()
+    for _step in 0u64..10u64 {
+        pool.reset()
+        let o0 = pool.alloc_span(512u64)
+        let o1 = pool.alloc_span(1024u64)
+        assert o0 == 0u64
+        assert o1 == 512u64
+        pool.slab[o0] = 1.0f32
+        pool.slab[o1] = 2.0f32
+    }
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+}

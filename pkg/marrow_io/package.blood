@@ -1,0 +1,13 @@
+/// marrow_io: compact `.mrw` binary model checkpoint serializer & deserializer with FNV-1a
+/// integrity checksums and optional Q8_0 quantized export.
+Package {
+    name: "marrow_io"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "marrow_core" },
+        Dep { name: "marrow_quant" },
+        Dep { name: "marrow_nn" },
+    ]
+}

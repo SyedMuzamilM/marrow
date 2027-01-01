@@ -1,0 +1,57 @@
+/// Unit tests for F16, Q8_0 (SIMD SDOT), and Q4_0 quantization.
+namespace marrow_quant
+
+test "f16 roundtrip preserves normal values and halves memory" {
+    let rng = std.rand.seeded(11u64)
+    let t = marrow_core.Tensor.randn(marrow_core.Shape.d2(16u64, 32u64), 0.0f32, 1.0f32, mut rng)
+    let f16t = F16Tensor.quantize(t)
+    assert f16t.bytes() * 2u64 == t.bytes()
+    let deq = f16t.dequantize()
+    let stats = measure_quant_error(t.data, deq.data, f16t.bytes())
+    assert stats.sqnr_db > 60.0f32
+    assert stats.max_abs_err < 1.0e-2f32
+}
+
+test "q8_0 simd sdot matmul matches fp32 reference with 3.56x less memory" {
+    provide { marrow_core.Pure } {
+        let rng = std.rand.seeded(22u64)
+        let m: u64 = 4u64
+        let n: u64 = 16u64
+        let k: u64 = 64u64
+        let x = marrow_core.Tensor.randn(marrow_core.Shape.d2(m, k), 0.0f32, 0.5f32, mut rng)
+        let w = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, k), 0.0f32, 0.5f32, mut rng)
+        let w_q8 = Q8Tensor.quantize(w.shape, w.data)?
+
+        let ref_out = Vec.filled<f32>(m * n, 0.0f32)
+        marrow_core.Compute.matmul(m, n, k, x.data, w.data, mut ref_out, false, true, 0.0f32)?
+
+        let q_out = Vec.filled<f32>(m * n, 0.0f32)
+        q8_matmul_t(m, n, k, x.data, w_q8, mut q_out)?
+
+        let stats = measure_quant_error(ref_out, q_out, w_q8.bytes())
+        assert stats.sqnr_db > 35.0f32
+        assert w_q8.bytes() * 3u64 < w.bytes()
+    }
+}
+
+test "q4_0 nibble matmul matches fp32 reference with 6.4x less memory" {
+    provide { marrow_core.Pure } {
+        let rng = std.rand.seeded(33u64)
+        let m: u64 = 4u64
+        let n: u64 = 16u64
+        let k: u64 = 64u64
+        let x = marrow_core.Tensor.randn(marrow_core.Shape.d2(m, k), 0.0f32, 0.5f32, mut rng)
+        let w = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, k), 0.0f32, 0.5f32, mut rng)
+        let w_q4 = Q4Tensor.quantize(w.shape, w.data)?
+
+        let ref_out = Vec.filled<f32>(m * n, 0.0f32)
+        marrow_core.Compute.matmul(m, n, k, x.data, w.data, mut ref_out, false, true, 0.0f32)?
+
+        let q_out = Vec.filled<f32>(m * n, 0.0f32)
+        q4_matmul_t(m, n, k, x.data, w_q4, mut q_out)?
+
+        let stats = measure_quant_error(ref_out, q_out, w_q4.bytes())
+        assert stats.sqnr_db > 15.0f32
+        assert w_q4.bytes() * 6u64 < w.bytes()
+    }
+}

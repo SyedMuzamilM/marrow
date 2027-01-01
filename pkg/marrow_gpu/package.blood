@@ -1,0 +1,33 @@
+/// marrow_gpu: Native GPU & Matrix Accelerator backends for Marrow (`marrow_core.Compute`):
+/// - macOS: Apple Metal GPU (fused MSL shaders + zero-copy unified memory pool) + Apple Accelerate AMX
+/// - Linux & Windows: NVIDIA CUDA (Driver API + NVRTC runtime PTX compilation + pooled VRAM arena)
+///
+/// Trust boundary: `ffi` compiles `native/marrow_metal.m` on macOS and `native/marrow_cuda.c` on
+/// Linux/Windows. Consumers opt in with `Dep { name: "marrow_gpu", allow_ffi: true }`.
+Package {
+    name: "marrow_gpu"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "marrow_core" }]
+    ffi: Ffi {
+        symbols: ["marrow_native_*"]
+        common: Link {
+            include_dirs: ["native"]
+        }
+        macos: Link {
+            c_sources: ["native/marrow_metal.m"]
+            c_flags: ["-O3", "-fobjc-arc", "-DACCELERATE_NEW_LAPACK"]
+            frameworks: ["Metal", "Foundation", "Accelerate"]
+        }
+        linux: Link {
+            c_sources: ["native/marrow_cuda.c"]
+            c_flags: ["-O3", "-std=c11"]
+            libs: ["dl", "m"]
+        }
+        windows: Link {
+            c_sources: ["native/marrow_cuda.c"]
+            c_flags: ["-O3", "-std=c11"]
+        }
+    }
+}

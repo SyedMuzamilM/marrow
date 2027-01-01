@@ -1,0 +1,425 @@
+/// Marrow CLI: low-memory, GPU-accelerated Machine Learning & Deep Learning in Blood 0.0.30.
+namespace marrow
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let b: [u8] = line
+    std.sys.Stdio.write_out(b) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn fmt_fixed2(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = std.f64.round(av * 100.0).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let pad = if frac < 10u64 { "0" } else { "" }
+    let sign = if neg { "-" } else { "" }
+    "${sign}${whole}.${pad}${frac}"
+}
+
+priv fn fmt_mib(bytes: u64) -> str {
+    let mib = bytes.to_f64() / (1024.0 * 1024.0)
+    "${fmt_fixed2(mib)} MiB"
+}
+
+priv fn fmt_kib(bytes: u64) -> str {
+    let kib = bytes.to_f64() / 1024.0
+    "${fmt_fixed2(kib)} KiB"
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    out_line("Marrow v0.1.0 — Low-Memory Machine Learning Framework in Blood 0.0.30")
+    out_line("")
+    out_line("USAGE:")
+    out_line("  marrow info                                    Hardware, Metal/CUDA/AMX & RSS telemetry")
+    out_line("  marrow train-mlp [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw] [--epochs N]")
+    out_line("  marrow train-gpt [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw] [--steps N] [--save FILE]")
+    out_line("  marrow demo-lora                               QLoRA Q8_0 + Rank-4 low-memory fine-tuning demo")
+    out_line("  marrow bench                                   Full GPU/AMX/SIMD + Arena Memory + Quantization benchmarks")
+}
+
+priv fn parse_flag_str(args: [str], flag: str, default_val: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    default_val.clone()
+}
+
+priv fn parse_flag_u64(args: [str], flag: str, default_val: u64) -> u64 {
+    let s = parse_flag_str(args, flag, "")
+    if s.is_empty() { return default_val }
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => default_val,
+        std.Overflow => default_val,
+    }
+}
+
+priv fn run_info() needs { std.sys.Stdio, marrow_gpu.Sys, marrow_core.Compute } {
+    out_line("=== Marrow Hardware & Memory Telemetry (Blood 0.0.30) ===")
+    let has_metal = marrow_gpu.metal_available()
+    let has_cuda = marrow_gpu.cuda_available()
+    let has_accel = marrow_gpu.accelerate_available()
+    out_line("  Apple Metal GPU      : ${if has_metal { marrow_gpu.query_device_name(1i32) } else { "not available" }}")
+    out_line("  NVIDIA CUDA GPU      : ${if has_cuda { marrow_gpu.query_device_name(3i32) } else { "not available (runtime dlopen ready on Linux/Win)" }}")
+    out_line("  Apple Accelerate AMX : ${if has_accel { "available (cblas_sgemm)" } else { "not available" }}")
+    out_line("  Pure Blood SIMD      : available (std.simd.f32x4.fma + i8x16.sdot, caps: [])")
+
+    let st = marrow_core.Compute.backend_stats()
+    out_line("  Active AutoGpu       : ${st.name}")
+    if st.gpu_working_set_bytes > 0u64 {
+        out_line("  GPU Working Set      : ${fmt_mib(st.gpu_working_set_bytes)}")
+        out_line("  GPU Allocated (pool) : ${fmt_kib(st.gpu_allocated_bytes)}")
+    }
+    let rss = std.perf.rss_bytes() ?? 0u64
+    let peak = std.perf.peak_rss_bytes() ?? 0u64
+    out_line("  Process Current RSS  : ${fmt_mib(rss)}")
+    out_line("  Process Peak RSS     : ${fmt_mib(peak)}")
+}
+
+priv fn run_mlp_inner(optim_name: str, epochs: u64) needs { std.sys.Stdio, marrow_core.Compute } fails { marrow_core.Error } {
+    let st = marrow_core.Compute.backend_stats()
+    out_line("=== Marrow MLP Spiral Classification ===")
+    out_line("  Backend   : ${st.name}")
+    out_line("  Optimizer : ${optim_name} (${if optim_name == "lion" { "1 state buffer — 50% less RAM than AdamW" } else { "2 state buffers" }})")
+
+    // Generate 3-class nonlinear spiral dataset (240 points)
+    let rng = std.rand.seeded(2027u64)
+    let per_class: u64 = 80u64
+    let n_classes: u64 = 3u64
+    let total: u64 = per_class * n_classes
+    let x: Vec<f32> = Vec.with_capacity<f32>(total * 2u64)
+    let y: Vec<u32> = Vec.with_capacity<u32>(total)
+
+    for c in 0u64..n_classes {
+        for i in 0u64..per_class {
+            let r = (i.to_f64() / per_class.to_f64()).to_f32()
+            let t = c.to_f64().to_f32() * 4.0f32 + r * 4.2f32 + rng.normal_f32() * 0.15f32
+            x.push(r * std.f32.sin(t))
+            x.push(r * std.f32.cos(t))
+            y.push(c.to_u32())
+        }
+    }
+
+    let mlp = marrow_nn.Mlp3.new(2u64, 64u64, 64u64, 3u64, total, mut rng)
+    let opt = if optim_name == "lion" {
+        marrow_nn.OptimConfig.lion(0.015f32, 0.01f32)
+    } else {
+        marrow_nn.OptimConfig.adamw(0.025f32, 0.005f32)
+    }
+
+    let t0 = std.perf.now_ns()
+    let allocs_before: u64 = 0u64
+    let allocs_after: u64 = 0u64
+
+    for ep in 1u64..(epochs + 1u64) {
+        if ep == 2u64 { allocs_before = std.perf.heap_allocs() }
+        let lr = marrow_nn.cosine_lr(ep - 1u64, 10u64, epochs, opt.lr, opt.lr * 0.1f32)
+        let loss = mlp.train_step(x, y, total, opt, lr, ep)?
+        if ep == epochs { allocs_after = std.perf.heap_allocs() }
+        if ep == 1u64 || ep == epochs || (ep % 50u64) == 0u64 {
+            let acc = mlp.eval_accuracy(x, y, total)? * 100.0f32
+            out_line("  epoch ${ep}/${epochs}  loss=${fmt_fixed2(loss.to_f64())}  acc=${fmt_fixed2(acc.to_f64())}%")
+        }
+    }
+
+    let elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    let opt_bytes = mlp.l1.optim_state_bytes() + mlp.l2.optim_state_bytes() + mlp.l3.optim_state_bytes()
+    let steady_allocs = if allocs_after >= allocs_before { allocs_after - allocs_before } else { 0u64 }
+    let peak_rss = std.perf.peak_rss_bytes() ?? 0u64
+    out_line("  Done in ${fmt_fixed2(elapsed_ms)} ms | Optimizer state: ${fmt_kib(opt_bytes)} | Steady-state heap allocs: ${steady_allocs} | Peak RSS: ${fmt_mib(peak_rss)}")
+}
+
+priv fn run_gpt_inner(optim_name: str, steps: u64, save_path: str) needs { std.sys.Stdio, std.sys.Fs, marrow_core.Compute } fails { marrow_core.Error } {
+    let st = marrow_core.Compute.backend_stats()
+    out_line("=== MarrowGPT Transformer Training (RMSNorm + RoPE + Causal FlashAttention + SwiGLU) ===")
+    out_line("  Backend   : ${st.name}")
+    out_line("  Optimizer : ${optim_name}")
+
+    let corpus = "To be, or not to be, that is the question:\nWhether tis nobler in the mind to suffer\nThe slings and arrows of outrageous fortune,\nOr to take arms against a sea of troubles,\nAnd by opposing end them. To die, to sleep,\nNo more; and by a sleep to say we end\nThe heart-ache and the thousand natural shocks\nThat flesh is heir to.\n"
+    let tok = marrow_nn.CharTokenizer.from_text(corpus)
+    let ids = tok.encode(corpus)
+
+    let cfg = marrow_nn.GptConfig {
+        vocab_size: tok.vocab_size(),
+        max_seq: 64u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        d_model: 64u64,
+        d_ff: 128u64,
+    }
+    let gpt = marrow_nn.MarrowGPT.new(cfg, 42u64)
+    let params = gpt.total_params()
+    out_line("  Model     : ${cfg.n_layers}L / ${cfg.n_heads}H / d=${cfg.d_model} / ff=${cfg.d_ff} / vocab=${cfg.vocab_size} (${params} params, ${fmt_kib(params * 4u64)} FP32)")
+
+    // Show graph memory savings for this architecture
+    let g = marrow_graph.build_transformer_graph(cfg.n_layers, 1u64, cfg.max_seq, cfg.d_model, cfg.n_heads, cfg.d_ff, cfg.vocab_size)
+    let plan = marrow_graph.compile_and_plan(mut g, true)
+    let r = plan.report
+    out_line("  Graph Plan: Naive eager=${fmt_kib(r.naive_eager_bytes)} -> Fused=${fmt_kib(r.after_fusion_bytes)} -> Arena(infer)=${fmt_kib(r.arena_inference_bytes)} -> Checkpointed(train)=${fmt_kib(r.arena_checkpointed_bytes)}")
+
+    let opt = if optim_name == "lion" {
+        marrow_nn.OptimConfig.lion(0.004f32, 0.02f32)
+    } else {
+        marrow_nn.OptimConfig.adamw(0.01f32, 0.01f32)
+    }
+
+    let seq_len: u64 = 64u64
+    let max_start = ids.len() - seq_len - 1u64
+    let rng = std.rand.seeded(1337u64)
+    let t0 = std.perf.now_ns()
+
+    for s in 1u64..(steps + 1u64) {
+        // Alternate between start-anchored windows and random windows so prompt prefix converges cleanly
+        let off = if (s % 4u64) == 0u64 { 0u64 } else { rng.below(max_start) }
+        let inp = ids.slice(off, off + seq_len)
+        let tgt = ids.slice(off + 1u64, off + seq_len + 1u64)
+        let lr = marrow_nn.cosine_lr(s - 1u64, 15u64, steps, opt.lr, opt.lr * 0.1f32)
+        let loss = gpt.train_step(inp, tgt, opt, lr, s)?
+        if s == 1u64 || s == steps || (s % 50u64) == 0u64 {
+            out_line("  step ${s}/${steps}  loss=${fmt_fixed2(loss.to_f64())}  lr=${fmt_fixed2(lr.to_f64() * 1000.0)}e-3")
+        }
+    }
+    let train_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    let tok_per_sec = (steps * seq_len).to_f64() / (train_ms / 1000.0)
+    out_line("  Trained in ${fmt_fixed2(train_ms)} ms (${fmt_fixed2(tok_per_sec)} tok/s) | Optim state: ${fmt_kib(gpt.optim_state_bytes())}")
+
+    // Generate sample from trained MarrowGPT
+    let prompt_str = "To be, or not "
+    let prompt_ids = tok.encode(prompt_str)
+    let gen_ids = gpt.generate(prompt_ids, 64u64, 0.0f32, mut rng)?
+    let gen_text = tok.decode(gen_ids)
+    out_line("  Generated (FP32): \"${gen_text}\"")
+
+    // Post-training Q8_0 Quantization & inference verification
+    let qgpt = marrow_nn.QuantizedGPT.from_gpt(gpt)?
+    let fp32_b = params * 4u64
+    let q8_b = qgpt.weight_bytes()
+    let ratio = fp32_b.to_f64() / q8_b.to_f64()
+    let qlogits = qgpt.forward_last_logits(prompt_ids)?
+    let top_q = marrow_core.argmax_slice(qlogits)
+    let top_ch = tok.decode([top_q.to_u32()])
+    out_line("  Quantized Q8_0  : ${fmt_kib(fp32_b)} -> ${fmt_kib(q8_b)} (${fmt_fixed2(ratio)}x smaller) | next token='${top_ch}'")
+
+    if !save_path.is_empty() {
+        let saved_res = try marrow_io.save_gpt(save_path, gpt, tok)
+        match saved_res {
+            .Ok(saved) => out_line("  Saved checkpoint: ${save_path} (${fmt_kib(saved)} with FNV-1a integrity checksum)"),
+            .Err(err) => out_line("  Warning: failed to save checkpoint ${save_path}: ${std.text.show(err)}"),
+        }
+    }
+    let peak_rss = std.perf.peak_rss_bytes() ?? 0u64
+    out_line("  Peak Process RSS: ${fmt_mib(peak_rss)}")
+}
+
+priv fn run_demo_lora() needs { std.sys.Stdio, marrow_core.Compute } fails { marrow_core.Error } {
+    out_line("=== Marrow QLoRA Fine-Tuning Demo (Q8_0 Frozen Base + Rank-4 Adapters) ===")
+    let rng = std.rand.seeded(9001u64)
+    let dim: u64 = 256u64
+    let rank: u64 = 4u64
+    let base = marrow_nn.Linear.new(dim, dim, true, mut rng)
+    let full_train_bytes = base.numel() * 4u64 * 4u64 // weight + grad + adamw m + v
+    let lora = marrow_nn.LoraLinear.from_linear(base, rank, 8.0f32, mut rng)?
+
+    let batch: u64 = 16u64
+    let x = marrow_core.Tensor.randn(marrow_core.Shape.d2(batch, dim), 0.0f32, 0.5f32, mut rng)
+    let target = marrow_core.Tensor.randn(marrow_core.Shape.d2(batch, dim), 0.0f32, 0.5f32, mut rng)
+    let hidden = Vec.filled<f32>(batch * rank, 0.0f32)
+    let out = Vec.filled<f32>(batch * dim, 0.0f32)
+    let dout = Vec.filled<f32>(batch * dim, 0.0f32)
+    let opt = marrow_nn.OptimConfig.lion(0.02f32, 0.0f32)
+
+    let loss_start: f32 = 0.0f32
+    let loss_end: f32 = 0.0f32
+    for s in 1u64..41u64 {
+        lora.forward(x.data, batch, mut hidden, mut out)?
+        let mse: f32 = 0.0f32
+        for i in 0u64..out.len() {
+            let d = out[i] - target.data[i]
+            mse = mse + d * d
+            dout[i] = 2.0f32 * d / out.len().to_f64().to_f32()
+        }
+        mse = mse / out.len().to_f64().to_f32()
+        if s == 1u64 { loss_start = mse }
+        loss_end = mse
+        lora.zero_grad()
+        lora.backward(x.data, hidden, dout, batch)?
+        lora.step(opt, opt.lr, s)?
+    }
+
+    let lora_bytes = lora.resident_bytes()
+    let param_pct = (lora.trainable_params().to_f64() / base.numel().to_f64()) * 100.0
+    let mem_ratio = full_train_bytes.to_f64() / lora_bytes.to_f64()
+    out_line("  Full FP32 AdamW Layer : ${base.numel()} trainable params | ${fmt_kib(full_train_bytes)}")
+    out_line("  Marrow QLoRA (Q8+r=4) : ${lora.trainable_params()} trainable params (${fmt_fixed2(param_pct)}%) | ${fmt_kib(lora_bytes)} (${fmt_fixed2(mem_ratio)}x less memory!)")
+    out_line("  MSE Loss Convergence  : ${fmt_fixed2(loss_start.to_f64())} -> ${fmt_fixed2(loss_end.to_f64())}")
+}
+
+priv fn bench_matmul_size(n: u64, iters: u64) needs { std.sys.Stdio, marrow_core.Compute } fails { marrow_core.Error } {
+    let rng = std.rand.seeded(101u64)
+    let a = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, n), 0.0f32, 0.5f32, mut rng)
+    let b = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, n), 0.0f32, 0.5f32, mut rng)
+    let c = Vec.filled<f32>(n * n, 0.0f32)
+
+    // Warmup
+    marrow_core.Compute.matmul(n, n, n, a.data, b.data, mut c, false, false, 0.0f32)?
+
+    let t0 = std.perf.now_ns()
+    for _i in 0u64..iters {
+        marrow_core.Compute.matmul(n, n, n, a.data, b.data, mut c, false, false, 0.0f32)?
+    }
+    let dt_ns = std.perf.now_ns() - t0
+    let avg_ms = (dt_ns.to_f64() / iters.to_f64()) / 1_000_000.0
+    let flops = 2.0 * n.to_f64() * n.to_f64() * n.to_f64()
+    let gflops = flops / ((dt_ns.to_f64() / iters.to_f64()))
+    let st = marrow_core.Compute.backend_stats()
+    out_line("    [${n}x${n}] ${st.name}: ${fmt_fixed2(avg_ms)} ms/op (${fmt_fixed2(gflops)} GFLOP/s)")
+}
+
+priv fn run_bench_memory_and_quant() needs { std.sys.Stdio, marrow_gpu.Sys } fails { marrow_core.Error } {
+    // 2. Graph Compiler + Liveness Static Arena Memory Planner
+    out_line("")
+    out_line("[2] Activation Memory Savings: Naive Eager (PyTorch-style) vs Marrow Compiled Arena")
+    let seqs: [u64; 3] = [128u64, 512u64, 1024u64]
+    for i in 0u64..3u64 {
+        let seq = seqs[i]
+        let g = marrow_graph.build_transformer_graph(12u64, 2u64, seq, 512u64, 8u64, 1536u64, 8192u64)
+        let plan = marrow_graph.compile_and_plan(mut g, true)
+        let r = plan.report
+        let inf_save = (1.0 - r.arena_inference_bytes.to_f64() / r.naive_eager_bytes.to_f64()) * 100.0
+        let trn_save = (1.0 - r.arena_checkpointed_bytes.to_f64() / r.naive_eager_bytes.to_f64()) * 100.0
+        out_line("    12L Transformer (B=2, T=${seq}, D=512, H=8):")
+        out_line("      Naive Eager (PyTorch)   : ${fmt_mib(r.naive_eager_bytes)} (${r.fused_nodes_eliminated} fusible buffers)")
+        out_line("      After Operator Fusion   : ${fmt_mib(r.after_fusion_bytes)} (FlashAttn + SwiGLU + SoftmaxCE)")
+        out_line("      Marrow Checkpointed Trn : ${fmt_mib(r.arena_checkpointed_bytes)} (-${fmt_fixed2(trn_save)}% vs naive eager)")
+        out_line("      Marrow Inference Arena  : ${fmt_mib(r.arena_inference_bytes)} (-${fmt_fixed2(inf_save)}% vs naive eager)")
+    }
+
+    // 3. Quantization Memory Footprint & Accuracy
+    out_line("")
+    out_line("[3] Weight Quantization (512x512 Weight Matrix — 262,144 params)")
+    let rng = std.rand.seeded(404u64)
+    let w = marrow_core.Tensor.randn(marrow_core.Shape.d2(512u64, 512u64), 0.0f32, 0.5f32, mut rng)
+    let x = marrow_core.Tensor.randn(marrow_core.Shape.d2(16u64, 512u64), 0.0f32, 0.5f32, mut rng)
+    let f16w = marrow_quant.F16Tensor.quantize(w)
+    let q8w = marrow_quant.Q8Tensor.quantize(w.shape, w.data)?
+    let q4w = marrow_quant.Q4Tensor.quantize(w.shape, w.data)?
+    let s16 = marrow_quant.measure_quant_error(w.data, f16w.dequantize().data, f16w.bytes())
+    let s8 = marrow_quant.measure_quant_error(w.data, q8w.dequantize().data, q8w.bytes())
+    let s4 = marrow_quant.measure_quant_error(w.data, q4w.dequantize().data, q4w.bytes())
+
+    let out_q = Vec.filled<f32>(16u64 * 512u64, 0.0f32)
+    let tq8 = std.perf.now_ns()
+    marrow_quant.q8_matmul_t(16u64, 512u64, 512u64, x.data, q8w, mut out_q)?
+    let q8_ms = (std.perf.now_ns() - tq8).to_f64() / 1_000_000.0
+
+    let tq4 = std.perf.now_ns()
+    marrow_quant.q4_matmul_t(16u64, 512u64, 512u64, x.data, q4w, mut out_q)?
+    let q4_ms = (std.perf.now_ns() - tq4).to_f64() / 1_000_000.0
+
+    out_line("    FP32 : ${fmt_kib(w.bytes())}  (1.00x baseline)")
+    out_line("    F16  : ${fmt_kib(f16w.bytes())}  (${fmt_fixed2(s16.compression_ratio.to_f64())}x smaller, SQNR=${fmt_fixed2(s16.sqnr_db.to_f64())} dB)")
+    out_line("    Q8_0 : ${fmt_kib(q8w.bytes())}  (${fmt_fixed2(s8.compression_ratio.to_f64())}x smaller, SQNR=${fmt_fixed2(s8.sqnr_db.to_f64())} dB, SDOT matmul=${fmt_fixed2(q8_ms)} ms)")
+    out_line("    Q4_0 : ${fmt_kib(q4w.bytes())}  (${fmt_fixed2(s4.compression_ratio.to_f64())}x smaller, SQNR=${fmt_fixed2(s4.sqnr_db.to_f64())} dB, nibble matmul=${fmt_fixed2(q4_ms)} ms)")
+
+    // 4. Process RSS & GPU Pool Memory Footprint
+    out_line("")
+    out_line("[4] Live Process & GPU Memory Footprint")
+    let rss = std.perf.rss_bytes() ?? 0u64
+    let peak = std.perf.peak_rss_bytes() ?? 0u64
+    out_line("    Marrow Current RSS   : ${fmt_mib(rss)}")
+    out_line("    Marrow Peak RSS      : ${fmt_mib(peak)} (vs ~350-600 MiB baseline for Python + import torch)")
+    if marrow_gpu.metal_available() {
+        let gpu_alloc = marrow_gpu.query_gpu_allocated_bytes(1i32)
+        out_line("    Metal GPU Pool Alloc : ${fmt_mib(gpu_alloc)} (reusable unified-memory pool)")
+    }
+    if marrow_gpu.cuda_available() {
+        let gpu_alloc = marrow_gpu.query_gpu_allocated_bytes(3i32)
+        out_line("    CUDA VRAM Pool Alloc : ${fmt_mib(gpu_alloc)} (reusable 5-slot VRAM arena)")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, marrow_gpu.Sys } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            print_usage()
+            return 0u8
+        }
+        let cmd = args[0u64]
+        let rest = args.slice(1u64, args.len())
+        let backend = parse_flag_str(rest, "--backend", "auto")
+        let optim = parse_flag_str(rest, "--optim", "lion")
+
+        let ok = try {
+            match cmd {
+                "info" => provide { marrow_gpu.AutoGpu } { run_info() },
+                "train-mlp" => {
+                    let epochs = parse_flag_u64(rest, "--epochs", 150u64)
+                    match backend {
+                        "pure" => provide { marrow_core.Pure } { run_mlp_inner(optim, epochs)? },
+                        "accel" => provide { marrow_gpu.Accelerate } { run_mlp_inner(optim, epochs)? },
+                        "metal" => provide { marrow_gpu.MetalGpu } { run_mlp_inner(optim, epochs)? },
+                        "cuda" => provide { marrow_gpu.CudaGpu } { run_mlp_inner(optim, epochs)? },
+                        _ => provide { marrow_gpu.AutoGpu } { run_mlp_inner(optim, epochs)? },
+                    }
+                },
+                "train-gpt" => {
+                    let steps = parse_flag_u64(rest, "--steps", 250u64)
+                    let save = parse_flag_str(rest, "--save", "")
+                    match backend {
+                        "pure" => provide { marrow_core.Pure } { run_gpt_inner(optim, steps, save)? },
+                        "accel" => provide { marrow_gpu.Accelerate } { run_gpt_inner(optim, steps, save)? },
+                        "metal" => provide { marrow_gpu.MetalGpu } { run_gpt_inner(optim, steps, save)? },
+                        "cuda" => provide { marrow_gpu.CudaGpu } { run_gpt_inner(optim, steps, save)? },
+                        _ => provide { marrow_gpu.AutoGpu } { run_gpt_inner(optim, steps, save)? },
+                    }
+                },
+                "demo-lora" => {
+                    provide { marrow_gpu.AutoGpu } { run_demo_lora()? }
+                },
+                "bench" => {
+                    out_line("=======================================================================")
+                    out_line("  MARROW BENCHMARK SUITE — Blood 0.0.30 (Zero-GC Native LLVM)")
+                    out_line("=======================================================================")
+                    out_line("")
+                    out_line("[1] Dense FP32 MatMul Throughput (Pure Blood SIMD vs GPU vs Accelerate AMX)")
+                    let sizes: [u64; 3] = [256u64, 512u64, 1024u64]
+                    for s_idx in 0u64..3u64 {
+                        let n = sizes[s_idx]
+                        let iters: u64 = if n <= 256u64 { 10u64 } else if n <= 512u64 { 5u64 } else { 3u64 }
+                        if n <= 512u64 {
+                            provide { marrow_core.Pure } { bench_matmul_size(n, iters)? }
+                        }
+                        if marrow_gpu.metal_available() {
+                            provide { marrow_gpu.MetalGpu } { bench_matmul_size(n, iters)? }
+                        }
+                        if marrow_gpu.cuda_available() {
+                            provide { marrow_gpu.CudaGpu } { bench_matmul_size(n, iters)? }
+                        }
+                        if marrow_gpu.accelerate_available() {
+                            provide { marrow_gpu.Accelerate } { bench_matmul_size(n, iters)? }
+                        }
+                    }
+                    run_bench_memory_and_quant()?
+                },
+                _ => print_usage(),
+            }
+            true
+        } catch {
+            marrow_core.Error.InvalidShape { detail } => { out_line("error: invalid shape: ${detail}"); false },
+            marrow_core.Error.ShapeMismatch { expected, got } => { out_line("error: shape mismatch: expected ${expected}, got ${got}"); false },
+            marrow_core.Error.DimMismatch { left, right } => { out_line("error: dim mismatch: ${left} vs ${right}"); false },
+            marrow_core.Error.IndexOutOfBounds { index, len } => { out_line("error: index ${index} out of bounds ${len}"); false },
+            marrow_core.Error.DimensionOverflow => { out_line("error: dimension overflow"); false },
+            marrow_core.Error.BufferTooSmall { expected, actual } => { out_line("error: buffer too small: expected ${expected}, got ${actual}"); false },
+            marrow_core.Error.InvalidQuantBlock { detail } => { out_line("error: quant block: ${detail}"); false },
+            marrow_core.Error.BackendError { detail } => { out_line("error: backend: ${detail}"); false },
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

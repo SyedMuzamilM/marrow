@@ -1,0 +1,135 @@
+/// Compact tensor shapes, data types, errors, and checked dimension arithmetic.
+namespace marrow_core
+
+/// Tensor storage precision / quantization format.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum DType {
+    /// Standard IEEE-754 32-bit float (4 bytes/elem).
+    F32,
+    /// IEEE-754 16-bit half-precision float (2 bytes/elem — 2.0x smaller).
+    F16,
+    /// Block-32 symmetric INT8 quantization (36 bytes per 32 elems — 3.56x smaller).
+    Q8_0,
+    /// Block-32 symmetric 4-bit nibble quantization (20 bytes per 32 elems — 6.40x smaller).
+    Q4_0,
+}
+
+/// Activation function selector for fused kernels (Linear + Bias + Act).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum Activation {
+    None,
+    Relu,
+    Gelu,
+    Silu,
+    Tanh,
+}
+
+/// Core tensor and compute errors.
+@derive(std.Eq, std.Hash, std.Show)
+pub enum Error {
+    InvalidShape { detail: str },
+    ShapeMismatch { expected: u64, got: u64 },
+    DimMismatch { left: u64, right: u64 },
+    IndexOutOfBounds { index: u64, len: u64 },
+    DimensionOverflow,
+    BufferTooSmall { expected: u64, actual: u64 },
+    InvalidQuantBlock { detail: str },
+    BackendError { detail: str },
+}
+
+/// Returns the storage size in bytes for `numel` elements in `dtype`.
+pub fn dtype_bytes(dtype: DType, numel: u64) -> u64 {
+    match dtype {
+        .F32 => numel * 4u64,
+        .F16 => numel * 2u64,
+        .Q8_0 => {
+            let blocks = (numel + 31u64) / 32u64
+            blocks * 36u64
+        },
+        .Q4_0 => {
+            let blocks = (numel + 31u64) / 32u64
+            blocks * 20u64
+        },
+    }
+}
+
+/// Compact up-to-4D shape descriptor stored inline with zero heap allocation.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct Shape {
+    pub rank: u8
+    pub d0: u64
+    pub d1: u64
+    pub d2: u64
+    pub d3: u64
+}
+
+pub fn Shape.scalar() -> Shape {
+    Shape { rank: 0u8, d0: 1u64, d1: 1u64, d2: 1u64, d3: 1u64 }
+}
+
+pub fn Shape.d1(n: u64) -> Shape {
+    Shape { rank: 1u8, d0: n, d1: 1u64, d2: 1u64, d3: 1u64 }
+}
+
+pub fn Shape.d2(rows: u64, cols: u64) -> Shape {
+    Shape { rank: 2u8, d0: rows, d1: cols, d2: 1u64, d3: 1u64 }
+}
+
+pub fn Shape.d3(b: u64, t: u64, c: u64) -> Shape {
+    Shape { rank: 3u8, d0: b, d1: t, d2: c, d3: 1u64 }
+}
+
+pub fn Shape.d4(b: u64, h: u64, t: u64, d: u64) -> Shape {
+    Shape { rank: 4u8, d0: b, d1: h, d2: t, d3: d }
+}
+
+/// Total number of elements in the shape.
+pub fn Shape.numel(s: Shape) -> u64 {
+    if s.rank == 0u8 { return 1u64 }
+    if s.rank == 1u8 { return s.d0 }
+    if s.rank == 2u8 { return s.d0 * s.d1 }
+    if s.rank == 3u8 { return s.d0 * s.d1 * s.d2 }
+    s.d0 * s.d1 * s.d2 * s.d3
+}
+
+/// Size of dimension `axis`.
+pub fn Shape.dim(s: Shape, axis: u8) -> u64 fails { Error } {
+    if axis >= s.rank {
+        fail Error.InvalidShape { detail: "axis out of range" }
+    }
+    if axis == 0u8 { return s.d0 }
+    if axis == 1u8 { return s.d1 }
+    if axis == 2u8 { return s.d2 }
+    s.d3
+}
+
+/// Returns the last dimension (columns / feature width).
+pub fn Shape.last_dim(s: Shape) -> u64 {
+    if s.rank == 0u8 { return 1u64 }
+    if s.rank == 1u8 { return s.d0 }
+    if s.rank == 2u8 { return s.d1 }
+    if s.rank == 3u8 { return s.d2 }
+    s.d3
+}
+
+/// Returns the product of all leading dimensions before the last axis.
+pub fn Shape.outer_rows(s: Shape) -> u64 {
+    if s.rank <= 1u8 { return 1u64 }
+    if s.rank == 2u8 { return s.d0 }
+    if s.rank == 3u8 { return s.d0 * s.d1 }
+    s.d0 * s.d1 * s.d2
+}
+
+/// Checked byte size in FP32.
+pub fn Shape.f32_bytes(s: Shape) -> u64 {
+    s.numel() * 4u64
+}
+
+/// Human-readable shape string, e.g. `[32, 128]`.
+pub fn Shape.format(s: Shape) -> str {
+    if s.rank == 0u8 { return "[]" }
+    if s.rank == 1u8 { return "[${s.d0}]" }
+    if s.rank == 2u8 { return "[${s.d0}, ${s.d1}]" }
+    if s.rank == 3u8 { return "[${s.d0}, ${s.d1}, ${s.d2}]" }
+    "[${s.d0}, ${s.d1}, ${s.d2}, ${s.d3}]"
+}

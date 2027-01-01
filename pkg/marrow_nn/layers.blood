@@ -1,0 +1,432 @@
+/// Core neural network layers: Linear, QuantizedLinear (Q8/Q4), LoraLinear (Q8 base + low-rank
+/// trainable adapters), RmsNorm, Embedding, and a trainable MLP classifier.
+namespace marrow_nn
+
+/// Dense linear projection `y = x @ W^T + b` with W stored as `[out_features, in_features]`.
+pub struct Linear {
+    pub in_features: u64
+    pub out_features: u64
+    pub has_bias: bool
+    pub w: Param
+    pub b: Param
+}
+
+pub fn Linear.new(in_features: u64, out_features: u64, has_bias: bool, mut rng: std.rand.Rng) -> Linear {
+    let w_t = marrow_core.Tensor.kaiming_normal(
+        marrow_core.Shape.d2(out_features, in_features),
+        in_features,
+        mut rng,
+    )
+    let b_p = if has_bias {
+        Param.zeros(marrow_core.Shape.d1(out_features))
+    } else {
+        Param.zeros(marrow_core.Shape.d1(0u64))
+    }
+    Linear {
+        in_features: in_features,
+        out_features: out_features,
+        has_bias: has_bias,
+        w: Param.from_tensor(move w_t),
+        b: move b_p,
+    }
+}
+
+/// Forward pass: `out[m, out_features] = act(x[m, in_features] @ W^T + b)`.
+pub fn Linear.forward(
+    l: Linear,
+    x: [f32],
+    m: u64,
+    act: marrow_core.Activation,
+    mut out: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    marrow_core.Compute.fused_linear_bias_act(
+        m, l.out_features, l.in_features,
+        x, l.w.data, l.b.data, l.has_bias, true, act, mut out,
+    )?
+}
+
+/// Backward pass given `dout[m, out_features]` (post-activation derivative already applied if needed):
+/// - Accumulates `dW[out, in] += dout^T @ x`
+/// - Accumulates `db[out] += sum_r dout[r, :]`
+/// - Accumulates `dx[m, in] += dout @ W` (when `compute_dx == true`)
+pub fn Linear.backward(
+    mut l: Linear,
+    x: [f32],
+    dout: [f32],
+    m: u64,
+    mut dx: [f32],
+    compute_dx: bool,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    // dW += dout^T @ x  (dout is [m, out], x is [m, in] -> trans_a=true, m_out=out, n_out=in, k=m)
+    marrow_core.Compute.matmul(
+        l.out_features, l.in_features, m,
+        dout, x, mut l.w.grad, true, false, 1.0f32,
+    )?
+    if l.has_bias {
+        for r in 0u64..m {
+            let off = r * l.out_features
+            for c in 0u64..l.out_features {
+                l.b.grad[c] = l.b.grad[c] + dout[off + c]
+            }
+        }
+    }
+    if compute_dx {
+        // dx += dout @ W  (dout is [m, out], W is [out, in] -> trans_a=false, trans_b=false)
+        marrow_core.Compute.matmul(
+            m, l.in_features, l.out_features,
+            dout, l.w.data, mut dx, false, false, 1.0f32,
+        )?
+    }
+}
+
+pub fn Linear.zero_grad(mut l: Linear) {
+    l.w.zero_grad()
+    if l.has_bias { l.b.zero_grad() }
+}
+
+pub fn Linear.step(mut l: Linear, cfg: OptimConfig, lr: f32, step_num: u64) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    step_param(mut l.w, cfg, lr, step_num, true)?
+    if l.has_bias {
+        step_param(mut l.b, cfg, lr, step_num, false)?
+    }
+}
+
+pub fn Linear.numel(l: Linear) -> u64 {
+    l.w.numel() + l.b.numel()
+}
+
+pub fn Linear.resident_bytes(l: Linear) -> u64 {
+    l.w.resident_bytes() + l.b.resident_bytes()
+}
+
+pub fn Linear.optim_state_bytes(l: Linear) -> u64 {
+    l.w.optim_state_bytes() + l.b.optim_state_bytes()
+}
+
+/// QLoRA-style low-rank adaptation layer:
+/// - Base weight is frozen and quantized to **Q8_0 (3.56x smaller than FP32, 0 grad/optim bytes!)**
+/// - Only low-rank adapters `A [rank, in]` and `B [out, rank]` are trained!
+pub struct LoraLinear {
+    pub in_features: u64
+    pub out_features: u64
+    pub rank: u64
+    pub scale: f32
+    pub base_q8: marrow_quant.Q8Tensor
+    pub bias: Vec<f32>
+    pub has_bias: bool
+    pub lora_a: Param
+    pub lora_b: Param
+}
+
+pub fn LoraLinear.from_linear(l: Linear, rank: u64, alpha: f32, mut rng: std.rand.Rng) -> LoraLinear fails { marrow_core.Error } {
+    let base_q8 = marrow_quant.Q8Tensor.quantize(l.w.shape, l.w.data)?
+    let a_t = marrow_core.Tensor.kaiming_normal(
+        marrow_core.Shape.d2(rank, l.in_features),
+        l.in_features,
+        mut rng,
+    )
+    let b_p = Param.zeros(marrow_core.Shape.d2(l.out_features, rank))
+    let sc = alpha / rank.to_f64().to_f32()
+    LoraLinear {
+        in_features: l.in_features,
+        out_features: l.out_features,
+        rank: rank,
+        scale: sc,
+        base_q8: move base_q8,
+        bias: l.b.data.clone(),
+        has_bias: l.has_bias,
+        lora_a: Param.from_tensor(move a_t),
+        lora_b: move b_p,
+    }
+}
+
+/// Forward pass: `out = x @ W_q8^T + bias + scale * (x @ A^T) @ B^T`.
+/// Writes intermediate `hidden[m, rank] = x @ A^T` for backward pass.
+pub fn LoraLinear.forward(
+    l: LoraLinear,
+    x: [f32],
+    m: u64,
+    mut hidden: [f32],
+    mut out: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    // 1. Frozen quantized base projection (zero FP32 base matrix materialization!)
+    marrow_quant.q8_matmul_t(m, l.out_features, l.in_features, x, l.base_q8, mut out)?
+    if l.has_bias {
+        for r in 0u64..m {
+            let off = r * l.out_features
+            for c in 0u64..l.out_features {
+                out[off + c] = out[off + c] + l.bias[c]
+            }
+        }
+    }
+    // 2. Low-rank residual: hidden[m, r] = x[m, in] @ A[r, in]^T
+    marrow_core.Compute.matmul(m, l.rank, l.in_features, x, l.lora_a.data, mut hidden, false, true, 0.0f32)?
+    // 3. out[m, out] += scale * hidden[m, r] @ B[out, r]^T
+    let delta = Vec.filled<f32>(m * l.out_features, 0.0f32)
+    marrow_core.Compute.matmul(m, l.out_features, l.rank, hidden, l.lora_b.data, mut delta, false, true, 0.0f32)?
+    for i in 0u64..(m * l.out_features) {
+        out[i] = out[i] + l.scale * delta[i]
+    }
+}
+
+/// Backward pass updates ONLY low-rank adapters A and B (zero gradient memory for frozen base!).
+pub fn LoraLinear.backward(
+    mut l: LoraLinear,
+    x: [f32],
+    hidden: [f32],
+    dout: [f32],
+    m: u64,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    // Scaled dout
+    let sdout = Vec.filled<f32>(m * l.out_features, 0.0f32)
+    for i in 0u64..(m * l.out_features) {
+        sdout[i] = dout[i] * l.scale
+    }
+    // dB[out, r] += sdout^T @ hidden
+    marrow_core.Compute.matmul(l.out_features, l.rank, m, sdout, hidden, mut l.lora_b.grad, true, false, 1.0f32)?
+    // dhidden[m, r] = sdout[m, out] @ B[out, r]
+    let dhidden = Vec.filled<f32>(m * l.rank, 0.0f32)
+    marrow_core.Compute.matmul(m, l.rank, l.out_features, sdout, l.lora_b.data, mut dhidden, false, false, 0.0f32)?
+    // dA[r, in] += dhidden^T @ x
+    marrow_core.Compute.matmul(l.rank, l.in_features, m, dhidden, x, mut l.lora_a.grad, true, false, 1.0f32)?
+}
+
+pub fn LoraLinear.zero_grad(mut l: LoraLinear) {
+    l.lora_a.zero_grad()
+    l.lora_b.zero_grad()
+}
+
+pub fn LoraLinear.step(mut l: LoraLinear, cfg: OptimConfig, lr: f32, step_num: u64) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    step_param(mut l.lora_a, cfg, lr, step_num, true)?
+    step_param(mut l.lora_b, cfg, lr, step_num, true)?
+}
+
+pub fn LoraLinear.trainable_params(l: LoraLinear) -> u64 {
+    l.lora_a.numel() + l.lora_b.numel()
+}
+
+pub fn LoraLinear.resident_bytes(l: LoraLinear) -> u64 {
+    l.base_q8.bytes() + l.bias.len() * 4u64 + l.lora_a.resident_bytes() + l.lora_b.resident_bytes()
+}
+
+/// RMSNorm layer (`out = x * rsqrt(mean(x^2) + eps) * gamma`).
+pub struct RmsNorm {
+    pub dim: u64
+    pub eps: f32
+    pub gamma: Param
+}
+
+pub fn RmsNorm.new(dim: u64, eps: f32 = 1.0e-5f32) -> RmsNorm {
+    RmsNorm {
+        dim: dim,
+        eps: eps,
+        gamma: Param.ones(marrow_core.Shape.d1(dim)),
+    }
+}
+
+pub fn RmsNorm.forward(
+    rn: RmsNorm,
+    x: [f32],
+    rows: u64,
+    mut out: [f32],
+    mut rstd: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    marrow_core.Compute.fused_rmsnorm_fwd(rows, rn.dim, rn.eps, x, rn.gamma.data, mut out, mut rstd)?
+}
+
+pub fn RmsNorm.backward(
+    mut rn: RmsNorm,
+    x: [f32],
+    rstd: [f32],
+    dout: [f32],
+    rows: u64,
+    mut dx: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    marrow_core.Compute.fused_rmsnorm_bwd(rows, rn.dim, x, rn.gamma.data, rstd, dout, mut dx, mut rn.gamma.grad)?
+}
+
+pub fn RmsNorm.zero_grad(mut rn: RmsNorm) {
+    rn.gamma.zero_grad()
+}
+
+pub fn RmsNorm.step(mut rn: RmsNorm, cfg: OptimConfig, lr: f32, step_num: u64) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    step_param(mut rn.gamma, cfg, lr, step_num, false)?
+}
+
+/// Token Embedding lookup table `[vocab_size, dim]`.
+pub struct Embedding {
+    pub vocab_size: u64
+    pub dim: u64
+    pub weight: Param
+}
+
+pub fn Embedding.new(vocab_size: u64, dim: u64, mut rng: std.rand.Rng) -> Embedding {
+    let t = marrow_core.Tensor.randn(marrow_core.Shape.d2(vocab_size, dim), 0.0f32, 0.04f32, mut rng)
+    Embedding {
+        vocab_size: vocab_size,
+        dim: dim,
+        weight: Param.from_tensor(move t),
+    }
+}
+
+pub fn Embedding.forward(e: Embedding, tokens: [u32], mut out: [f32]) fails { marrow_core.Error } {
+    let n = tokens.len()
+    if out.len() < n * e.dim {
+        fail marrow_core.Error.BufferTooSmall { expected: n * e.dim, actual: out.len() }
+    }
+    for i in 0u64..n {
+        let tok = tokens[i].to_u64()
+        if tok >= e.vocab_size {
+            fail marrow_core.Error.IndexOutOfBounds { index: tok, len: e.vocab_size }
+        }
+        let src = tok * e.dim
+        let dst = i * e.dim
+        for d in 0u64..e.dim {
+            out[dst + d] = e.weight.data[src + d]
+        }
+    }
+}
+
+pub fn Embedding.backward(mut e: Embedding, tokens: [u32], dout: [f32]) fails { marrow_core.Error } {
+    let n = tokens.len()
+    for i in 0u64..n {
+        let tok = tokens[i].to_u64()
+        if tok >= e.vocab_size {
+            fail marrow_core.Error.IndexOutOfBounds { index: tok, len: e.vocab_size }
+        }
+        let dst = tok * e.dim
+        let src = i * e.dim
+        for d in 0u64..e.dim {
+            e.weight.grad[dst + d] = e.weight.grad[dst + d] + dout[src + d]
+        }
+    }
+}
+
+pub fn Embedding.zero_grad(mut e: Embedding) {
+    e.weight.zero_grad()
+}
+
+pub fn Embedding.step(mut e: Embedding, cfg: OptimConfig, lr: f32, step_num: u64) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    step_param(mut e.weight, cfg, lr, step_num, true)?
+}
+
+/// 3-Layer MLP (`in -> h1 (GELU) -> h2 (GELU) -> out`) with pre-allocated zero-alloc workspace buffers.
+pub struct Mlp3 {
+    pub l1: Linear
+    pub l2: Linear
+    pub l3: Linear
+    // Pre-allocated activation arena buffers reused across all epochs (0 heap allocs/step!)
+    pub z1: Vec<f32>
+    pub a1: Vec<f32>
+    pub z2: Vec<f32>
+    pub a2: Vec<f32>
+    pub logits: Vec<f32>
+    pub dlogits: Vec<f32>
+    pub da2: Vec<f32>
+    pub da1: Vec<f32>
+}
+
+pub fn Mlp3.new(
+    in_dim: u64,
+    h1: u64,
+    h2: u64,
+    out_dim: u64,
+    max_batch: u64,
+    mut rng: std.rand.Rng,
+) -> Mlp3 {
+    Mlp3 {
+        l1: Linear.new(in_dim, h1, true, mut rng),
+        l2: Linear.new(h1, h2, true, mut rng),
+        l3: Linear.new(h2, out_dim, true, mut rng),
+        z1: Vec.filled<f32>(max_batch * h1, 0.0f32),
+        a1: Vec.filled<f32>(max_batch * h1, 0.0f32),
+        z2: Vec.filled<f32>(max_batch * h2, 0.0f32),
+        a2: Vec.filled<f32>(max_batch * h2, 0.0f32),
+        logits: Vec.filled<f32>(max_batch * out_dim, 0.0f32),
+        dlogits: Vec.filled<f32>(max_batch * out_dim, 0.0f32),
+        da2: Vec.filled<f32>(max_batch * h2, 0.0f32),
+        da1: Vec.filled<f32>(max_batch * h1, 0.0f32),
+    }
+}
+
+/// One full zero-allocation forward + fused softmax-CE + backward + optimizer training step!
+pub fn Mlp3.train_step(
+    mut m: Mlp3,
+    x: [f32],
+    targets: [u32],
+    batch: u64,
+    cfg: OptimConfig,
+    lr: f32,
+    step_num: u64,
+) -> f32 needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let h1 = m.l1.out_features
+    let h2 = m.l2.out_features
+    let out_dim = m.l3.out_features
+
+    // Forward (zero heap allocations!)
+    m.l1.forward(x, batch, .None, mut m.z1)?
+    for i in 0u64..(batch * h1) {
+        m.a1[i] = marrow_core.eval_activation(.Gelu, m.z1[i])
+    }
+    m.l2.forward(m.a1, batch, .None, mut m.z2)?
+    for i in 0u64..(batch * h2) {
+        m.a2[i] = marrow_core.eval_activation(.Gelu, m.z2[i])
+    }
+    m.l3.forward(m.a2, batch, .None, mut m.logits)?
+
+    // Fused Softmax + Cross-Entropy loss + dlogits in ONE pass (no probability matrix!)
+    let loss = marrow_core.Compute.fused_softmax_ce(batch, out_dim, m.logits, targets, mut m.dlogits, true)?
+
+    // Zero grads & backward
+    m.l1.zero_grad()
+    m.l2.zero_grad()
+    m.l3.zero_grad()
+    for i in 0u64..(batch * h2) { m.da2[i] = 0.0f32 }
+    for i in 0u64..(batch * h1) { m.da1[i] = 0.0f32 }
+
+    m.l3.backward(m.a2, m.dlogits, batch, mut m.da2, true)?
+    for i in 0u64..(batch * h2) {
+        m.da2[i] = m.da2[i] * marrow_core.eval_activation_grad(.Gelu, m.z2[i])
+    }
+    m.l2.backward(m.a1, m.da2, batch, mut m.da1, true)?
+    for i in 0u64..(batch * h1) {
+        m.da1[i] = m.da1[i] * marrow_core.eval_activation_grad(.Gelu, m.z1[i])
+    }
+    let dummy_dx: [f32; 1] = [0.0f32]
+    m.l1.backward(x, m.da1, batch, mut dummy_dx, false)?
+
+    // Optimizer step
+    m.l1.step(cfg, lr, step_num)?
+    m.l2.step(cfg, lr, step_num)?
+    m.l3.step(cfg, lr, step_num)?
+    loss
+}
+
+/// Evaluate classification accuracy on `[batch, in_dim]`.
+pub fn Mlp3.eval_accuracy(
+    mut m: Mlp3,
+    x: [f32],
+    targets: [u32],
+    batch: u64,
+) -> f32 needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let out_dim = m.l3.out_features
+    m.l1.forward(x, batch, .Gelu, mut m.a1)?
+    m.l2.forward(m.a1, batch, .Gelu, mut m.a2)?
+    m.l3.forward(m.a2, batch, .None, mut m.logits)?
+    let correct: u64 = 0u64
+    for r in 0u64..batch {
+        let off = r * out_dim
+        let best_c: u64 = 0u64
+        let best_v = m.logits[off]
+        for c in 1u64..out_dim {
+            if m.logits[off + c] > best_v {
+                best_v = m.logits[off + c]
+                best_c = c
+            }
+        }
+        if best_c == targets[r].to_u64() {
+            correct += 1u64
+        }
+    }
+    (correct.to_f64() / batch.to_f64()).to_f32()
+}

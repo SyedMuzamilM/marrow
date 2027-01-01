@@ -1,0 +1,111 @@
+/// Unit tests for Marrow neural network layers, Lion vs AdamW memory, LoRA Q8 fine-tuning,
+/// MLP convergence, and MarrowGPT training + quantized Q8_0 inference!
+namespace marrow_nn
+
+test "lion optimizer uses 50% less state memory than adamw and converges on MLP" {
+    provide { marrow_core.Pure } {
+        let rng = std.rand.seeded(7u64)
+        // XOR-like 4-quadrant dataset (batch=16, in=2, classes=2)
+        let x: Vec<f32> = []
+        let y: Vec<u32> = []
+        for i in 0u64..16u64 {
+            let sx = if (i & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+            let sy = if ((i >> 1u64) & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+            x.push(sx + rng.range_f32(-0.15f32, 0.15f32))
+            x.push(sy + rng.range_f32(-0.15f32, 0.15f32))
+            let cls: u32 = if (sx * sy) > 0.0f32 { 1u32 } else { 0u32 }
+            y.push(cls)
+        }
+
+        let m_lion = Mlp3.new(2u64, 16u64, 16u64, 2u64, 16u64, mut rng)
+        let m_adam = Mlp3.new(2u64, 16u64, 16u64, 2u64, 16u64, mut rng)
+        let opt_lion = OptimConfig.lion(0.03f32, 0.01f32)
+        let opt_adam = OptimConfig.adamw(0.05f32, 0.01f32)
+
+        let loss0 = m_lion.train_step(x, y, 16u64, opt_lion, opt_lion.lr, 1u64)?
+        let _la0 = m_adam.train_step(x, y, 16u64, opt_adam, opt_adam.lr, 1u64)?
+
+        // Verify Lion uses EXACTLY 50% of AdamW's optimizer state bytes!
+        let lion_bytes = m_lion.l1.optim_state_bytes() + m_lion.l2.optim_state_bytes() + m_lion.l3.optim_state_bytes()
+        let adam_bytes = m_adam.l1.optim_state_bytes() + m_adam.l2.optim_state_bytes() + m_adam.l3.optim_state_bytes()
+        assert lion_bytes * 2u64 == adam_bytes
+
+        let loss_last = loss0
+        for s in 2u64..80u64 {
+            loss_last = m_lion.train_step(x, y, 16u64, opt_lion, opt_lion.lr, s)?
+        }
+        assert loss_last < loss0 * 0.25f32
+        let acc = m_lion.eval_accuracy(x, y, 16u64)?
+        assert acc >= 0.9f32
+    }
+}
+
+test "lora q8 adapter reduces trainable params by >85% and converges" {
+    provide { marrow_core.Pure } {
+        let rng = std.rand.seeded(123u64)
+        let base = Linear.new(64u64, 64u64, true, mut rng)
+        let full_params = base.numel()
+        let lora = LoraLinear.from_linear(base, 4u64, 8.0f32, mut rng)?
+        assert lora.trainable_params() * 6u64 < full_params
+
+        // Train LoRA to map x -> target y
+        let x = marrow_core.Tensor.randn(marrow_core.Shape.d2(4u64, 64u64), 0.0f32, 0.5f32, mut rng)
+        let target = marrow_core.Tensor.randn(marrow_core.Shape.d2(4u64, 64u64), 0.0f32, 0.5f32, mut rng)
+        let hidden = Vec.filled<f32>(4u64 * 4u64, 0.0f32)
+        let out = Vec.filled<f32>(4u64 * 64u64, 0.0f32)
+        let dout = Vec.filled<f32>(4u64 * 64u64, 0.0f32)
+        let opt = OptimConfig.adamw(0.05f32, 0.0f32)
+
+        let err0: f32 = 0.0f32
+        let err_end: f32 = 0.0f32
+        for step in 1u64..40u64 {
+            lora.forward(x.data, 4u64, mut hidden, mut out)?
+            let mse: f32 = 0.0f32
+            for i in 0u64..out.len() {
+                let diff = out[i] - target.data[i]
+                mse = mse + diff * diff
+                dout[i] = 2.0f32 * diff / out.len().to_f64().to_f32()
+            }
+            if step == 1u64 { err0 = mse }
+            err_end = mse
+            lora.zero_grad()
+            lora.backward(x.data, hidden, dout, 4u64)?
+            lora.step(opt, opt.lr, step)?
+        }
+        assert err_end < err0 * 0.5f32
+    }
+}
+
+test "marrow gpt trains with flash attention + rope + swiglu and quantizes to q8_0" {
+    provide { marrow_core.Pure } {
+        let corpus = "to be or not to be that is the question "
+        let tok = CharTokenizer.from_text(corpus)
+        let ids = tok.encode(corpus)
+        let cfg = GptConfig {
+            vocab_size: tok.vocab_size(),
+            max_seq: 32u64,
+            n_layers: 1u64,
+            n_heads: 2u64,
+            d_model: 32u64,
+            d_ff: 64u64,
+        }
+        let gpt = MarrowGPT.new(cfg, 42u64)
+        let inp = ids.slice(0u64, 24u64)
+        let tgt = ids.slice(1u64, 25u64)
+        let opt = OptimConfig.adamw(0.02f32, 0.01f32)
+
+        let loss0 = gpt.train_step(inp, tgt, opt, opt.lr, 1u64)?
+        let loss_last = loss0
+        for s in 2u64..35u64 {
+            loss_last = gpt.train_step(inp, tgt, opt, opt.lr, s)?
+        }
+        assert loss_last < loss0 * 0.35f32
+
+        // Post-training Q8_0 quantization & forward check
+        let qgpt = QuantizedGPT.from_gpt(gpt)?
+        let fp32_weight_bytes = gpt.total_params() * 4u64
+        assert qgpt.weight_bytes() * 2u64 < fp32_weight_bytes
+        let qlogits = qgpt.forward_last_logits(inp)?
+        assert qlogits.len() == cfg.vocab_size
+    }
+}

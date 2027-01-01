@@ -1,0 +1,136 @@
+/// Unit tests for marrow_core shapes, tensors, SIMD matmul, RMSNorm, softmax+CE, and FlashAttention.
+namespace marrow_core
+
+test "shape numel and dtype compression ratios" {
+    let s = Shape.d3(4u64, 128u64, 256u64)
+    assert s.numel() == 131072u64
+    assert s.outer_rows() == 512u64
+    assert s.last_dim() == 256u64
+    assert dtype_bytes(.F32, 1024u64) == 4096u64
+    assert dtype_bytes(.F16, 1024u64) == 2048u64
+    assert dtype_bytes(.Q8_0, 1024u64) == 1152u64
+    assert dtype_bytes(.Q4_0, 1024u64) == 640u64
+}
+
+test "pure simd matmul matches analytical reference across transpose modes" {
+    provide { Pure } {
+        let a: [f32; 6] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32] // [2, 3]
+        let b: [f32; 6] = [7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32, 12.0f32] // [3, 2]
+        let out: [f32; 4] = [0.0f32; 4]
+        Compute.matmul(2u64, 2u64, 3u64, a, b, mut out, false, false, 0.0f32)?
+        // [1*7+2*9+3*11, 1*8+2*10+3*12] = [58, 64]
+        // [4*7+5*9+6*11, 4*8+5*10+6*12] = [139, 154]
+        assert std.f32.abs(out[0u64] - 58.0f32) < 1.0e-4f32
+        assert std.f32.abs(out[1u64] - 64.0f32) < 1.0e-4f32
+        assert std.f32.abs(out[2u64] - 139.0f32) < 1.0e-4f32
+        assert std.f32.abs(out[3u64] - 154.0f32) < 1.0e-4f32
+
+        // Test trans_b: [2, 3] @ [2, 3]^T = [2, 2]
+        let out_tb: [f32; 4] = [0.0f32; 4]
+        Compute.matmul(2u64, 2u64, 3u64, a, a, mut out_tb, false, true, 0.0f32)?
+        assert std.f32.abs(out_tb[0u64] - 14.0f32) < 1.0e-4f32
+        assert std.f32.abs(out_tb[1u64] - 32.0f32) < 1.0e-4f32
+        assert std.f32.abs(out_tb[2u64] - 32.0f32) < 1.0e-4f32
+        assert std.f32.abs(out_tb[3u64] - 77.0f32) < 1.0e-4f32
+    }
+}
+
+test "fused softmax cross-entropy matches numerical finite difference gradient" {
+    provide { Pure } {
+        let logits: [f32; 6] = [1.2f32, -0.5f32, 0.3f32, -0.2f32, 2.0f32, 0.1f32]
+        let targets: [u32; 2] = [0u32, 1u32]
+        let dlogits: [f32; 6] = [0.0f32; 6]
+        let loss = Compute.fused_softmax_ce(2u64, 3u64, logits, targets, mut dlogits, true)?
+        assert loss > 0.0f32 && loss < 2.0f32
+
+        let eps: f32 = 1.0e-3f32
+        let dummy: [f32; 6] = [0.0f32; 6]
+        for idx in 0u64..6u64 {
+            let lp = logits.to_vec()
+            let lm = logits.to_vec()
+            lp[idx] = lp[idx] + eps
+            lm[idx] = lm[idx] - eps
+            let l_plus = Compute.fused_softmax_ce(2u64, 3u64, lp, targets, mut dummy, false)?
+            let l_minus = Compute.fused_softmax_ce(2u64, 3u64, lm, targets, mut dummy, false)?
+            let num_grad = (l_plus - l_minus) / (2.0f32 * eps)
+            assert std.f32.abs(dlogits[idx] - num_grad) < 2.0e-3f32
+        }
+    }
+}
+
+test "fused flash attention forward and backward match finite differences" {
+    provide { Pure } {
+        let rng = std.rand.seeded(42u64)
+        let bh: u64 = 2u64
+        let t: u64 = 4u64
+        let d: u64 = 4u64
+        let n = bh * t * d
+        let q = Tensor.randn(Shape.d3(bh, t, d), 0.0f32, 0.5f32, mut rng)
+        let k = Tensor.randn(Shape.d3(bh, t, d), 0.0f32, 0.5f32, mut rng)
+        let v = Tensor.randn(Shape.d3(bh, t, d), 0.0f32, 0.5f32, mut rng)
+        let out = Vec.filled<f32>(n, 0.0f32)
+        let lse = Vec.filled<f32>(bh * t, 0.0f32)
+        Compute.fused_flash_attn_fwd(bh, t, d, true, q.data, k.data, v.data, mut out, mut lse)?
+
+        let dout = Tensor.randn(Shape.d3(bh, t, d), 0.0f32, 0.5f32, mut rng)
+        let dq = Vec.filled<f32>(n, 0.0f32)
+        let dk = Vec.filled<f32>(n, 0.0f32)
+        let dv = Vec.filled<f32>(n, 0.0f32)
+        Compute.fused_flash_attn_bwd(bh, t, d, true, q.data, k.data, v.data, out, lse, dout.data, mut dq, mut dk, mut dv)?
+
+        // Finite-difference check on Q[0..4]
+        let eps: f32 = 1.0e-3f32
+        for idx in 0u64..4u64 {
+            let qp = q.data.clone()
+            let qm = q.data.clone()
+            qp[idx] = qp[idx] + eps
+            qm[idx] = qm[idx] - eps
+            let op = Vec.filled<f32>(n, 0.0f32)
+            let om = Vec.filled<f32>(n, 0.0f32)
+            let lp = Vec.filled<f32>(bh * t, 0.0f32)
+            let lm = Vec.filled<f32>(bh * t, 0.0f32)
+            Compute.fused_flash_attn_fwd(bh, t, d, true, qp, k.data, v.data, mut op, mut lp)?
+            Compute.fused_flash_attn_fwd(bh, t, d, true, qm, k.data, v.data, mut om, mut lm)?
+            let fp = simd_dot_f32(op, 0u64, dout.data, 0u64, n)
+            let fm = simd_dot_f32(om, 0u64, dout.data, 0u64, n)
+            let num = (fp - fm) / (2.0f32 * eps)
+            assert std.f32.abs(dq[idx] - num) < 3.0e-3f32
+        }
+    }
+}
+
+test "fused rmsnorm forward and backward match finite differences" {
+    provide { Pure } {
+        let rng = std.rand.seeded(99u64)
+        let rows: u64 = 2u64
+        let cols: u64 = 8u64
+        let x = Tensor.randn(Shape.d2(rows, cols), 0.0f32, 1.0f32, mut rng)
+        let g = Tensor.randn(Shape.d1(cols), 1.0f32, 0.2f32, mut rng)
+        let out = Vec.filled<f32>(rows * cols, 0.0f32)
+        let rstd = Vec.filled<f32>(rows, 0.0f32)
+        Compute.fused_rmsnorm_fwd(rows, cols, 1.0e-5f32, x.data, g.data, mut out, mut rstd)?
+
+        let dout = Tensor.randn(Shape.d2(rows, cols), 0.0f32, 0.5f32, mut rng)
+        let dx = Vec.filled<f32>(rows * cols, 0.0f32)
+        let dg = Vec.filled<f32>(cols, 0.0f32)
+        Compute.fused_rmsnorm_bwd(rows, cols, x.data, g.data, rstd, dout.data, mut dx, mut dg)?
+
+        let eps: f32 = 1.0e-3f32
+        for idx in 0u64..4u64 {
+            let xp = x.data.clone()
+            let xm = x.data.clone()
+            xp[idx] = xp[idx] + eps
+            xm[idx] = xm[idx] - eps
+            let op = Vec.filled<f32>(rows * cols, 0.0f32)
+            let om = Vec.filled<f32>(rows * cols, 0.0f32)
+            let rp = Vec.filled<f32>(rows, 0.0f32)
+            let rm = Vec.filled<f32>(rows, 0.0f32)
+            Compute.fused_rmsnorm_fwd(rows, cols, 1.0e-5f32, xp, g.data, mut op, mut rp)?
+            Compute.fused_rmsnorm_fwd(rows, cols, 1.0e-5f32, xm, g.data, mut om, mut rm)?
+            let fp = simd_dot_f32(op, 0u64, dout.data, 0u64, rows * cols)
+            let fm = simd_dot_f32(om, 0u64, dout.data, 0u64, rows * cols)
+            let num = (fp - fm) / (2.0f32 * eps)
+            assert std.f32.abs(dx[idx] - num) < 3.0e-3f32
+        }
+    }
+}

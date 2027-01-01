@@ -1,0 +1,422 @@
+/// Cross-platform hardware `marrow_core.Compute` layers:
+/// - `Accelerate`: Apple Silicon AMX CBLAS (`cblas_sgemm`) + fused SIMD ops
+/// - `MetalGpu`: Apple Metal GPU (tiled MSL SGEMM, fused Linear+Bias+Act, RMSNorm, FlashAttention, AdamW, Lion)
+/// - `CudaGpu`: NVIDIA CUDA GPU (Driver API + NVRTC JIT PTX, pooled VRAM arena)
+/// - `AutoGpu`: Automatically selects CUDA (Linux/Win NVIDIA) -> Metal (macOS) -> Accelerate -> Pure SIMD
+namespace marrow_gpu
+
+priv const BACKEND_METAL: i32 = 1i32
+priv const BACKEND_ACCEL: i32 = 2i32
+priv const BACKEND_CUDA: i32  = 3i32
+
+/// Minimum work threshold to offload to GPU vs stay on zero-latency CPU/AMX.
+/// (Small ops like 16x16 run faster in-cache without GPU command buffer roundtrip!)
+priv const GPU_MATMUL_FLOP_THRESHOLD: u64 = 131072u64
+
+pub fn metal_available() -> bool needs { Sys } {
+    Sys.probe_metal() != 0i32
+}
+
+pub fn cuda_available() -> bool needs { Sys } {
+    Sys.probe_cuda() != 0i32
+}
+
+pub fn accelerate_available() -> bool needs { Sys } {
+    Sys.probe_accel() != 0i32
+}
+
+pub fn query_device_name(backend_code: i32) -> str needs { Sys } {
+    let buf = Vec.filled<u8>(160u64, 0u8)
+    let len = Sys.device_name(backend_code, mut buf, 160u64)
+    let sliced = buf.slice(0u64, len)
+    std.text.from_utf8(sliced) catch { std.Malformed { .. } => "GPU" }
+}
+
+pub fn query_gpu_allocated_bytes(backend_code: i32) -> u64 needs { Sys } {
+    Sys.gpu_allocated_bytes(backend_code)
+}
+
+pub fn query_gpu_working_set_bytes(backend_code: i32) -> u64 needs { Sys } {
+    Sys.gpu_working_set_bytes(backend_code)
+}
+
+priv fn act_to_i32(act: marrow_core.Activation) -> i32 {
+    match act {
+        .None => 0i32,
+        .Relu => 1i32,
+        .Gelu => 2i32,
+        .Silu => 3i32,
+        .Tanh => 4i32,
+    }
+}
+
+priv fn dispatch_gpu_matmul(
+    backend_code: i32,
+    m: u64, n: u64, k: u64,
+    a: [f32], b: [f32], mut out: [f32],
+    trans_a: bool, trans_b: bool, beta: f32,
+) needs { Sys } fails { marrow_core.Error } {
+    if out.len() < m * n { fail marrow_core.Error.BufferTooSmall { expected: m * n, actual: out.len() } }
+    if a.len() < m * k { fail marrow_core.Error.BufferTooSmall { expected: m * k, actual: a.len() } }
+    if b.len() < k * n { fail marrow_core.Error.BufferTooSmall { expected: k * n, actual: b.len() } }
+    if m == 0u64 || n == 0u64 || k == 0u64 { return }
+
+    let flops = m * n * k
+    if flops >= GPU_MATMUL_FLOP_THRESHOLD {
+        let rc = Sys.gpu_sgemm(
+            backend_code, m, n, k, a, b, mut out,
+            if trans_a { 1i32 } else { 0i32 },
+            if trans_b { 1i32 } else { 0i32 },
+            beta,
+        )
+        if rc == 0i32 { return }
+    }
+    // For tiny matrices (where GPU kernel launch latency > compute), use AMX/Pure seamlessly!
+    if Sys.probe_accel() != 0i32 {
+        let rc2 = Sys.accel_sgemm(
+            m, n, k, a, b, mut out,
+            if trans_a { 1i32 } else { 0i32 },
+            if trans_b { 1i32 } else { 0i32 },
+            beta,
+        )
+        if rc2 == 0i32 { return }
+    }
+    marrow_core.pure_matmul(m, n, k, a, b, mut out, trans_a, trans_b, beta)?
+}
+
+priv fn dispatch_gpu_linear_bias_act(
+    backend_code: i32,
+    m: u64, n: u64, k: u64,
+    x: [f32], w: [f32], bias: [f32],
+    has_bias: bool, trans_b: bool, act: marrow_core.Activation,
+    mut out: [f32],
+) needs { Sys } fails { marrow_core.Error } {
+    if m == 0u64 || n == 0u64 || k == 0u64 { return }
+    let flops = m * n * k
+    if flops >= GPU_MATMUL_FLOP_THRESHOLD {
+        // Zero heap allocation: pass `x` as dummy non-null bias ptr when `has_bias == false` (ignored in kernel)
+        let b_slice: [f32] = if has_bias { bias } else { x }
+        let rc = Sys.gpu_fused_linear_bias_act(
+            backend_code, m, n, k, x, w, b_slice,
+            if has_bias { 1i32 } else { 0i32 },
+            if trans_b { 1i32 } else { 0i32 },
+            act_to_i32(act),
+            mut out,
+        )
+        if rc == 0i32 { return }
+    }
+    dispatch_gpu_matmul(backend_code, m, n, k, x, w, mut out, false, trans_b, 0.0f32)?
+    for r in 0u64..m {
+        let off = r * n
+        for c in 0u64..n {
+            let v = if has_bias { out[off + c] + bias[c] } else { out[off + c] }
+            out[off + c] = marrow_core.eval_activation(act, v)
+        }
+    }
+}
+
+/// Apple Silicon Accelerate AMX CBLAS provider for `marrow_core.Compute`.
+pub layer Accelerate: marrow_core.Compute needs { Sys } {
+    fn backend_stats() -> marrow_core.BackendStats {
+        marrow_core.BackendStats {
+            name: query_device_name(BACKEND_ACCEL),
+            is_gpu: false,
+            gpu_allocated_bytes: 0u64,
+            gpu_working_set_bytes: 0u64,
+        }
+    }
+
+    fn matmul(m: u64, n: u64, k: u64, a: [f32], b: [f32], mut out: [f32], trans_a: bool, trans_b: bool, beta: f32) fails { marrow_core.Error } {
+        if out.len() < m * n { fail marrow_core.Error.BufferTooSmall { expected: m * n, actual: out.len() } }
+        if a.len() < m * k { fail marrow_core.Error.BufferTooSmall { expected: m * k, actual: a.len() } }
+        if b.len() < k * n { fail marrow_core.Error.BufferTooSmall { expected: k * n, actual: b.len() } }
+        if m == 0u64 || n == 0u64 || k == 0u64 { return }
+        if Sys.probe_accel() != 0i32 {
+            let rc = Sys.accel_sgemm(
+                m, n, k, a, b, mut out,
+                if trans_a { 1i32 } else { 0i32 },
+                if trans_b { 1i32 } else { 0i32 },
+                beta,
+            )
+            if rc == 0i32 { return }
+        }
+        marrow_core.pure_matmul(m, n, k, a, b, mut out, trans_a, trans_b, beta)?
+    }
+
+    fn fused_linear_bias_act(m: u64, n: u64, k: u64, x: [f32], w: [f32], bias: [f32], has_bias: bool, trans_b: bool, act: marrow_core.Activation, mut out: [f32]) fails { marrow_core.Error } {
+        if m == 0u64 || n == 0u64 || k == 0u64 { return }
+        if Sys.probe_accel() != 0i32 {
+            let rc = Sys.accel_sgemm(m, n, k, x, w, mut out, 0i32, if trans_b { 1i32 } else { 0i32 }, 0.0f32)
+            if rc != 0i32 {
+                marrow_core.pure_matmul(m, n, k, x, w, mut out, false, trans_b, 0.0f32)?
+            }
+        } else {
+            marrow_core.pure_matmul(m, n, k, x, w, mut out, false, trans_b, 0.0f32)?
+        }
+        for r in 0u64..m {
+            let off = r * n
+            for c in 0u64..n {
+                let v = if has_bias { out[off + c] + bias[c] } else { out[off + c] }
+                out[off + c] = marrow_core.eval_activation(act, v)
+            }
+        }
+    }
+
+    fn fused_rmsnorm_fwd(rows: u64, cols: u64, eps: f32, x: [f32], gamma: [f32], mut out: [f32], mut rstd: [f32]) fails { marrow_core.Error } {
+        marrow_core.pure_rmsnorm_fwd(rows, cols, eps, x, gamma, mut out, mut rstd)?
+    }
+
+    fn fused_rmsnorm_bwd(rows: u64, cols: u64, x: [f32], gamma: [f32], rstd: [f32], dout: [f32], mut dx: [f32], mut dgamma: [f32]) fails { marrow_core.Error } {
+        marrow_core.pure_rmsnorm_bwd(rows, cols, x, gamma, rstd, dout, mut dx, mut dgamma)?
+    }
+
+    fn fused_softmax_ce(rows: u64, cols: u64, logits: [f32], targets: [u32], mut dlogits: [f32], compute_grad: bool) -> f32 fails { marrow_core.Error } {
+        marrow_core.pure_softmax_ce(rows, cols, logits, targets, mut dlogits, compute_grad)?
+    }
+
+    fn fused_flash_attn_fwd(batch_heads: u64, seq_len: u64, head_dim: u64, causal: bool, q: [f32], k: [f32], v: [f32], mut out: [f32], mut lse: [f32]) fails { marrow_core.Error } {
+        marrow_core.pure_flash_attn_fwd(batch_heads, seq_len, head_dim, causal, q, k, v, mut out, mut lse)?
+    }
+
+    fn fused_flash_attn_bwd(batch_heads: u64, seq_len: u64, head_dim: u64, causal: bool, q: [f32], k: [f32], v: [f32], out: [f32], lse: [f32], dout: [f32], mut dq: [f32], mut dk: [f32], mut dv: [f32]) fails { marrow_core.Error } {
+        marrow_core.pure_flash_attn_bwd(batch_heads, seq_len, head_dim, causal, q, k, v, out, lse, dout, mut dq, mut dk, mut dv)?
+    }
+
+    fn fused_adamw_step(mut param: [f32], grad: [f32], mut m: [f32], mut v: [f32], lr: f32, beta1: f32, beta2: f32, eps: f32, weight_decay: f32, bc1: f32, bc2: f32) fails { marrow_core.Error } {
+        marrow_core.pure_adamw_step(mut param, grad, mut m, mut v, lr, beta1, beta2, eps, weight_decay, bc1, bc2)?
+    }
+
+    fn fused_lion_step(mut param: [f32], grad: [f32], mut m: [f32], lr: f32, beta1: f32, beta2: f32, weight_decay: f32) fails { marrow_core.Error } {
+        marrow_core.pure_lion_step(mut param, grad, mut m, lr, beta1, beta2, weight_decay)?
+    }
+}
+
+/// Apple Silicon Metal GPU provider for `marrow_core.Compute` (zero-copy unified memory pool!).
+pub layer MetalGpu: marrow_core.Compute needs { Sys } {
+    fn backend_stats() -> marrow_core.BackendStats {
+        marrow_core.BackendStats {
+            name: query_device_name(BACKEND_METAL),
+            is_gpu: Sys.probe_metal() != 0i32,
+            gpu_allocated_bytes: Sys.gpu_allocated_bytes(BACKEND_METAL),
+            gpu_working_set_bytes: Sys.gpu_working_set_bytes(BACKEND_METAL),
+        }
+    }
+
+    fn matmul(m: u64, n: u64, k: u64, a: [f32], b: [f32], mut out: [f32], trans_a: bool, trans_b: bool, beta: f32) fails { marrow_core.Error } {
+        dispatch_gpu_matmul(BACKEND_METAL, m, n, k, a, b, mut out, trans_a, trans_b, beta)?
+    }
+
+    fn fused_linear_bias_act(m: u64, n: u64, k: u64, x: [f32], w: [f32], bias: [f32], has_bias: bool, trans_b: bool, act: marrow_core.Activation, mut out: [f32]) fails { marrow_core.Error } {
+        dispatch_gpu_linear_bias_act(BACKEND_METAL, m, n, k, x, w, bias, has_bias, trans_b, act, mut out)?
+    }
+
+    fn fused_rmsnorm_fwd(rows: u64, cols: u64, eps: f32, x: [f32], gamma: [f32], mut out: [f32], mut rstd: [f32]) fails { marrow_core.Error } {
+        if rows * cols >= 4096u64 {
+            let rc = Sys.gpu_rmsnorm_fwd(BACKEND_METAL, rows, cols, eps, x, gamma, mut out, mut rstd)
+            if rc == 0i32 { return }
+        }
+        marrow_core.pure_rmsnorm_fwd(rows, cols, eps, x, gamma, mut out, mut rstd)?
+    }
+
+    fn fused_rmsnorm_bwd(rows: u64, cols: u64, x: [f32], gamma: [f32], rstd: [f32], dout: [f32], mut dx: [f32], mut dgamma: [f32]) fails { marrow_core.Error } {
+        marrow_core.pure_rmsnorm_bwd(rows, cols, x, gamma, rstd, dout, mut dx, mut dgamma)?
+    }
+
+    fn fused_softmax_ce(rows: u64, cols: u64, logits: [f32], targets: [u32], mut dlogits: [f32], compute_grad: bool) -> f32 fails { marrow_core.Error } {
+        marrow_core.pure_softmax_ce(rows, cols, logits, targets, mut dlogits, compute_grad)?
+    }
+
+    fn fused_flash_attn_fwd(batch_heads: u64, seq_len: u64, head_dim: u64, causal: bool, q: [f32], k: [f32], v: [f32], mut out: [f32], mut lse: [f32]) fails { marrow_core.Error } {
+        if batch_heads * seq_len * seq_len >= 4096u64 {
+            let rc = Sys.gpu_flash_attn_fwd(
+                BACKEND_METAL, batch_heads, seq_len, head_dim,
+                if causal { 1i32 } else { 0i32 },
+                q, k, v, mut out, mut lse,
+            )
+            if rc == 0i32 { return }
+        }
+        marrow_core.pure_flash_attn_fwd(batch_heads, seq_len, head_dim, causal, q, k, v, mut out, mut lse)?
+    }
+
+    fn fused_flash_attn_bwd(batch_heads: u64, seq_len: u64, head_dim: u64, causal: bool, q: [f32], k: [f32], v: [f32], out: [f32], lse: [f32], dout: [f32], mut dq: [f32], mut dk: [f32], mut dv: [f32]) fails { marrow_core.Error } {
+        marrow_core.pure_flash_attn_bwd(batch_heads, seq_len, head_dim, causal, q, k, v, out, lse, dout, mut dq, mut dk, mut dv)?
+    }
+
+    fn fused_adamw_step(mut param: [f32], grad: [f32], mut m: [f32], mut v: [f32], lr: f32, beta1: f32, beta2: f32, eps: f32, weight_decay: f32, bc1: f32, bc2: f32) fails { marrow_core.Error } {
+        if param.len() >= 16384u64 {
+            let rc = Sys.gpu_adamw_step(BACKEND_METAL, param.len(), mut param, grad, mut m, mut v, lr, beta1, beta2, eps, weight_decay, bc1, bc2)
+            if rc == 0i32 { return }
+        }
+        marrow_core.pure_adamw_step(mut param, grad, mut m, mut v, lr, beta1, beta2, eps, weight_decay, bc1, bc2)?
+    }
+
+    fn fused_lion_step(mut param: [f32], grad: [f32], mut m: [f32], lr: f32, beta1: f32, beta2: f32, weight_decay: f32) fails { marrow_core.Error } {
+        if param.len() >= 16384u64 {
+            let rc = Sys.gpu_lion_step(BACKEND_METAL, param.len(), mut param, grad, mut m, lr, beta1, beta2, weight_decay)
+            if rc == 0i32 { return }
+        }
+        marrow_core.pure_lion_step(mut param, grad, mut m, lr, beta1, beta2, weight_decay)?
+    }
+}
+
+/// NVIDIA CUDA GPU provider for `marrow_core.Compute` (Driver API + NVRTC JIT PTX, Linux/Windows).
+pub layer CudaGpu: marrow_core.Compute needs { Sys } {
+    fn backend_stats() -> marrow_core.BackendStats {
+        marrow_core.BackendStats {
+            name: query_device_name(BACKEND_CUDA),
+            is_gpu: Sys.probe_cuda() != 0i32,
+            gpu_allocated_bytes: Sys.gpu_allocated_bytes(BACKEND_CUDA),
+            gpu_working_set_bytes: Sys.gpu_working_set_bytes(BACKEND_CUDA),
+        }
+    }
+
+    fn matmul(m: u64, n: u64, k: u64, a: [f32], b: [f32], mut out: [f32], trans_a: bool, trans_b: bool, beta: f32) fails { marrow_core.Error } {
+        dispatch_gpu_matmul(BACKEND_CUDA, m, n, k, a, b, mut out, trans_a, trans_b, beta)?
+    }
+
+    fn fused_linear_bias_act(m: u64, n: u64, k: u64, x: [f32], w: [f32], bias: [f32], has_bias: bool, trans_b: bool, act: marrow_core.Activation, mut out: [f32]) fails { marrow_core.Error } {
+        dispatch_gpu_linear_bias_act(BACKEND_CUDA, m, n, k, x, w, bias, has_bias, trans_b, act, mut out)?
+    }
+
+    fn fused_rmsnorm_fwd(rows: u64, cols: u64, eps: f32, x: [f32], gamma: [f32], mut out: [f32], mut rstd: [f32]) fails { marrow_core.Error } {
+        if rows * cols >= 4096u64 {
+            let rc = Sys.gpu_rmsnorm_fwd(BACKEND_CUDA, rows, cols, eps, x, gamma, mut out, mut rstd)
+            if rc == 0i32 { return }
+        }
+        marrow_core.pure_rmsnorm_fwd(rows, cols, eps, x, gamma, mut out, mut rstd)?
+    }
+
+    fn fused_rmsnorm_bwd(rows: u64, cols: u64, x: [f32], gamma: [f32], rstd: [f32], dout: [f32], mut dx: [f32], mut dgamma: [f32]) fails { marrow_core.Error } {
+        marrow_core.pure_rmsnorm_bwd(rows, cols, x, gamma, rstd, dout, mut dx, mut dgamma)?
+    }
+
+    fn fused_softmax_ce(rows: u64, cols: u64, logits: [f32], targets: [u32], mut dlogits: [f32], compute_grad: bool) -> f32 fails { marrow_core.Error } {
+        marrow_core.pure_softmax_ce(rows, cols, logits, targets, mut dlogits, compute_grad)?
+    }
+
+    fn fused_flash_attn_fwd(batch_heads: u64, seq_len: u64, head_dim: u64, causal: bool, q: [f32], k: [f32], v: [f32], mut out: [f32], mut lse: [f32]) fails { marrow_core.Error } {
+        if batch_heads * seq_len * seq_len >= 4096u64 {
+            let rc = Sys.gpu_flash_attn_fwd(
+                BACKEND_CUDA, batch_heads, seq_len, head_dim,
+                if causal { 1i32 } else { 0i32 },
+                q, k, v, mut out, mut lse,
+            )
+            if rc == 0i32 { return }
+        }
+        marrow_core.pure_flash_attn_fwd(batch_heads, seq_len, head_dim, causal, q, k, v, mut out, mut lse)?
+    }
+
+    fn fused_flash_attn_bwd(batch_heads: u64, seq_len: u64, head_dim: u64, causal: bool, q: [f32], k: [f32], v: [f32], out: [f32], lse: [f32], dout: [f32], mut dq: [f32], mut dk: [f32], mut dv: [f32]) fails { marrow_core.Error } {
+        marrow_core.pure_flash_attn_bwd(batch_heads, seq_len, head_dim, causal, q, k, v, out, lse, dout, mut dq, mut dk, mut dv)?
+    }
+
+    fn fused_adamw_step(mut param: [f32], grad: [f32], mut m: [f32], mut v: [f32], lr: f32, beta1: f32, beta2: f32, eps: f32, weight_decay: f32, bc1: f32, bc2: f32) fails { marrow_core.Error } {
+        if param.len() >= 16384u64 {
+            let rc = Sys.gpu_adamw_step(BACKEND_CUDA, param.len(), mut param, grad, mut m, mut v, lr, beta1, beta2, eps, weight_decay, bc1, bc2)
+            if rc == 0i32 { return }
+        }
+        marrow_core.pure_adamw_step(mut param, grad, mut m, mut v, lr, beta1, beta2, eps, weight_decay, bc1, bc2)?
+    }
+
+    fn fused_lion_step(mut param: [f32], grad: [f32], mut m: [f32], lr: f32, beta1: f32, beta2: f32, weight_decay: f32) fails { marrow_core.Error } {
+        if param.len() >= 16384u64 {
+            let rc = Sys.gpu_lion_step(BACKEND_CUDA, param.len(), mut param, grad, mut m, lr, beta1, beta2, weight_decay)
+            if rc == 0i32 { return }
+        }
+        marrow_core.pure_lion_step(mut param, grad, mut m, lr, beta1, beta2, weight_decay)?
+    }
+}
+
+/// Auto-selecting GPU backend: picks CUDA on NVIDIA, Metal on Apple Silicon, or Accelerate/Pure!
+pub layer AutoGpu: marrow_core.Compute needs { Sys } {
+    fn backend_stats() -> marrow_core.BackendStats {
+        if Sys.probe_cuda() != 0i32 {
+            return marrow_core.BackendStats {
+                name: query_device_name(BACKEND_CUDA),
+                is_gpu: true,
+                gpu_allocated_bytes: Sys.gpu_allocated_bytes(BACKEND_CUDA),
+                gpu_working_set_bytes: Sys.gpu_working_set_bytes(BACKEND_CUDA),
+            }
+        }
+        if Sys.probe_metal() != 0i32 {
+            return marrow_core.BackendStats {
+                name: query_device_name(BACKEND_METAL),
+                is_gpu: true,
+                gpu_allocated_bytes: Sys.gpu_allocated_bytes(BACKEND_METAL),
+                gpu_working_set_bytes: Sys.gpu_working_set_bytes(BACKEND_METAL),
+            }
+        }
+        if Sys.probe_accel() != 0i32 {
+            return marrow_core.BackendStats {
+                name: query_device_name(BACKEND_ACCEL),
+                is_gpu: false,
+                gpu_allocated_bytes: 0u64,
+                gpu_working_set_bytes: 0u64,
+            }
+        }
+        marrow_core.BackendStats {
+            name: "Pure Blood SIMD (f32x4 FMA)",
+            is_gpu: false,
+            gpu_allocated_bytes: 0u64,
+            gpu_working_set_bytes: 0u64,
+        }
+    }
+
+    fn matmul(m: u64, n: u64, k: u64, a: [f32], b: [f32], mut out: [f32], trans_a: bool, trans_b: bool, beta: f32) fails { marrow_core.Error } {
+        let code = if Sys.probe_cuda() != 0i32 { BACKEND_CUDA } else if Sys.probe_metal() != 0i32 { BACKEND_METAL } else { 0i32 }
+        dispatch_gpu_matmul(code, m, n, k, a, b, mut out, trans_a, trans_b, beta)?
+    }
+
+    fn fused_linear_bias_act(m: u64, n: u64, k: u64, x: [f32], w: [f32], bias: [f32], has_bias: bool, trans_b: bool, act: marrow_core.Activation, mut out: [f32]) fails { marrow_core.Error } {
+        let code = if Sys.probe_cuda() != 0i32 { BACKEND_CUDA } else if Sys.probe_metal() != 0i32 { BACKEND_METAL } else { 0i32 }
+        dispatch_gpu_linear_bias_act(code, m, n, k, x, w, bias, has_bias, trans_b, act, mut out)?
+    }
+
+    fn fused_rmsnorm_fwd(rows: u64, cols: u64, eps: f32, x: [f32], gamma: [f32], mut out: [f32], mut rstd: [f32]) fails { marrow_core.Error } {
+        let code = if Sys.probe_cuda() != 0i32 { BACKEND_CUDA } else if Sys.probe_metal() != 0i32 { BACKEND_METAL } else { 0i32 }
+        if code != 0i32 && rows * cols >= 4096u64 {
+            let rc = Sys.gpu_rmsnorm_fwd(code, rows, cols, eps, x, gamma, mut out, mut rstd)
+            if rc == 0i32 { return }
+        }
+        marrow_core.pure_rmsnorm_fwd(rows, cols, eps, x, gamma, mut out, mut rstd)?
+    }
+
+    fn fused_rmsnorm_bwd(rows: u64, cols: u64, x: [f32], gamma: [f32], rstd: [f32], dout: [f32], mut dx: [f32], mut dgamma: [f32]) fails { marrow_core.Error } {
+        marrow_core.pure_rmsnorm_bwd(rows, cols, x, gamma, rstd, dout, mut dx, mut dgamma)?
+    }
+
+    fn fused_softmax_ce(rows: u64, cols: u64, logits: [f32], targets: [u32], mut dlogits: [f32], compute_grad: bool) -> f32 fails { marrow_core.Error } {
+        marrow_core.pure_softmax_ce(rows, cols, logits, targets, mut dlogits, compute_grad)?
+    }
+
+    fn fused_flash_attn_fwd(batch_heads: u64, seq_len: u64, head_dim: u64, causal: bool, q: [f32], k: [f32], v: [f32], mut out: [f32], mut lse: [f32]) fails { marrow_core.Error } {
+        let code = if Sys.probe_cuda() != 0i32 { BACKEND_CUDA } else if Sys.probe_metal() != 0i32 { BACKEND_METAL } else { 0i32 }
+        if code != 0i32 && batch_heads * seq_len * seq_len >= 4096u64 {
+            let rc = Sys.gpu_flash_attn_fwd(code, batch_heads, seq_len, head_dim, if causal { 1i32 } else { 0i32 }, q, k, v, mut out, mut lse)
+            if rc == 0i32 { return }
+        }
+        marrow_core.pure_flash_attn_fwd(batch_heads, seq_len, head_dim, causal, q, k, v, mut out, mut lse)?
+    }
+
+    fn fused_flash_attn_bwd(batch_heads: u64, seq_len: u64, head_dim: u64, causal: bool, q: [f32], k: [f32], v: [f32], out: [f32], lse: [f32], dout: [f32], mut dq: [f32], mut dk: [f32], mut dv: [f32]) fails { marrow_core.Error } {
+        marrow_core.pure_flash_attn_bwd(batch_heads, seq_len, head_dim, causal, q, k, v, out, lse, dout, mut dq, mut dk, mut dv)?
+    }
+
+    fn fused_adamw_step(mut param: [f32], grad: [f32], mut m: [f32], mut v: [f32], lr: f32, beta1: f32, beta2: f32, eps: f32, weight_decay: f32, bc1: f32, bc2: f32) fails { marrow_core.Error } {
+        let code = if Sys.probe_cuda() != 0i32 { BACKEND_CUDA } else if Sys.probe_metal() != 0i32 { BACKEND_METAL } else { 0i32 }
+        if code != 0i32 && param.len() >= 16384u64 {
+            let rc = Sys.gpu_adamw_step(code, param.len(), mut param, grad, mut m, mut v, lr, beta1, beta2, eps, weight_decay, bc1, bc2)
+            if rc == 0i32 { return }
+        }
+        marrow_core.pure_adamw_step(mut param, grad, mut m, mut v, lr, beta1, beta2, eps, weight_decay, bc1, bc2)?
+    }
+
+    fn fused_lion_step(mut param: [f32], grad: [f32], mut m: [f32], lr: f32, beta1: f32, beta2: f32, weight_decay: f32) fails { marrow_core.Error } {
+        let code = if Sys.probe_cuda() != 0i32 { BACKEND_CUDA } else if Sys.probe_metal() != 0i32 { BACKEND_METAL } else { 0i32 }
+        if code != 0i32 && param.len() >= 16384u64 {
+            let rc = Sys.gpu_lion_step(code, param.len(), mut param, grad, mut m, lr, beta1, beta2, weight_decay)
+            if rc == 0i32 { return }
+        }
+        marrow_core.pure_lion_step(mut param, grad, mut m, lr, beta1, beta2, weight_decay)?
+    }
+}

@@ -1,0 +1,172 @@
+/// Compact `.mrw` binary checkpoint format (`MRW1` magic + header + FNV-1a 64-bit checksum).
+namespace marrow_io
+
+pub const MRW_MAGIC: [u8; 4] = [77u8, 82u8, 87u8, 49u8] // "MRW1"
+
+@derive(std.Eq, std.Hash, std.Show)
+pub enum IoError {
+    BadMagic,
+    Truncated,
+    ChecksumMismatch { expected: u64, got: u64 },
+    FsError { detail: str },
+}
+
+@overflow(wrap)
+priv fn fnv1a_64(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    for i in 0u64..data.len() {
+        h = (h ^ data[i].to_u64()) * prime
+    }
+    h
+}
+
+priv fn push_f32_slice(mut b: std.bytes.Bytes, xs: [f32]) {
+    b.push_u64_le(xs.len())
+    for i in 0u64..xs.len() {
+        b.push_u32_le(std.f32.to_bits(xs[i]))
+    }
+}
+
+priv fn read_u64_le(data: [u8], mut off: u64) -> u64 fails { IoError } {
+    if off + 8u64 > data.len() { fail IoError.Truncated }
+    let v: u64 = data[off].to_u64()
+        | (data[off + 1u64].to_u64() << 8u64)
+        | (data[off + 2u64].to_u64() << 16u64)
+        | (data[off + 3u64].to_u64() << 24u64)
+        | (data[off + 4u64].to_u64() << 32u64)
+        | (data[off + 5u64].to_u64() << 40u64)
+        | (data[off + 6u64].to_u64() << 48u64)
+        | (data[off + 7u64].to_u64() << 56u64)
+    off += 8u64
+    v
+}
+
+priv fn read_u32_le(data: [u8], mut off: u64) -> u32 fails {
+    IoError
+} {
+    if off + 4u64 > data.len() { fail IoError.Truncated }
+    let v: u32 = data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+    off += 4u64
+    v
+}
+
+priv fn read_f32_vec(data: [u8], mut off: u64) -> Vec<f32> fails { IoError } {
+    let n = read_u64_le(data, mut off)?
+    if off + n * 4u64 > data.len() { fail IoError.Truncated }
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _i in 0u64..n {
+        let bits = read_u32_le(data, mut off)?
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+/// Serialize a `MarrowGPT` checkpoint + `CharTokenizer` into compact `.mrw` bytes.
+pub fn encode_gpt_checkpoint(m: marrow_nn.MarrowGPT, tok: marrow_nn.CharTokenizer) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(m.total_params() * 4u64 + 1024u64)
+    b.push_bytes(MRW_MAGIC)
+    b.push_u64_le(m.cfg.vocab_size)
+    b.push_u64_le(m.cfg.max_seq)
+    b.push_u64_le(m.cfg.n_layers)
+    b.push_u64_le(m.cfg.n_heads)
+    b.push_u64_le(m.cfg.d_model)
+    b.push_u64_le(m.cfg.d_ff)
+
+    // Tokenizer vocab bytes
+    b.push_u64_le(tok.vocab.len())
+    b.push_bytes(tok.vocab)
+
+    // Weights
+    push_f32_slice(mut b, m.tok_emb.weight.data)
+    for l in 0u64..m.blocks.len() {
+        push_f32_slice(mut b, m.blocks[l].norm1.gamma.data)
+        push_f32_slice(mut b, m.blocks[l].wq.w.data)
+        push_f32_slice(mut b, m.blocks[l].wk.w.data)
+        push_f32_slice(mut b, m.blocks[l].wv.w.data)
+        push_f32_slice(mut b, m.blocks[l].wo.w.data)
+        push_f32_slice(mut b, m.blocks[l].norm2.gamma.data)
+        push_f32_slice(mut b, m.blocks[l].w_gate.w.data)
+        push_f32_slice(mut b, m.blocks[l].w_up.w.data)
+        push_f32_slice(mut b, m.blocks[l].w_down.w.data)
+    }
+    push_f32_slice(mut b, m.final_norm.gamma.data)
+    push_f32_slice(mut b, m.lm_head.w.data)
+
+    // Append 64-bit FNV-1a integrity checksum
+    let csum = fnv1a_64(b.view_of())
+    b.push_u64_le(csum)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Deserialize and verify a `.mrw` checkpoint back into `(MarrowGPT, CharTokenizer)`.
+pub fn decode_gpt_checkpoint(data: [u8]) -> (marrow_nn.MarrowGPT, marrow_nn.CharTokenizer) fails { IoError } {
+    if data.len() < 12u64 { fail IoError.Truncated }
+    if data[0u64] != MRW_MAGIC[0u64] || data[1u64] != MRW_MAGIC[1u64] ||
+       data[2u64] != MRW_MAGIC[2u64] || data[3u64] != MRW_MAGIC[3u64] {
+        fail IoError.BadMagic
+    }
+    let payload_len = data.len() - 8u64
+    let csum_off = payload_len
+    let expected = read_u64_le(data, mut csum_off)?
+    let got = fnv1a_64(data[0u64..payload_len])
+    if expected != got {
+        fail IoError.ChecksumMismatch { expected: expected, got: got }
+    }
+
+    let off: u64 = 4u64
+    let cfg = marrow_nn.GptConfig {
+        vocab_size: read_u64_le(data, mut off)?,
+        max_seq: read_u64_le(data, mut off)?,
+        n_layers: read_u64_le(data, mut off)?,
+        n_heads: read_u64_le(data, mut off)?,
+        d_model: read_u64_le(data, mut off)?,
+        d_ff: read_u64_le(data, mut off)?,
+    }
+
+    let vlen = read_u64_le(data, mut off)?
+    if off + vlen > payload_len { fail IoError.Truncated }
+    let vocab: Vec<u8> = Vec.with_capacity<u8>(vlen)
+    let byte_to_id = Vec.filled<u32>(256u64, 0u32)
+    for i in 0u64..vlen {
+        let b = data[off + i]
+        byte_to_id[b.to_u64()] = i.to_u32()
+        vocab.push(b)
+    }
+    off += vlen
+    let tok = marrow_nn.CharTokenizer { vocab: move vocab, byte_to_id: move byte_to_id }
+
+    let m = marrow_nn.MarrowGPT.new(cfg, 0u64)
+    m.tok_emb.weight.data = read_f32_vec(data, mut off)?
+    for l in 0u64..m.blocks.len() {
+        m.blocks[l].norm1.gamma.data = read_f32_vec(data, mut off)?
+        m.blocks[l].wq.w.data = read_f32_vec(data, mut off)?
+        m.blocks[l].wk.w.data = read_f32_vec(data, mut off)?
+        m.blocks[l].wv.w.data = read_f32_vec(data, mut off)?
+        m.blocks[l].wo.w.data = read_f32_vec(data, mut off)?
+        m.blocks[l].norm2.gamma.data = read_f32_vec(data, mut off)?
+        m.blocks[l].w_gate.w.data = read_f32_vec(data, mut off)?
+        m.blocks[l].w_up.w.data = read_f32_vec(data, mut off)?
+        m.blocks[l].w_down.w.data = read_f32_vec(data, mut off)?
+    }
+    m.final_norm.gamma.data = read_f32_vec(data, mut off)?
+    m.lm_head.w.data = read_f32_vec(data, mut off)?
+    (move m, move tok)
+}
+
+/// Save checkpoint to disk using `std.sys.Fs`.
+pub fn save_gpt(path: str, m: marrow_nn.MarrowGPT, tok: marrow_nn.CharTokenizer) -> u64 needs { std.sys.Fs } fails { IoError } {
+    let bytes = encode_gpt_checkpoint(m, tok)
+    let len = bytes.len()
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => fail IoError.FsError { detail: "write failed" } }
+    len
+}
+
+/// Load checkpoint from disk using `std.sys.Fs`.
+pub fn load_gpt(path: str) -> (marrow_nn.MarrowGPT, marrow_nn.CharTokenizer) needs { std.sys.Fs } fails { IoError } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail IoError.FsError { detail: "read failed" } }
+    decode_gpt_checkpoint(bytes)?
+}

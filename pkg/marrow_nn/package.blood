@@ -1,0 +1,14 @@
+/// marrow_nn: neural network layers (Linear, Q8 LoRA, RMSNorm, Embedding, RoPE, SwiGLU,
+/// Causal FlashAttention Transformer / MarrowGPT), memory-efficient optimizers (AdamW, Lion, SGD),
+/// and quantized inference. Strictly `caps: []`, zero FFI, zero unsafe.
+Package {
+    name: "marrow_nn"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "marrow_core" },
+        Dep { name: "marrow_quant" },
+        Dep { name: "marrow_graph" },
+    ]
+}

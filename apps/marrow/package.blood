@@ -1,0 +1,17 @@
+/// marrow: CLI for training, quantizing, saving/loading, and benchmarking ML & Transformer models
+/// in Blood 0.0.30 across Pure SIMD, Apple Accelerate AMX, Apple Metal GPU, and NVIDIA CUDA.
+Package {
+    name: "marrow"
+    src: "."
+    entry: "marrow.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "marrow_core" },
+        Dep { name: "marrow_quant" },
+        Dep { name: "marrow_graph" },
+        Dep { name: "marrow_nn" },
+        Dep { name: "marrow_io", caps: [.Fs] },
+        Dep { name: "marrow_gpu", allow_ffi: true },
+    ]
+}

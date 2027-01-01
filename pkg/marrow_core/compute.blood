@@ -1,0 +1,814 @@
+/// Capability-typed `Compute` service contract and pure-Blood SIMD/blocked `Pure` layer.
+///
+/// Model and optimizer code depends ONLY on `service Compute`, allowing zero-overhead switching
+/// between:
+/// - `marrow_core.Pure` (100% pure Blood, `caps: []`, SIMD f32x4 FMA + cache-blocked GEMM)
+/// - `marrow_metal.Accelerate` (Apple Silicon AMX via CBLAS)
+/// - `marrow_metal.MetalGpu` (Apple Silicon Metal GPU fused MSL shaders + zero-copy unified memory)
+namespace marrow_core
+
+/// Backend hardware description returned by `Compute.backend_name()` / `Compute.gpu_allocated_bytes()`.
+pub struct BackendStats {
+    pub name: str
+    pub is_gpu: bool
+    pub gpu_allocated_bytes: u64
+    pub gpu_working_set_bytes: u64
+}
+
+/// Swappable compute kernel service.
+pub service Compute {
+    /// Human-readable backend info and GPU memory telemetry.
+    fn backend_stats() -> BackendStats
+
+    /// General matrix multiplication:
+    /// `out = beta * out + op(a) @ op(b)`
+    /// where `out` is `[m, n]`, `op(a)` is `[m, k]`, `op(b)` is `[k, n]`.
+    fn matmul(
+        m: u64,
+        n: u64,
+        k: u64,
+        a: [f32],
+        b: [f32],
+        mut out: [f32],
+        trans_a: bool,
+        trans_b: bool,
+        beta: f32,
+    ) fails { Error }
+
+    /// Fused Linear + Bias + Activation in a single pass (zero intermediate activation buffer):
+    /// `out[m, n] = act(x[m, k] @ w_t[n, k]^T + bias[n])` (or `w[k, n]` when `trans_b == false`).
+    fn fused_linear_bias_act(
+        m: u64,
+        n: u64,
+        k: u64,
+        x: [f32],
+        w: [f32],
+        bias: [f32],
+        has_bias: bool,
+        trans_b: bool,
+        act: Activation,
+        mut out: [f32],
+    ) fails { Error }
+
+    /// Fused RMSNorm forward:
+    /// `out[r, c] = x[r, c] * rsqrt(mean(x[r]^2) + eps) * gamma[c]`
+    /// Writes per-row `rstd[r]` for O(1)-memory backward pass.
+    fn fused_rmsnorm_fwd(
+        rows: u64,
+        cols: u64,
+        eps: f32,
+        x: [f32],
+        gamma: [f32],
+        mut out: [f32],
+        mut rstd: [f32],
+    ) fails { Error }
+
+    /// Fused RMSNorm backward accumulating `dx` and `dgamma`.
+    fn fused_rmsnorm_bwd(
+        rows: u64,
+        cols: u64,
+        x: [f32],
+        gamma: [f32],
+        rstd: [f32],
+        dout: [f32],
+        mut dx: [f32],
+        mut dgamma: [f32],
+    ) fails { Error }
+
+    /// Fused online-softmax + cross-entropy loss + gradient (`dlogits`) in ONE pass.
+    /// Zero `[rows, cols]` probability tensor allocation!
+    /// Returns mean cross-entropy loss across `rows`.
+    fn fused_softmax_ce(
+        rows: u64,
+        cols: u64,
+        logits: [f32],
+        targets: [u32],
+        mut dlogits: [f32],
+        compute_grad: bool,
+    ) -> f32 fails { Error }
+
+    /// Fused FlashAttention-2 style online-softmax scaled dot-product attention.
+    /// Uses O(1) tile scratch memory per query row instead of O(T^2) attention matrix!
+    /// Layout: `q, k, v, out` are `[batch_heads, seq_len, head_dim]`.
+    fn fused_flash_attn_fwd(
+        batch_heads: u64,
+        seq_len: u64,
+        head_dim: u64,
+        causal: bool,
+        q: [f32],
+        k: [f32],
+        v: [f32],
+        mut out: [f32],
+        mut lse: [f32],
+    ) fails { Error }
+
+    /// Fused FlashAttention backward pass using saved log-sum-exp `lse` (no O(T^2) saved matrix!).
+    fn fused_flash_attn_bwd(
+        batch_heads: u64,
+        seq_len: u64,
+        head_dim: u64,
+        causal: bool,
+        q: [f32],
+        k: [f32],
+        v: [f32],
+        out: [f32],
+        lse: [f32],
+        dout: [f32],
+        mut dq: [f32],
+        mut dk: [f32],
+        mut dv: [f32],
+    ) fails { Error }
+
+    /// Fused in-place AdamW step (zero temporary tensors).
+    fn fused_adamw_step(
+        mut param: [f32],
+        grad: [f32],
+        mut m: [f32],
+        mut v: [f32],
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        bc1: f32,
+        bc2: f32,
+    ) fails { Error }
+
+    /// Fused in-place Lion (EvoLved Sign Momentum) step — uses 1 state buffer instead of 2 (50% less RAM!).
+    fn fused_lion_step(
+        mut param: [f32],
+        grad: [f32],
+        mut m: [f32],
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        weight_decay: f32,
+    ) fails { Error }
+}
+
+/// Scalar activation helper (GELU tanh approximation matching PyTorch `gelu(approximate='tanh')`).
+@inline
+pub fn eval_activation(act: Activation, x: f32) -> f32 {
+    match act {
+        .None => x,
+        .Relu => if x > 0.0f32 { x } else { 0.0f32 },
+        .Silu => x / (1.0f32 + std.f32.exp(-x)),
+        .Tanh => std.f32.tanh(x),
+        .Gelu => {
+            // 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+            let k: f32 = 0.7978845608f32
+            let inner = k * (x + 0.044715f32 * x * x * x)
+            0.5f32 * x * (1.0f32 + std.f32.tanh(inner))
+        },
+    }
+}
+
+/// Scalar activation derivative d(act(x))/dx.
+@inline
+pub fn eval_activation_grad(act: Activation, x: f32) -> f32 {
+    match act {
+        .None => 1.0f32,
+        .Relu => if x > 0.0f32 { 1.0f32 } else { 0.0f32 },
+        .Silu => {
+            let sig = 1.0f32 / (1.0f32 + std.f32.exp(-x))
+            sig * (1.0f32 + x * (1.0f32 - sig))
+        },
+        .Tanh => {
+            let t = std.f32.tanh(x)
+            1.0f32 - t * t
+        },
+        .Gelu => {
+            let k: f32 = 0.7978845608f32
+            let x2 = x * x
+            let inner = k * (x + 0.044715f32 * x2 * x)
+            let th = std.f32.tanh(inner)
+            let sech2 = 1.0f32 - th * th
+            let d_inner = k * (1.0f32 + 0.134145f32 * x2)
+            0.5f32 * (1.0f32 + th) + 0.5f32 * x * sech2 * d_inner
+        },
+    }
+}
+
+/// Pure-Blood SIMD dot product of two equal-length contiguous f32 spans using `f32x4.fma`.
+@inline
+pub fn simd_dot_f32(a: [f32], a_off: u64, b: [f32], b_off: u64, n: u64) -> f32 {
+    let acc0 = std.simd.f32x4.splat(0.0f32)
+    let acc1 = std.simd.f32x4.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let va0 = std.simd.f32x4.load_slice(a, a_off + i)
+        let vb0 = std.simd.f32x4.load_slice(b, b_off + i)
+        let va1 = std.simd.f32x4.load_slice(a, a_off + i + 4u64)
+        let vb1 = std.simd.f32x4.load_slice(b, b_off + i + 4u64)
+        acc0 = std.simd.f32x4.fma(va0, vb0, acc0)
+        acc1 = std.simd.f32x4.fma(va1, vb1, acc1)
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let va = std.simd.f32x4.load_slice(a, a_off + i)
+        let vb = std.simd.f32x4.load_slice(b, b_off + i)
+        acc0 = std.simd.f32x4.fma(va, vb, acc0)
+        i += 4u64
+    }
+    let sum = std.simd.f32x4.reduce_add(std.simd.f32x4.add(acc0, acc1))
+    while i < n {
+        sum = std.f32.fma(a[a_off + i], b[b_off + i], sum)
+        i += 1u64
+    }
+    sum
+}
+
+/// Pure-Blood SIMD axpy: `dst[dst_off..+n] += scale * src[src_off..+n]`.
+@inline
+pub fn simd_axpy_f32(scale: f32, src: [f32], src_off: u64, mut dst: [f32], dst_off: u64, n: u64) {
+    let vs = std.simd.f32x4.splat(scale)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let x0 = std.simd.f32x4.load_slice(src, src_off + i)
+        let y0 = std.simd.f32x4.load_slice(dst, dst_off + i)
+        let x1 = std.simd.f32x4.load_slice(src, src_off + i + 4u64)
+        let y1 = std.simd.f32x4.load_slice(dst, dst_off + i + 4u64)
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs, x0, y0), mut dst, dst_off + i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs, x1, y1), mut dst, dst_off + i + 4u64)
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let x = std.simd.f32x4.load_slice(src, src_off + i)
+        let y = std.simd.f32x4.load_slice(dst, dst_off + i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs, x, y), mut dst, dst_off + i)
+        i += 4u64
+    }
+    while i < n {
+        dst[dst_off + i] = std.f32.fma(scale, src[src_off + i], dst[dst_off + i])
+        i += 1u64
+    }
+}
+
+/// Pure-Blood SIMD cache-blocked matrix multiplication.
+pub fn pure_matmul(
+    m: u64,
+    n: u64,
+    k: u64,
+    a: [f32],
+    b: [f32],
+    mut out: [f32],
+    trans_a: bool,
+    trans_b: bool,
+    beta: f32,
+) fails { Error } {
+    if out.len() < m * n {
+        fail Error.BufferTooSmall { expected: m * n, actual: out.len() }
+    }
+    if a.len() < m * k {
+        fail Error.BufferTooSmall { expected: m * k, actual: a.len() }
+    }
+    if b.len() < k * n {
+        fail Error.BufferTooSmall { expected: k * n, actual: b.len() }
+    }
+
+    // Initialize / scale output buffer according to beta
+    let mn = m * n
+    if beta == 0.0f32 {
+        for idx in 0u64..mn {
+            out[idx] = 0.0f32
+        }
+    } else if beta != 1.0f32 {
+        for idx in 0u64..mn {
+            out[idx] = out[idx] * beta
+        }
+    }
+
+    if m == 0u64 || n == 0u64 || k == 0u64 {
+        return
+    }
+
+    if !trans_a && !trans_b {
+        // Cache-blocked i-p-j order with SIMD axpy inner loop
+        let block_k: u64 = 64u64
+        let block_m: u64 = 32u64
+        let ii: u64 = 0u64
+        while ii < m {
+            let i_end = if ii + block_m < m { ii + block_m } else { m }
+            let kk: u64 = 0u64
+            while kk < k {
+                let k_end = if kk + block_k < k { kk + block_k } else { k }
+                for i in ii..i_end {
+                    let a_row = i * k
+                    let c_row = i * n
+                    for p in kk..k_end {
+                        let a_val = a[a_row + p]
+                        if a_val != 0.0f32 {
+                            simd_axpy_f32(a_val, b, p * n, mut out, c_row, n)
+                        }
+                    }
+                }
+                kk += block_k
+            }
+            ii += block_m
+        }
+        return
+    }
+
+    if !trans_a && trans_b {
+        // Contiguous dot products! Ideal for Linear forward (`X @ W^T`).
+        for i in 0u64..m {
+            let a_off = i * k
+            let c_row = i * n
+            for j in 0u64..n {
+                let dot = simd_dot_f32(a, a_off, b, j * k, k)
+                out[c_row + j] = out[c_row + j] + dot
+            }
+        }
+        return
+    }
+
+    if trans_a && !trans_b {
+        // `A^T @ B`: outer-product accumulation with SIMD axpy! Ideal for `dW = X^T @ dY`.
+        for p in 0u64..k {
+            let a_row = p * m
+            let b_row = p * n
+            for i in 0u64..m {
+                let a_val = a[a_row + i]
+                if a_val != 0.0f32 {
+                    simd_axpy_f32(a_val, b, b_row, mut out, i * n, n)
+                }
+            }
+        }
+        return
+    }
+
+    // Both transposed: A is [k, m], B is [n, k]
+    for i in 0u64..m {
+        let c_row = i * n
+        for j in 0u64..n {
+            let b_row = j * k
+            let sum: f32 = 0.0f32
+            for p in 0u64..k {
+                sum = std.f32.fma(a[p * m + i], b[b_row + p], sum)
+            }
+            out[c_row + j] = out[c_row + j] + sum
+        }
+    }
+}
+
+/// Pure-Blood fused RMSNorm forward.
+pub fn pure_rmsnorm_fwd(
+    rows: u64,
+    cols: u64,
+    eps: f32,
+    x: [f32],
+    gamma: [f32],
+    mut out: [f32],
+    mut rstd: [f32],
+) fails { Error } {
+    if x.len() < rows * cols || out.len() < rows * cols {
+        fail Error.BufferTooSmall { expected: rows * cols, actual: out.len() }
+    }
+    if gamma.len() < cols {
+        fail Error.BufferTooSmall { expected: cols, actual: gamma.len() }
+    }
+    if rstd.len() < rows {
+        fail Error.BufferTooSmall { expected: rows, actual: rstd.len() }
+    }
+    let inv_cols = 1.0f32 / cols.to_f64().to_f32()
+    for r in 0u64..rows {
+        let off = r * cols
+        let ss = simd_dot_f32(x, off, x, off, cols)
+        let inv = 1.0f32 / std.f32.sqrt(ss * inv_cols + eps)
+        rstd[r] = inv
+        let vinv = std.simd.f32x4.splat(inv)
+        let c: u64 = 0u64
+        while c + 4u64 <= cols {
+            let vx = std.simd.f32x4.load_slice(x, off + c)
+            let vg = std.simd.f32x4.load_slice(gamma, c)
+            let vy = std.simd.f32x4.mul(std.simd.f32x4.mul(vx, vinv), vg)
+            std.simd.f32x4.store_slice(vy, mut out, off + c)
+            c += 4u64
+        }
+        while c < cols {
+            out[off + c] = x[off + c] * inv * gamma[c]
+            c += 1u64
+        }
+    }
+}
+
+/// Pure-Blood fused RMSNorm backward.
+pub fn pure_rmsnorm_bwd(
+    rows: u64,
+    cols: u64,
+    x: [f32],
+    gamma: [f32],
+    rstd: [f32],
+    dout: [f32],
+    mut dx: [f32],
+    mut dgamma: [f32],
+) fails { Error } {
+    if x.len() < rows * cols || dout.len() < rows * cols || dx.len() < rows * cols {
+        fail Error.BufferTooSmall { expected: rows * cols, actual: dx.len() }
+    }
+    if gamma.len() < cols || dgamma.len() < cols {
+        fail Error.BufferTooSmall { expected: cols, actual: dgamma.len() }
+    }
+    let inv_cols = 1.0f32 / cols.to_f64().to_f32()
+    for r in 0u64..rows {
+        let off = r * cols
+        let inv = rstd[r]
+        let dot_sum: f32 = 0.0f32
+        for c in 0u64..cols {
+            let g_dy = gamma[c] * dout[off + c]
+            dot_sum = std.f32.fma(g_dy, x[off + c], dot_sum)
+            dgamma[c] = std.f32.fma(dout[off + c], x[off + c] * inv, dgamma[c])
+        }
+        let coeff = dot_sum * inv * inv * inv * inv_cols
+        for c in 0u64..cols {
+            let dx_val = gamma[c] * dout[off + c] * inv - x[off + c] * coeff
+            dx[off + c] = dx[off + c] + dx_val
+        }
+    }
+}
+
+/// Pure-Blood fused online softmax + cross-entropy loss & gradient (zero probability matrix alloc).
+pub fn pure_softmax_ce(
+    rows: u64,
+    cols: u64,
+    logits: [f32],
+    targets: [u32],
+    mut dlogits: [f32],
+    compute_grad: bool,
+) -> f32 fails { Error } {
+    if rows == 0u64 || cols == 0u64 { return 0.0f32 }
+    if logits.len() < rows * cols {
+        fail Error.BufferTooSmall { expected: rows * cols, actual: logits.len() }
+    }
+    if targets.len() < rows {
+        fail Error.BufferTooSmall { expected: rows, actual: targets.len() }
+    }
+    if compute_grad && dlogits.len() < rows * cols {
+        fail Error.BufferTooSmall { expected: rows * cols, actual: dlogits.len() }
+    }
+
+    let inv_rows = 1.0f32 / rows.to_f64().to_f32()
+    let total_loss: f64 = 0.0
+
+    for r in 0u64..rows {
+        let off = r * cols
+        let target = targets[r].to_u64()
+        if target >= cols {
+            fail Error.IndexOutOfBounds { index: target, len: cols }
+        }
+        // Pass 1: find row max for numerical stability
+        let max_v = logits[off]
+        for c in 1u64..cols {
+            let v = logits[off + c]
+            if v > max_v { max_v = v }
+        }
+        // Pass 2: sum(exp(x - max))
+        let sum_exp: f32 = 0.0f32
+        for c in 0u64..cols {
+            sum_exp = sum_exp + std.f32.exp(logits[off + c] - max_v)
+        }
+        let log_sum_exp = max_v + std.f32.ln(sum_exp)
+        let row_loss = log_sum_exp - logits[off + target]
+        total_loss = total_loss + row_loss.to_f64()
+
+        if compute_grad {
+            let inv_sum = 1.0f32 / sum_exp
+            for c in 0u64..cols {
+                let p = std.f32.exp(logits[off + c] - max_v) * inv_sum
+                let g = if c == target { (p - 1.0f32) * inv_rows } else { p * inv_rows }
+                dlogits[off + c] = g
+            }
+        }
+    }
+    (total_loss / rows.to_f64()).to_f32()
+}
+
+/// Pure-Blood FlashAttention-2 style online-softmax scaled dot-product attention.
+/// O(1) extra memory per query row — never materializes the `[T, T]` attention score matrix!
+pub fn pure_flash_attn_fwd(
+    batch_heads: u64,
+    seq_len: u64,
+    head_dim: u64,
+    causal: bool,
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    mut out: [f32],
+    mut lse: [f32],
+) fails { Error } {
+    let total = batch_heads * seq_len * head_dim
+    if q.len() < total || k.len() < total || v.len() < total || out.len() < total {
+        fail Error.BufferTooSmall { expected: total, actual: out.len() }
+    }
+    if lse.len() < batch_heads * seq_len {
+        fail Error.BufferTooSmall { expected: batch_heads * seq_len, actual: lse.len() }
+    }
+
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f64().to_f32())
+    let stride_bh = seq_len * head_dim
+
+    for bh in 0u64..batch_heads {
+        let base = bh * stride_bh
+        let lse_base = bh * seq_len
+        for qi in 0u64..seq_len {
+            let q_off = base + qi * head_dim
+            let o_off = base + qi * head_dim
+            for d in 0u64..head_dim {
+                out[o_off + d] = 0.0f32
+            }
+
+            let m_i: f32 = -1.0e30f32
+            let l_i: f32 = 0.0f32
+            let k_end = if causal { qi + 1u64 } else { seq_len }
+
+            for kj in 0u64..k_end {
+                let k_off = base + kj * head_dim
+                let v_off = base + kj * head_dim
+                let score = simd_dot_f32(q, q_off, k, k_off, head_dim) * scale
+                let m_new = if score > m_i { score } else { m_i }
+                let alpha = std.f32.exp(m_i - m_new)
+                let p = std.f32.exp(score - m_new)
+                // Rescale running accumulator + add p * V[kj]
+                if l_i > 0.0f32 {
+                    for d in 0u64..head_dim {
+                        out[o_off + d] = std.f32.fma(p, v[v_off + d], out[o_off + d] * alpha)
+                    }
+                } else {
+                    for d in 0u64..head_dim {
+                        out[o_off + d] = p * v[v_off + d]
+                    }
+                }
+                l_i = l_i * alpha + p
+                m_i = m_new
+            }
+
+            let inv_l = if l_i > 0.0f32 { 1.0f32 / l_i } else { 0.0f32 }
+            for d in 0u64..head_dim {
+                out[o_off + d] = out[o_off + d] * inv_l
+            }
+            lse[lse_base + qi] = m_i + std.f32.ln(l_i)
+        }
+    }
+}
+
+/// Pure-Blood FlashAttention backward pass: recomputes `p = exp(score - lse)` on the fly
+/// so zero `[B*H, T, T]` attention matrices are ever allocated!
+pub fn pure_flash_attn_bwd(
+    batch_heads: u64,
+    seq_len: u64,
+    head_dim: u64,
+    causal: bool,
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    out: [f32],
+    lse: [f32],
+    dout: [f32],
+    mut dq: [f32],
+    mut dk: [f32],
+    mut dv: [f32],
+) fails { Error } {
+    let total = batch_heads * seq_len * head_dim
+    if q.len() < total || dq.len() < total || dk.len() < total || dv.len() < total {
+        fail Error.BufferTooSmall { expected: total, actual: dq.len() }
+    }
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f64().to_f32())
+    let stride_bh = seq_len * head_dim
+
+    for bh in 0u64..batch_heads {
+        let base = bh * stride_bh
+        let lse_base = bh * seq_len
+        for qi in 0u64..seq_len {
+            let q_off = base + qi * head_dim
+            let o_off = base + qi * head_dim
+            // D_i = dot(dO_i, O_i)
+            let d_i = simd_dot_f32(dout, o_off, out, o_off, head_dim)
+            let lse_i = lse[lse_base + qi]
+            let k_end = if causal { qi + 1u64 } else { seq_len }
+
+            for kj in 0u64..k_end {
+                let k_off = base + kj * head_dim
+                let v_off = base + kj * head_dim
+                let score = simd_dot_f32(q, q_off, k, k_off, head_dim) * scale
+                let p = std.f32.exp(score - lse_i)
+                // dV_j += p * dO_i
+                simd_axpy_f32(p, dout, o_off, mut dv, v_off, head_dim)
+                // dp = dot(dO_i, V_j), ds = p * (dp - D_i) * scale
+                let dp = simd_dot_f32(dout, o_off, v, v_off, head_dim)
+                let ds = p * (dp - d_i) * scale
+                // dQ_i += ds * K_j
+                simd_axpy_f32(ds, k, k_off, mut dq, q_off, head_dim)
+                // dK_j += ds * Q_i
+                simd_axpy_f32(ds, q, q_off, mut dk, k_off, head_dim)
+            }
+        }
+    }
+}
+
+/// Pure-Blood fused in-place AdamW update.
+pub fn pure_adamw_step(
+    mut param: [f32],
+    grad: [f32],
+    mut m: [f32],
+    mut v: [f32],
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+    bc1: f32,
+    bc2: f32,
+) fails { Error } {
+    let n = param.len()
+    if grad.len() < n || m.len() < n || v.len() < n {
+        fail Error.BufferTooSmall { expected: n, actual: grad.len() }
+    }
+    let one_m_b1 = 1.0f32 - beta1
+    let one_m_b2 = 1.0f32 - beta2
+    let wd_scale = 1.0f32 - lr * weight_decay
+    let inv_bc1 = 1.0f32 / bc1
+    let inv_bc2 = 1.0f32 / bc2
+
+    for i in 0u64..n {
+        let g = grad[i]
+        let mi = beta1 * m[i] + one_m_b1 * g
+        let vi = beta2 * v[i] + one_m_b2 * g * g
+        m[i] = mi
+        v[i] = vi
+        let m_hat = mi * inv_bc1
+        let v_hat = vi * inv_bc2
+        param[i] = param[i] * wd_scale - lr * m_hat / (std.f32.sqrt(v_hat) + eps)
+    }
+}
+
+/// Pure-Blood fused in-place Lion optimizer update (50% less optimizer memory than AdamW!).
+pub fn pure_lion_step(
+    mut param: [f32],
+    grad: [f32],
+    mut m: [f32],
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    weight_decay: f32,
+) fails { Error } {
+    let n = param.len()
+    if grad.len() < n || m.len() < n {
+        fail Error.BufferTooSmall { expected: n, actual: grad.len() }
+    }
+    let one_m_b1 = 1.0f32 - beta1
+    let one_m_b2 = 1.0f32 - beta2
+    let wd_scale = 1.0f32 - lr * weight_decay
+
+    for i in 0u64..n {
+        let g = grad[i]
+        let mi = m[i]
+        let interp = beta1 * mi + one_m_b1 * g
+        let sign = if interp > 0.0f32 { 1.0f32 } else if interp < 0.0f32 { -1.0f32 } else { 0.0f32 }
+        param[i] = param[i] * wd_scale - lr * sign
+        m[i] = beta2 * mi + one_m_b2 * g
+    }
+}
+
+/// 100% pure-Blood SIMD/cache-blocked `Compute` provider (`caps: []`, zero FFI, deterministic).
+pub layer Pure: Compute {
+    fn backend_stats() -> BackendStats {
+        BackendStats {
+            name: "Pure Blood SIMD (f32x4 FMA)",
+            is_gpu: false,
+            gpu_allocated_bytes: 0u64,
+            gpu_working_set_bytes: 0u64,
+        }
+    }
+
+    fn matmul(
+        m: u64,
+        n: u64,
+        k: u64,
+        a: [f32],
+        b: [f32],
+        mut out: [f32],
+        trans_a: bool,
+        trans_b: bool,
+        beta: f32,
+    ) fails { Error } {
+        pure_matmul(m, n, k, a, b, mut out, trans_a, trans_b, beta)?
+    }
+
+    fn fused_linear_bias_act(
+        m: u64,
+        n: u64,
+        k: u64,
+        x: [f32],
+        w: [f32],
+        bias: [f32],
+        has_bias: bool,
+        trans_b: bool,
+        act: Activation,
+        mut out: [f32],
+    ) fails { Error } {
+        pure_matmul(m, n, k, x, w, mut out, false, trans_b, 0.0f32)?
+        for r in 0u64..m {
+            let off = r * n
+            for c in 0u64..n {
+                let v = if has_bias { out[off + c] + bias[c] } else { out[off + c] }
+                out[off + c] = eval_activation(act, v)
+            }
+        }
+    }
+
+    fn fused_rmsnorm_fwd(
+        rows: u64,
+        cols: u64,
+        eps: f32,
+        x: [f32],
+        gamma: [f32],
+        mut out: [f32],
+        mut rstd: [f32],
+    ) fails { Error } {
+        pure_rmsnorm_fwd(rows, cols, eps, x, gamma, mut out, mut rstd)?
+    }
+
+    fn fused_rmsnorm_bwd(
+        rows: u64,
+        cols: u64,
+        x: [f32],
+        gamma: [f32],
+        rstd: [f32],
+        dout: [f32],
+        mut dx: [f32],
+        mut dgamma: [f32],
+    ) fails { Error } {
+        pure_rmsnorm_bwd(rows, cols, x, gamma, rstd, dout, mut dx, mut dgamma)?
+    }
+
+    fn fused_softmax_ce(
+        rows: u64,
+        cols: u64,
+        logits: [f32],
+        targets: [u32],
+        mut dlogits: [f32],
+        compute_grad: bool,
+    ) -> f32 fails { Error } {
+        pure_softmax_ce(rows, cols, logits, targets, mut dlogits, compute_grad)?
+    }
+
+    fn fused_flash_attn_fwd(
+        batch_heads: u64,
+        seq_len: u64,
+        head_dim: u64,
+        causal: bool,
+        q: [f32],
+        k: [f32],
+        v: [f32],
+        mut out: [f32],
+        mut lse: [f32],
+    ) fails { Error } {
+        pure_flash_attn_fwd(batch_heads, seq_len, head_dim, causal, q, k, v, mut out, mut lse)?
+    }
+
+    fn fused_flash_attn_bwd(
+        batch_heads: u64,
+        seq_len: u64,
+        head_dim: u64,
+        causal: bool,
+        q: [f32],
+        k: [f32],
+        v: [f32],
+        out: [f32],
+        lse: [f32],
+        dout: [f32],
+        mut dq: [f32],
+        mut dk: [f32],
+        mut dv: [f32],
+    ) fails { Error } {
+        pure_flash_attn_bwd(batch_heads, seq_len, head_dim, causal, q, k, v, out, lse, dout, mut dq, mut dk, mut dv)?
+    }
+
+    fn fused_adamw_step(
+        mut param: [f32],
+        grad: [f32],
+        mut m: [f32],
+        mut v: [f32],
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        bc1: f32,
+        bc2: f32,
+    ) fails { Error } {
+        pure_adamw_step(mut param, grad, mut m, mut v, lr, beta1, beta2, eps, weight_decay, bc1, bc2)?
+    }
+
+    fn fused_lion_step(
+        mut param: [f32],
+        grad: [f32],
+        mut m: [f32],
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        weight_decay: f32,
+    ) fails { Error } {
+        pure_lion_step(mut param, grad, mut m, lr, beta1, beta2, weight_decay)?
+    }
+}

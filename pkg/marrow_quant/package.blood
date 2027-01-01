@@ -1,0 +1,10 @@
+/// marrow_quant: F16, Q8_0 (INT8 block-32), and Q4_0 (INT4 nibble-packed block-32) weight
+/// quantization with pure-Blood SIMD `i8x16.sdot` dequant-on-the-fly MatMul.
+/// Strictly `caps: []`, zero FFI, zero unsafe.
+Package {
+    name: "marrow_quant"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "marrow_core" }]
+}

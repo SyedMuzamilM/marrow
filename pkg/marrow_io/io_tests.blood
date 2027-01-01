@@ -1,0 +1,35 @@
+/// Unit tests for `.mrw` binary checkpoint save/load and corruption detection.
+namespace marrow_io
+
+test "mrw checkpoint roundtrip preserves weights and detects bit-flips" {
+    let tok = marrow_nn.CharTokenizer.from_text("hello marrow world!")
+    let cfg = marrow_nn.GptConfig {
+        vocab_size: tok.vocab_size(),
+        max_seq: 16u64,
+        n_layers: 1u64,
+        n_heads: 2u64,
+        d_model: 32u64,
+        d_ff: 64u64,
+    }
+    let gpt = marrow_nn.MarrowGPT.new(cfg, 77u64)
+    let encoded = encode_gpt_checkpoint(gpt, tok)
+    let (loaded, loaded_tok) = decode_gpt_checkpoint(encoded)?
+    assert loaded.cfg == gpt.cfg
+    assert loaded_tok.vocab_size() == tok.vocab_size()
+    assert loaded.tok_emb.weight.data[0u64] == gpt.tok_emb.weight.data[0u64]
+    assert loaded.lm_head.w.data[0u64] == gpt.lm_head.w.data[0u64]
+
+    // Flip 1 bit and ensure FNV-1a checksum catches corruption!
+    let corrupted = encoded.clone()
+    corrupted[20u64] = corrupted[20u64] ^ 1u8
+    let ok = try {
+        let _ = decode_gpt_checkpoint(corrupted)?
+        true
+    } catch {
+        IoError.ChecksumMismatch { .. } => false,
+        IoError.BadMagic => false,
+        IoError.Truncated => false,
+        IoError.FsError { .. } => false,
+    }
+    assert !ok
+}

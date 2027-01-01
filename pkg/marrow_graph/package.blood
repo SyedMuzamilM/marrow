@@ -1,0 +1,10 @@
+/// marrow_graph: SoA compute graph IR, operator fusion compiler, liveness-based static arena
+/// memory planner (graph coloring + activation checkpointing), and zero-allocation ArenaPool.
+/// Strictly `caps: []`, zero FFI, zero unsafe.
+Package {
+    name: "marrow_graph"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "marrow_core" }]
+}

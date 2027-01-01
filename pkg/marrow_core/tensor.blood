@@ -1,0 +1,147 @@
+/// Dense FP32 Tensor with zero-GC flat contiguous backing buffer and deterministic initializers.
+namespace marrow_core
+
+/// Contiguous row-major FP32 tensor.
+pub struct Tensor {
+    pub shape: Shape
+    pub data: Vec<f32>
+}
+
+pub fn Tensor.zeros(shape: Shape) -> Tensor {
+    let n = shape.numel()
+    Tensor { shape: shape, data: Vec.filled<f32>(n, 0.0f32) }
+}
+
+pub fn Tensor.ones(shape: Shape) -> Tensor {
+    let n = shape.numel()
+    Tensor { shape: shape, data: Vec.filled<f32>(n, 1.0f32) }
+}
+
+pub fn Tensor.full(shape: Shape, val: f32) -> Tensor {
+    let n = shape.numel()
+    Tensor { shape: shape, data: Vec.filled<f32>(n, val) }
+}
+
+pub fn Tensor.from_vec(shape: Shape, move data: Vec<f32>) -> Tensor fails { Error } {
+    let expected = shape.numel()
+    if data.len() != expected {
+        fail Error.ShapeMismatch { expected: expected, got: data.len() }
+    }
+    Tensor { shape: shape, data: move data }
+}
+
+pub fn Tensor.from_slice(shape: Shape, src: [f32]) -> Tensor fails { Error } {
+    let expected = shape.numel()
+    if src.len() != expected {
+        fail Error.ShapeMismatch { expected: expected, got: src.len() }
+    }
+    Tensor { shape: shape, data: src.to_vec() }
+}
+
+/// Deterministic normal N(mean, std^2) initialization using Blood's SplitMix/PRNG.
+pub fn Tensor.randn(shape: Shape, mean: f32, std_dev: f32, mut rng: std.rand.Rng) -> Tensor {
+    let n = shape.numel()
+    let data: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _i in 0u64..n {
+        let z = rng.normal_f32()
+        data.push(mean + std_dev * z)
+    }
+    Tensor { shape: shape, data: move data }
+}
+
+/// Kaiming / He normal initialization for ReLU/SiLU/GELU layers: std = sqrt(2 / fan_in).
+pub fn Tensor.kaiming_normal(shape: Shape, fan_in: u64, mut rng: std.rand.Rng) -> Tensor {
+    let denom = if fan_in == 0u64 { 1.0f32 } else { fan_in.to_f64().to_f32() }
+    let std_dev = std.f32.sqrt(2.0f32 / denom)
+    Tensor.randn(shape, 0.0f32, std_dev, mut rng)
+}
+
+/// Xavier / Glorot uniform initialization: U(-limit, +limit), limit = sqrt(6 / (fan_in + fan_out)).
+pub fn Tensor.xavier_uniform(shape: Shape, fan_in: u64, fan_out: u64, mut rng: std.rand.Rng) -> Tensor {
+    let sum = fan_in + fan_out
+    let denom = if sum == 0u64 { 1.0f32 } else { sum.to_f64().to_f32() }
+    let limit = std.f32.sqrt(6.0f32 / denom)
+    let n = shape.numel()
+    let data: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _i in 0u64..n {
+        data.push(rng.range_f32(-limit, limit))
+    }
+    Tensor { shape: shape, data: move data }
+}
+
+/// Element count.
+pub fn Tensor.numel(t: Tensor) -> u64 {
+    t.data.len()
+}
+
+/// Backing memory in bytes.
+pub fn Tensor.bytes(t: Tensor) -> u64 {
+    t.data.len() * 4u64
+}
+
+/// Zeroes tensor elements in place with zero heap allocation.
+pub fn Tensor.zero_(mut t: Tensor) {
+    let n = t.data.len()
+    for i in 0u64..n {
+        t.data[i] = 0.0f32
+    }
+}
+
+/// Returns a reshaped copy (or move-reshape via `into_reshape`).
+pub fn Tensor.into_reshape(move t: Tensor, new_shape: Shape) -> Tensor fails { Error } {
+    if t.shape.numel() != new_shape.numel() {
+        fail Error.ShapeMismatch { expected: t.shape.numel(), got: new_shape.numel() }
+    }
+    Tensor { shape: new_shape, data: move t.data }
+}
+
+/// Transposes a 2D tensor `[M, N]` -> `[N, M]`.
+pub fn Tensor.transpose_2d(t: Tensor) -> Tensor fails { Error } {
+    if t.shape.rank != 2u8 {
+        fail Error.InvalidShape { detail: "transpose_2d requires rank-2 tensor" }
+    }
+    let m = t.shape.d0
+    let n = t.shape.d1
+    let out: Vec<f32> = Vec.filled<f32>(m * n, 0.0f32)
+    for i in 0u64..m {
+        let row = i * n
+        for j in 0u64..n {
+            out[j * m + i] = t.data[row + j]
+        }
+    }
+    Tensor { shape: Shape.d2(n, m), data: move out }
+}
+
+/// Computes L2 norm using f64 accumulation for numerical stability.
+pub fn Tensor.l2_norm(t: Tensor) -> f32 {
+    let sum: f64 = 0.0
+    for i in 0u64..t.data.len() {
+        let v = t.data[i].to_f64()
+        sum = sum + v * v
+    }
+    std.f64.sqrt(sum).to_f32()
+}
+
+/// Computes mean value across all elements.
+pub fn Tensor.mean(t: Tensor) -> f32 {
+    if t.data.len() == 0u64 { return 0.0f32 }
+    let sum: f64 = 0.0
+    for i in 0u64..t.data.len() {
+        sum = sum + t.data[i].to_f64()
+    }
+    (sum / t.data.len().to_f64()).to_f32()
+}
+
+/// Returns index of maximum element in a slice.
+pub fn argmax_slice(xs: [f32]) -> u64 {
+    if xs.len() == 0u64 { return 0u64 }
+    let best_idx: u64 = 0u64
+    let best_val: f32 = xs[0u64]
+    for i in 1u64..xs.len() {
+        if xs[i] > best_val {
+            best_val = xs[i]
+            best_idx = i
+        }
+    }
+    best_idx
+}

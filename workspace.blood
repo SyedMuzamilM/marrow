@@ -1,0 +1,13 @@
+/// Marrow workspace: low-memory, GPU-accelerated machine learning & deep learning framework in Blood 0.0.30.
+Workspace {
+    toolchain: "0.0.30"
+    members: [
+        "pkg/marrow_core",
+        "pkg/marrow_quant",
+        "pkg/marrow_graph",
+        "pkg/marrow_nn",
+        "pkg/marrow_io",
+        "pkg/marrow_gpu",
+        "apps/marrow",
+    ]
+}
