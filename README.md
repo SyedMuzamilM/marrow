@@ -8,6 +8,8 @@
 
 > [!NOTE]
 > Marrow is an early, experimental machine learning framework written in pre-alpha Blood `0.0.30`. Core tensor, quantization, graph compiler, and neural network packages declare `caps: []` (zero OS/network/FFI access enforced at compile time), while native GPU/BLAS acceleration is isolated inside `pkg/marrow_gpu`.
+>
+> **Documentation:** See [`docs/`](docs/README.md) — [Installation](docs/getting-started/installation.md) · [Quickstart](docs/getting-started/quickstart.md) · [Architecture](docs/architecture/overview.md) · [Memory Planner](docs/architecture/memory-planner.md) · [GPU Backends](docs/backends/gpu-and-hardware.md) · [Quantization & QLoRA](docs/guides/quantization-and-lora.md) · [Examples](docs/guides/examples.md) · [Benchmarks](docs/benchmarks/results.md).
 
 A low-memory, GPU-accelerated machine learning & deep learning framework built **from scratch in Blood `0.0.30`** — featuring a static operator-fusion & liveness arena memory planner, modern Transformer architecture (Pre-RMSNorm, RoPE, Causal FlashAttention-2, SwiGLU), F16/Q8_0/Q4_0 quantization, QLoRA fine-tuning, Lion & AdamW optimizers, and cross-platform **Apple Metal GPU**, **NVIDIA CUDA**, **Apple Accelerate AMX**, and **Pure-Blood SIMD** backends.
 
