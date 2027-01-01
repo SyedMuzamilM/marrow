@@ -18,7 +18,7 @@ Package {
         macos: Link {
             c_sources: ["native/marrow_metal.m"]
             c_flags: ["-O3", "-fobjc-arc", "-DACCELERATE_NEW_LAPACK"]
-            frameworks: ["Metal", "Foundation", "Accelerate"]
+            frameworks: ["Metal", "MetalPerformanceShaders", "Foundation", "Accelerate"]
         }
         linux: Link {
             c_sources: ["native/marrow_cuda.c"]
