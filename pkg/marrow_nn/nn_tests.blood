@@ -109,3 +109,53 @@ test "marrow gpt trains with flash attention + rope + swiglu and quantizes to q8
         assert qlogits.len() == cfg.vocab_size
     }
 }
+
+test "conv2d and maxpool2d forward+backward match numerical finite differences" {
+    provide { marrow_core.Pure } {
+        let rng = std.rand.seeded(314u64)
+        let conv = Conv2d.new(1u64, 2u64, 3u64, 3u64, 1u64, 1u64, mut rng)
+        let batch: u64 = 2u64
+        let h: u64 = 4u64
+        let w: u64 = 4u64
+        let x = marrow_core.Tensor.randn(marrow_core.Shape.d4(batch, 1u64, h, w), 0.0f32, 0.5f32, mut rng)
+        let cols = Vec.filled<f32>(batch * h * w * 9u64, 0.0f32)
+        let cout = Vec.filled<f32>(batch * 2u64 * h * w, 0.0f32)
+        conv.forward(x.data, batch, h, w, mut cols, mut cout)?
+
+        let pool_out = Vec.filled<f32>(batch * 2u64 * 2u64 * 2u64, 0.0f32)
+        let pool_idx = Vec.filled<u32>(batch * 2u64 * 2u64 * 2u64, 0u32)
+        maxpool2d_2x2_fwd(cout, batch, 2u64, h, w, mut pool_out, mut pool_idx)
+
+        let dout_pool = marrow_core.Tensor.randn(marrow_core.Shape.d1(pool_out.len()), 0.0f32, 0.5f32, mut rng)
+        let dcout = Vec.filled<f32>(cout.len(), 0.0f32)
+        maxpool2d_2x2_bwd(dout_pool.data, pool_idx, mut dcout)
+
+        let dx = Vec.filled<f32>(x.data.len(), 0.0f32)
+        conv.zero_grad()
+        conv.backward(cols, dcout, batch, h, w, mut dx, true)?
+
+        // Verify Conv2d weight gradient against finite differences
+        let eps: f32 = 1.0e-3f32
+        for wi in 0u64..4u64 {
+            let orig = conv.w.data[wi]
+            let c1 = Vec.filled<f32>(cols.len(), 0.0f32)
+            let o1 = Vec.filled<f32>(cout.len(), 0.0f32)
+            let p1 = Vec.filled<f32>(pool_out.len(), 0.0f32)
+            let i1 = Vec.filled<u32>(pool_out.len(), 0u32)
+            conv.w.data[wi] = orig + eps
+            conv.forward(x.data, batch, h, w, mut c1, mut o1)?
+            maxpool2d_2x2_fwd(o1, batch, 2u64, h, w, mut p1, mut i1)
+            let fp = marrow_core.simd_dot_f32(p1, 0u64, dout_pool.data, 0u64, p1.len())
+
+            let p2 = Vec.filled<f32>(pool_out.len(), 0.0f32)
+            conv.w.data[wi] = orig - eps
+            conv.forward(x.data, batch, h, w, mut c1, mut o1)?
+            maxpool2d_2x2_fwd(o1, batch, 2u64, h, w, mut p2, mut i1)
+            let fm = marrow_core.simd_dot_f32(p2, 0u64, dout_pool.data, 0u64, p2.len())
+            conv.w.data[wi] = orig
+
+            let num = (fp - fm) / (2.0f32 * eps)
+            assert std.f32.abs(conv.w.grad[wi] - num) < 3.0e-3f32
+        }
+    }
+}

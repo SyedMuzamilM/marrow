@@ -1,0 +1,83 @@
+/// End-to-end automated tests for all 5 Marrow examples!
+namespace marrow_examples
+
+test "example 01: mnist idx3 and idx1 binary parsers decode standard format" {
+    // Construct a minimal valid IDX3 binary (magic=2051, count=1, rows=2, cols=2, pixels=[0, 255, 128, 64])
+    let img_b = std.bytes.Bytes.new()
+    img_b.push_u32_be(2051u32)
+    img_b.push_u32_be(1u32)
+    img_b.push_u32_be(2u32)
+    img_b.push_u32_be(2u32)
+    img_b.push_byte(0u8)
+    img_b.push_byte(255u8)
+    img_b.push_byte(128u8)
+    img_b.push_byte(64u8)
+    let (cnt, r, c, px) = marrow_examples.mnist.parse_idx3_images(img_b.view_of(), 0u64)?
+    assert cnt == 1u64
+    assert r == 2u64
+    assert c == 2u64
+    assert std.f32.abs(px[0u64] - 0.0f32) < 1.0e-5f32
+    assert std.f32.abs(px[1u64] - 1.0f32) < 1.0e-5f32
+
+    // Minimal valid IDX1 label binary (magic=2049, count=2, labels=[7, 3])
+    let lbl_b = std.bytes.Bytes.new()
+    lbl_b.push_u32_be(2049u32)
+    lbl_b.push_u32_be(2u32)
+    lbl_b.push_byte(7u8)
+    lbl_b.push_byte(3u8)
+    let labels = marrow_examples.mnist.parse_idx1_labels(lbl_b.view_of(), 0u64)?
+    assert labels.len() == 2u64
+    assert labels[0u64] == 7u32
+    assert labels[1u64] == 3u32
+}
+
+test "example 01: digit recognition CNN achieves >90% held-out accuracy" {
+    provide { marrow_gpu.Sys, marrow_gpu.Accelerate } {
+        let (loss, acc) = marrow_examples.mnist.run_digit_recognition(20u64)?
+        assert loss < 0.35f32
+        assert acc >= 0.90f32
+    }
+}
+
+test "example 02: polynomial regression recovers cubic coefficients and MLP fits sine (R^2 > 0.98)" {
+    provide { marrow_core.Pure } {
+        let r = marrow_examples.regression.run_regression_demo()?
+        assert std.f32.abs(r.learned_w3 - 0.5f32) < 0.05f32
+        assert std.f32.abs(r.learned_w2 - (-1.2f32)) < 0.05f32
+        assert std.f32.abs(r.learned_w1 - 0.8f32) < 0.05f32
+        assert std.f32.abs(r.learned_b - 0.3f32) < 0.05f32
+        assert r.poly_mse < 1.0e-3f32
+        assert r.sine_r2 > 0.98f32
+    }
+}
+
+test "example 03: variational autoencoder reduces ELBO and samples valid latent digits" {
+    provide { marrow_core.Pure } {
+        let (elbo0, elbo_end, sample) = marrow_examples.vae.run_vae_demo(90u64)?
+        assert elbo_end < elbo0 * 0.65f32
+        assert sample.len() == 64u64
+        for i in 0u64..sample.len() {
+            assert !std.f32.is_nan(sample[i])
+            assert sample[i] >= 0.0f32 && sample[i] <= 1.0f32
+        }
+    }
+}
+
+test "example 04: word-level transformer LM drops perplexity, generates text, and quantizes to Q8_0" {
+    provide { marrow_core.Pure } {
+        let r = marrow_examples.word_lm.run_word_lm_demo(60u64)?
+        assert r.final_ppl < r.initial_ppl * 0.15f32
+        assert r.final_ppl < 2.0f32
+        assert r.generated.starts_with("marrow compiles neural")
+        assert r.q8_bytes * 2u64 < r.fp32_bytes
+    }
+}
+
+test "example 05: sentiment classifier (Lion) + Q8_0 QLoRA domain adaptation" {
+    provide { marrow_core.Pure } {
+        let r = marrow_examples.sentiment_lora.run_sentiment_lora_demo()?
+        assert r.base_acc >= 0.95f32
+        assert r.lora_trainable_params * 6u64 < r.base_params
+        assert r.lora_final_loss < r.lora_initial_loss * 0.6f32
+    }
+}

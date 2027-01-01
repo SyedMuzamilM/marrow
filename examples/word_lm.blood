@@ -1,0 +1,134 @@
+/// Example 04: Word-Level Transformer Language Model.
+/// Modeled on `pytorch/examples/word_language_model` and nanoGPT.
+///
+/// Features:
+/// - Whitespace `WordTokenizer` building vocabulary from any corpus
+/// - `MarrowGPT` (Pre-RMSNorm + RoPE + Causal FlashAttention-2 + SwiGLU)
+/// - Perplexity (`exp(loss)`) tracking, autoregressive word generation, and Q8_0 quantization!
+///
+/// Run: `blood run marrow_examples.word_lm.main`
+namespace marrow_examples.word_lm
+
+/// Simple deterministic word-level tokenizer.
+pub struct WordTokenizer {
+    pub id_to_word: Vec<str>
+    pub word_to_id: Map<str, u32>
+}
+
+pub fn WordTokenizer.from_text(text: str) -> WordTokenizer {
+    let raw = text.split(" ")
+    let id_to_word: Vec<str> = []
+    let word_to_id: Map<str, u32> = Map.new<str, u32>()
+    for i in 0u64..raw.len() {
+        let w = raw[i].trim()
+        if w.is_empty() { continue }
+        if !word_to_id.contains(w) {
+            let id = id_to_word.len().to_u32()
+            id_to_word.push(w.clone())
+            word_to_id.insert(w.clone(), id)
+        }
+    }
+    WordTokenizer { id_to_word: move id_to_word, word_to_id: move word_to_id }
+}
+
+pub fn WordTokenizer.vocab_size(tok: WordTokenizer) -> u64 {
+    tok.id_to_word.len()
+}
+
+pub fn WordTokenizer.encode(tok: WordTokenizer, text: str) -> Vec<u32> {
+    let raw = text.split(" ")
+    let ids: Vec<u32> = []
+    for i in 0u64..raw.len() {
+        let w = raw[i].trim()
+        if w.is_empty() { continue }
+        let found = tok.word_to_id.lookup(w)
+        if found is .Some(id) {
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+pub fn WordTokenizer.decode(tok: WordTokenizer, ids: [u32]) -> str {
+    let parts: Vec<str> = []
+    for i in 0u64..ids.len() {
+        let idx = ids[i].to_u64()
+        if idx < tok.id_to_word.len() {
+            parts.push(tok.id_to_word[idx].clone())
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+pub struct WordLmResult {
+    pub initial_ppl: f32
+    pub final_ppl: f32
+    pub generated: str
+    pub fp32_bytes: u64
+    pub q8_bytes: u64
+}
+
+pub fn run_word_lm_demo(steps: u64) -> WordLmResult needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let corpus = "marrow compiles neural networks into native blood code with zero garbage collection and minimal memory usage marrow runs on apple metal nvidia cuda accelerate amx and pure simd with flash attention and quantized weights"
+    let tok = WordTokenizer.from_text(corpus)
+    let ids = tok.encode(corpus)
+    let seq = ids.len() - 1u64
+
+    let cfg = marrow_nn.GptConfig {
+        vocab_size: tok.vocab_size(),
+        max_seq: 64u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        d_model: 32u64,
+        d_ff: 64u64,
+    }
+    let gpt = marrow_nn.MarrowGPT.new(cfg, 101u64)
+    let inp = ids.slice(0u64, seq)
+    let tgt = ids.slice(1u64, seq + 1u64)
+    let opt = marrow_nn.OptimConfig.adamw(0.015f32, 0.01f32)
+
+    let loss0 = gpt.train_step(inp, tgt, opt, opt.lr, 1u64)?
+    let last_loss = loss0
+    for s in 2u64..(steps + 1u64) {
+        let lr = marrow_nn.cosine_lr(s - 1u64, 10u64, steps, opt.lr, opt.lr * 0.1f32)
+        last_loss = gpt.train_step(inp, tgt, opt, lr, s)?
+    }
+
+    let rng = std.rand.seeded(5u64)
+    let prompt = tok.encode("marrow compiles neural")
+    let gen_ids = gpt.generate(prompt, 12u64, 0.0f32, mut rng)?
+    let generated = tok.decode(gen_ids)
+
+    let qgpt = marrow_nn.QuantizedGPT.from_gpt(gpt)?
+    WordLmResult {
+        initial_ppl: std.f32.exp(loss0),
+        final_ppl: std.f32.exp(last_loss),
+        generated: move generated,
+        fp32_bytes: gpt.total_params() * 4u64,
+        q8_bytes: qgpt.weight_bytes(),
+    }
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let b: [u8] = line
+    std.sys.Stdio.write_out(b) catch { std.sys.IoError { .. } => () }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, marrow_gpu.Sys } {
+        provide { marrow_gpu.AutoGpu } {
+            let ok = try {
+                println("=== Example 04: Word-Level Transformer Language Model ===")
+                let r = run_word_lm_demo(80u64)?
+                println("  Perplexity   : ${std.f64.round(r.initial_ppl.to_f64() * 100.0) / 100.0} -> ${std.f64.round(r.final_ppl.to_f64() * 100.0) / 100.0}")
+                println("  Generated    : \"${r.generated}\"")
+                println("  Quantization : ${r.fp32_bytes} B (FP32) -> ${r.q8_bytes} B (Q8_0)")
+                true
+            } catch {
+                _ => { println("word_lm error"); false }
+            }
+            if ok { 0u8 } else { 1u8 }
+        }
+    }
+}

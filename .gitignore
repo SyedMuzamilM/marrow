@@ -1,6 +1,7 @@
 target/
 .blood/
 *.mrw
+*.mp4
 *.o
 *.dylib
 .DS_Store

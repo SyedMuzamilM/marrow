@@ -1,0 +1,279 @@
+/// 2D Convolutional (`Conv2d` via im2col + `Compute.matmul`) and `MaxPool2d` layers for vision
+/// workloads such as handwritten digit recognition (MNIST).
+///
+/// Because `Conv2d` lowers spatial patches via `im2col` into a dense GEMM (`[out_ch, in_ch*kh*kw]`
+/// @ `[in_ch*kh*kw, batch*out_h*out_w]`), it automatically accelerates on Apple Metal GPU, NVIDIA
+/// CUDA, Apple Accelerate AMX, and Pure-Blood SIMD (`caps: []`)!
+namespace marrow_nn
+
+/// 2D Convolution layer (`NCHW` layout): `[B, C_in, H, W]` -> `[B, C_out, H_out, W_out]`.
+pub struct Conv2d {
+    pub in_ch: u64
+    pub out_ch: u64
+    pub kh: u64
+    pub kw: u64
+    pub stride: u64
+    pub pad: u64
+    pub w: Param // [out_ch, in_ch * kh * kw]
+    pub b: Param // [out_ch]
+}
+
+pub fn Conv2d.new(
+    in_ch: u64,
+    out_ch: u64,
+    kh: u64,
+    kw: u64,
+    stride: u64,
+    pad: u64,
+    mut rng: std.rand.Rng,
+) -> Conv2d {
+    let col_dim = in_ch * kh * kw
+    let w_t = marrow_core.Tensor.kaiming_normal(
+        marrow_core.Shape.d2(out_ch, col_dim),
+        col_dim,
+        mut rng,
+    )
+    Conv2d {
+        in_ch: in_ch,
+        out_ch: out_ch,
+        kh: kh,
+        kw: kw,
+        stride: stride,
+        pad: pad,
+        w: Param.from_tensor(move w_t),
+        b: Param.zeros(marrow_core.Shape.d1(out_ch)),
+    }
+}
+
+pub fn Conv2d.out_hw(c: Conv2d, h: u64, w: u64) -> (u64, u64) {
+    let oh = (h + 2u64 * c.pad - c.kh) / c.stride + 1u64
+    let ow = (w + 2u64 * c.pad - c.kw) / c.stride + 1u64
+    (oh, ow)
+}
+
+/// Extract im2col matrix of shape `[spatial_total, col_dim]` where `spatial_total = batch * oh * ow`
+/// and `col_dim = in_ch * kh * kw`.
+pub fn im2col_nchw(
+    x: [f32],
+    batch: u64,
+    in_ch: u64,
+    h: u64,
+    w: u64,
+    kh: u64,
+    kw: u64,
+    stride: u64,
+    pad: u64,
+    mut cols: [f32],
+) {
+    let oh = (h + 2u64 * pad - kh) / stride + 1u64
+    let ow = (w + 2u64 * pad - kw) / stride + 1u64
+    let col_dim = in_ch * kh * kw
+    let img_stride = in_ch * h * w
+    let ch_stride = h * w
+
+    for b in 0u64..batch {
+        let b_in = b * img_stride
+        for oy in 0u64..oh {
+            for ox in 0u64..ow {
+                let row_idx = ((b * oh + oy) * ow + ox) * col_dim
+                let col_pos: u64 = 0u64
+                for ic in 0u64..in_ch {
+                    let ic_off = b_in + ic * ch_stride
+                    for fy in 0u64..kh {
+                        let iy_signed = (oy * stride + fy).to_i64() - pad.to_i64()
+                        for fx in 0u64..kw {
+                            let ix_signed = (ox * stride + fx).to_i64() - pad.to_i64()
+                            let v: f32 = if iy_signed >= 0i64 && iy_signed < h.to_i64() &&
+                                            ix_signed >= 0i64 && ix_signed < w.to_i64() {
+                                x[ic_off + iy_signed.to_u64() * w + ix_signed.to_u64()]
+                            } else {
+                                0.0f32
+                            }
+                            cols[row_idx + col_pos] = v
+                            col_pos += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Accumulate gradients from `dcols[batch*oh*ow, in_ch*kh*kw]` back into `dx[batch, in_ch, h, w]`.
+pub fn col2im_nchw(
+    dcols: [f32],
+    batch: u64,
+    in_ch: u64,
+    h: u64,
+    w: u64,
+    kh: u64,
+    kw: u64,
+    stride: u64,
+    pad: u64,
+    mut dx: [f32],
+) {
+    let oh = (h + 2u64 * pad - kh) / stride + 1u64
+    let ow = (w + 2u64 * pad - kw) / stride + 1u64
+    let col_dim = in_ch * kh * kw
+    let img_stride = in_ch * h * w
+    let ch_stride = h * w
+
+    for b in 0u64..batch {
+        let b_in = b * img_stride
+        for oy in 0u64..oh {
+            for ox in 0u64..ow {
+                let row_idx = ((b * oh + oy) * ow + ox) * col_dim
+                let col_pos: u64 = 0u64
+                for ic in 0u64..in_ch {
+                    let ic_off = b_in + ic * ch_stride
+                    for fy in 0u64..kh {
+                        let iy_signed = (oy * stride + fy).to_i64() - pad.to_i64()
+                        for fx in 0u64..kw {
+                            let ix_signed = (ox * stride + fx).to_i64() - pad.to_i64()
+                            if iy_signed >= 0i64 && iy_signed < h.to_i64() &&
+                               ix_signed >= 0i64 && ix_signed < w.to_i64() {
+                                let dst = ic_off + iy_signed.to_u64() * w + ix_signed.to_u64()
+                                dx[dst] = dx[dst] + dcols[row_idx + col_pos]
+                            }
+                            col_pos += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Forward pass: computes `out[batch, out_ch, oh, ow]` and saves `cols[batch*oh*ow, in_ch*kh*kw]` for backward.
+pub fn Conv2d.forward(
+    c: Conv2d,
+    x: [f32],
+    batch: u64,
+    h: u64,
+    w: u64,
+    mut cols: [f32],
+    mut out: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let (oh, ow) = c.out_hw(h, w)
+    let spatial = batch * oh * ow
+    let col_dim = c.in_ch * c.kh * c.kw
+
+    im2col_nchw(x, batch, c.in_ch, h, w, c.kh, c.kw, c.stride, c.pad, mut cols)
+
+    // GEMM: y_flat[spatial, out_ch] = cols[spatial, col_dim] @ W[out_ch, col_dim]^T
+    let y_flat = Vec.filled<f32>(spatial * c.out_ch, 0.0f32)
+    marrow_core.Compute.matmul(spatial, c.out_ch, col_dim, cols, c.w.data, mut y_flat, false, true, 0.0f32)?
+
+    // Scatter `[B, oh, ow, out_ch]` -> NCHW `[B, out_ch, oh, ow]` + bias
+    let hw = oh * ow
+    for b in 0u64..batch {
+        for pos in 0u64..hw {
+            let src = (b * hw + pos) * c.out_ch
+            for oc in 0u64..c.out_ch {
+                out[(b * c.out_ch + oc) * hw + pos] = y_flat[src + oc] + c.b.data[oc]
+            }
+        }
+    }
+}
+
+/// Backward pass: accumulates `c.w.grad`, `c.b.grad`, and (if `compute_dx`) `dx[batch, in_ch, h, w]`.
+pub fn Conv2d.backward(
+    mut c: Conv2d,
+    cols: [f32],
+    dout: [f32],
+    batch: u64,
+    h: u64,
+    w: u64,
+    mut dx: [f32],
+    compute_dx: bool,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let (oh, ow) = c.out_hw(h, w)
+    let hw = oh * ow
+    let spatial = batch * hw
+    let col_dim = c.in_ch * c.kh * c.kw
+
+    // Pack NCHW `dout[B, out_ch, oh, ow]` -> `dy_flat[spatial, out_ch]` & accumulate db
+    let dy_flat = Vec.filled<f32>(spatial * c.out_ch, 0.0f32)
+    for b in 0u64..batch {
+        for pos in 0u64..hw {
+            let dst = (b * hw + pos) * c.out_ch
+            for oc in 0u64..c.out_ch {
+                let g = dout[(b * c.out_ch + oc) * hw + pos]
+                dy_flat[dst + oc] = g
+                c.b.grad[oc] = c.b.grad[oc] + g
+            }
+        }
+    }
+
+    // dW[out_ch, col_dim] += dy_flat^T @ cols
+    marrow_core.Compute.matmul(c.out_ch, col_dim, spatial, dy_flat, cols, mut c.w.grad, true, false, 1.0f32)?
+
+    if compute_dx {
+        let dcols = Vec.filled<f32>(spatial * col_dim, 0.0f32)
+        marrow_core.Compute.matmul(spatial, col_dim, c.out_ch, dy_flat, c.w.data, mut dcols, false, false, 0.0f32)?
+        col2im_nchw(dcols, batch, c.in_ch, h, w, c.kh, c.kw, c.stride, c.pad, mut dx)
+    }
+}
+
+pub fn Conv2d.zero_grad(mut c: Conv2d) {
+    c.w.zero_grad()
+    c.b.zero_grad()
+}
+
+pub fn Conv2d.step(mut c: Conv2d, cfg: OptimConfig, lr: f32, step_num: u64) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    step_param(mut c.w, cfg, lr, step_num, true)?
+    step_param(mut c.b, cfg, lr, step_num, false)?
+}
+
+pub fn Conv2d.numel(c: Conv2d) -> u64 {
+    c.w.numel() + c.b.numel()
+}
+
+/// 2x2 stride-2 MaxPool2d forward on NCHW `[B, C, H, W]` -> `[B, C, H/2, W/2]`.
+/// Saves argmax input indices into `argmax_idx` for exact backward pass!
+pub fn maxpool2d_2x2_fwd(
+    x: [f32],
+    batch: u64,
+    ch: u64,
+    h: u64,
+    w: u64,
+    mut out: [f32],
+    mut argmax_idx: [u32],
+) {
+    let oh = h / 2u64
+    let ow = w / 2u64
+    let in_hw = h * w
+    let out_hw = oh * ow
+    let planes = batch * ch
+
+    for p in 0u64..planes {
+        let in_base = p * in_hw
+        let out_base = p * out_hw
+        for oy in 0u64..oh {
+            let iy = oy * 2u64
+            for ox in 0u64..ow {
+                let ix = ox * 2u64
+                let i00 = in_base + iy * w + ix
+                let i01 = i00 + 1u64
+                let i10 = i00 + w
+                let i11 = i10 + 1u64
+                let best_v = x[i00]
+                let best_i = i00
+                if x[i01] > best_v { best_v = x[i01]; best_i = i01 }
+                if x[i10] > best_v { best_v = x[i10]; best_i = i10 }
+                if x[i11] > best_v { best_v = x[i11]; best_i = i11 }
+                let o_idx = out_base + oy * ow + ox
+                out[o_idx] = best_v
+                argmax_idx[o_idx] = best_i.to_u32()
+            }
+        }
+    }
+}
+
+/// 2x2 stride-2 MaxPool2d backward routing `dout` back to winning argmax positions in `dx`.
+pub fn maxpool2d_2x2_bwd(dout: [f32], argmax_idx: [u32], mut dx: [f32]) {
+    for i in 0u64..dout.len() {
+        let idx = argmax_idx[i].to_u64()
+        dx[idx] = dx[idx] + dout[i]
+    }
+}

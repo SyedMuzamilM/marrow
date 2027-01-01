@@ -31,10 +31,11 @@ A low-memory, GPU-accelerated machine learning & deep learning framework built *
 | `pkg/marrow_core` | `caps: []` | Inline 4D `Shape`, `DType`, contiguous `Tensor`, Kaiming/Xavier init, `service Compute` contract, and `Pure` SIMD/cache-blocked provider |
 | `pkg/marrow_quant` | `caps: []` | `F16Tensor` (2.0×), `Q8Tensor` (3.56×, `i8x16.sdot` MatMul), `Q4Tensor` (6.40×, register nibble unpack MatMul), SQNR/RMSE telemetry |
 | `pkg/marrow_graph` | `caps: []` | `@derive(std.SoA)` compute graph IR, operator fusion pass (`Linear+Bias+Act`, `SwiGLU`, `Softmax+CE`, `FlashAttention`), DCE, liveness interval-coloring static arena planner, checkpointing, zero-alloc `ArenaPool` |
-| `pkg/marrow_nn` | `caps: []` | `Linear`, `LoraLinear` (Q8_0 + rank-r), `RmsNorm`, `Embedding`, `Mlp3`, `MarrowGPT` (Pre-RMSNorm + RoPE + Causal FlashAttention-2 + SwiGLU + full backprop), `QuantizedGPT`, `CharTokenizer`, `AdamW`, `Lion`, `Sgd`, `cosine_lr` |
+| `pkg/marrow_nn` | `caps: []` | `Conv2d` (im2col), `MaxPool2d`, `Linear`, `LoraLinear` (Q8_0 + rank-r), `RmsNorm`, `Embedding`, `Mlp3`, `MarrowGPT` (Pre-RMSNorm + RoPE + Causal FlashAttention-2 + SwiGLU + full backprop), `QuantizedGPT`, `CharTokenizer`, `AdamW`, `Lion`, `Sgd`, `cosine_lr` |
 | `pkg/marrow_io` | `caps: [.Fs]` | Compact `.mrw` (`MRW1`) binary checkpoint serializer/deserializer with 64-bit FNV-1a integrity verification |
 | `pkg/marrow_gpu` | `caps: []` + `ffi` | Native Apple Metal GPU (`native/marrow_metal.m`), Apple Accelerate AMX, and Linux/Windows NVIDIA CUDA Driver API + NVRTC (`native/marrow_cuda.c`) providing `MetalGpu`, `CudaGpu`, `Accelerate`, and `AutoGpu` |
 | `apps/marrow` | `.Env, .Fs, .Stdio` | Native CLI (`info`, `train-mlp`, `train-gpt`, `demo-lora`, `bench`) |
+| `examples` | `.Env, .Fs, .Stdio` | 5 tested, runnable examples modeled on `pytorch/examples` (MNIST CNN digit recognition, Regression, VAE, Word LM, Sentiment QLoRA) |
 
 ---
 
@@ -89,9 +90,16 @@ Built cleanly for **Blood `0.0.30`** (`toolchain: "0.0.30"` in `workspace.blood`
 Requires [Blood `0.0.30`](https://github.com/anomalyco/blood/releases/tag/v0.0.30) (`blood toolchain install 0.0.30`).
 
 ```sh
-# Typecheck, lint, and run all 16 unit + gradient + Metal GPU parity tests
+# Typecheck, lint, and run all 23 unit + gradient + Metal GPU + example tests
 blood check
 blood test
+
+# Run classic ML & deep learning examples (see examples/README.md)
+blood run --release marrow_examples.mnist.main          # Classic MNIST CNN digit recognition (99.0% acc)
+blood run --release marrow_examples.regression.main     # Cubic polynomial & sine curve regression (R²=0.995)
+blood run --release marrow_examples.vae.main            # Variational Autoencoder (ELBO + latent sampling)
+blood run --release marrow_examples.word_lm.main        # Word-level Transformer LM + Q8_0 quantization
+blood run --release marrow_examples.sentiment_lora.main # Sentiment classifier (Lion) + Q8_0 QLoRA
 
 # Build optimized native binary (~604 KiB)
 blood build marrow.main -o target/marrow --opt 3

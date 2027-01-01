@@ -9,5 +9,6 @@ Workspace {
         "pkg/marrow_io",
         "pkg/marrow_gpu",
         "apps/marrow",
+        "examples",
     ]
 }

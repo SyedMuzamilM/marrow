@@ -1,0 +1,388 @@
+/// Example 01: Classic Handwritten Digit Recognition (MNIST-style CNN: Conv2d + MaxPool2d + Linear).
+/// Modeled on `pytorch/examples/mnist`.
+///
+/// Features:
+/// - Real 2D CNN (`Conv2d(1->8, 3x3, pad=1) -> ReLU -> MaxPool2d(2x2) -> Linear(128->32) -> GELU -> Linear(32->10)`)
+/// - Full Yann LeCun MNIST binary IDX3/IDX1 file parser (`parse_idx3_images`, `parse_idx1_labels`)
+/// - Built-in zero-download 10-class (0-9) handwritten digit dataset with jitter, slant & noise
+/// - Terminal ASCII rendering of held-out test digits + CNN predictions
+///
+/// Run: `blood run marrow_examples.mnist.main`
+namespace marrow_examples.mnist
+
+pub const IMG_H: u64 = 8u64
+pub const IMG_W: u64 = 8u64
+pub const IMG_PIXELS: u64 = 64u64
+
+@derive(std.Eq, std.Hash, std.Show)
+pub enum IdxError {
+    InvalidMagic { expected: u32, got: u32 },
+    Truncated,
+}
+
+priv fn read_u32_be(b: [u8], off: u64) -> u32 fails { IdxError } {
+    if off + 4u64 > b.len() { fail IdxError.Truncated }
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+/// Parse official MNIST IDX3 image binary (`magic = 0x00000803`) into normalized `[0.0, 1.0]` floats.
+/// Returns `(count, rows, cols, pixels)`.
+pub fn parse_idx3_images(data: [u8], max_count: u64) -> (u64, u64, u64, Vec<f32>) fails { IdxError } {
+    let magic = read_u32_be(data, 0u64)?
+    if magic != 2051u32 {
+        fail IdxError.InvalidMagic { expected: 2051u32, got: magic }
+    }
+    let count = read_u32_be(data, 4u64)?.to_u64()
+    let rows = read_u32_be(data, 8u64)?.to_u64()
+    let cols = read_u32_be(data, 12u64)?.to_u64()
+    let take = if max_count > 0u64 && max_count < count { max_count } else { count }
+    let need = 16u64 + take * rows * cols
+    if data.len() < need { fail IdxError.Truncated }
+
+    let total_px = take * rows * cols
+    let out: Vec<f32> = Vec.with_capacity<f32>(total_px)
+    let inv255: f32 = 1.0f32 / 255.0f32
+    for i in 0u64..total_px {
+        out.push(data[16u64 + i].to_u32().to_f64().to_f32() * inv255)
+    }
+    (take, rows, cols, move out)
+}
+
+/// Parse official MNIST IDX1 label binary (`magic = 0x00000801`) into `Vec<u32>`.
+pub fn parse_idx1_labels(data: [u8], max_count: u64) -> Vec<u32> fails { IdxError } {
+    let magic = read_u32_be(data, 0u64)?
+    if magic != 2049u32 {
+        fail IdxError.InvalidMagic { expected: 2049u32, got: magic }
+    }
+    let count = read_u32_be(data, 4u64)?.to_u64()
+    let take = if max_count > 0u64 && max_count < count { max_count } else { count }
+    if data.len() < 8u64 + take { fail IdxError.Truncated }
+    let out: Vec<u32> = Vec.with_capacity<u32>(take)
+    for i in 0u64..take {
+        out.push(data[8u64 + i].to_u32())
+    }
+    out
+}
+
+/// Canonical 8x8 bitmap templates for handwritten digits 0-9 (each row is an 8-bit mask).
+priv fn digit_template_row(digit: u64, row: u64) -> u8 {
+    // 0
+    if digit == 0u64 {
+        let rows: [u8; 8] = [0x3Cu8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x3Cu8]
+        return rows[row]
+    }
+    // 1
+    if digit == 1u64 {
+        let rows: [u8; 8] = [0x18u8, 0x38u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x7Eu8]
+        return rows[row]
+    }
+    // 2
+    if digit == 2u64 {
+        let rows: [u8; 8] = [0x3Cu8, 0x66u8, 0x06u8, 0x0Cu8, 0x18u8, 0x30u8, 0x60u8, 0x7Eu8]
+        return rows[row]
+    }
+    // 3
+    if digit == 3u64 {
+        let rows: [u8; 8] = [0x3Cu8, 0x66u8, 0x06u8, 0x1Cu8, 0x06u8, 0x06u8, 0x66u8, 0x3Cu8]
+        return rows[row]
+    }
+    // 4
+    if digit == 4u64 {
+        let rows: [u8; 8] = [0x0Cu8, 0x1Cu8, 0x3Cu8, 0x6Cu8, 0x7Eu8, 0x0Cu8, 0x0Cu8, 0x0Cu8]
+        return rows[row]
+    }
+    // 5
+    if digit == 5u64 {
+        let rows: [u8; 8] = [0x7Eu8, 0x60u8, 0x7Cu8, 0x06u8, 0x06u8, 0x06u8, 0x66u8, 0x3Cu8]
+        return rows[row]
+    }
+    // 6
+    if digit == 6u64 {
+        let rows: [u8; 8] = [0x3Cu8, 0x60u8, 0x60u8, 0x7Cu8, 0x66u8, 0x66u8, 0x66u8, 0x3Cu8]
+        return rows[row]
+    }
+    // 7
+    if digit == 7u64 {
+        let rows: [u8; 8] = [0x7Eu8, 0x66u8, 0x0Cu8, 0x18u8, 0x18u8, 0x30u8, 0x30u8, 0x30u8]
+        return rows[row]
+    }
+    // 8
+    if digit == 8u64 {
+        let rows: [u8; 8] = [0x3Cu8, 0x66u8, 0x66u8, 0x3Cu8, 0x66u8, 0x66u8, 0x66u8, 0x3Cu8]
+        return rows[row]
+    }
+    // 9
+    let rows: [u8; 8] = [0x3Cu8, 0x66u8, 0x66u8, 0x3Eu8, 0x06u8, 0x06u8, 0x0Cu8, 0x38u8]
+    rows[row]
+}
+
+priv fn template_pixel(digit: u64, r: i64, c: i64) -> f32 {
+    if r < 0i64 || r >= 8i64 || c < 0i64 || c >= 8i64 { return 0.0f32 }
+    let mask = digit_template_row(digit, r.to_u64())
+    let bit = (mask >> (7u64 - c.to_u64()).to_u8()) & 1u8
+    if bit != 0u8 { 1.0f32 } else { 0.0f32 }
+}
+
+/// Generate a realistic synthetic handwritten 8x8 digit dataset with random translation,
+/// slant/shear, stroke intensity variation, and additive Gaussian noise.
+pub fn make_digit_dataset(samples_per_digit: u64, seed: u64) -> (Vec<f32>, Vec<u32>) {
+    let rng = std.rand.seeded(seed)
+    let total = samples_per_digit * 10u64
+    let images: Vec<f32> = Vec.with_capacity<f32>(total * IMG_PIXELS)
+    let labels: Vec<u32> = Vec.with_capacity<u32>(total)
+
+    // Build shuffled index order
+    let order: Vec<u64> = Vec.with_capacity<u64>(total)
+    for i in 0u64..total { order.push(i) }
+    rng.shuffle(mut order)
+
+    for idx in 0u64..total {
+        let digit = order[idx] % 10u64
+        labels.push(digit.to_u32())
+        let dx = rng.range_f32(-0.75f32, 0.75f32)
+        let dy = rng.range_f32(-0.55f32, 0.55f32)
+        let slant = rng.range_f32(-0.18f32, 0.18f32)
+        let gain = rng.range_f32(0.78f32, 1.0f32)
+
+        for r in 0u64..IMG_H {
+            for c in 0u64..IMG_W {
+                let sy = r.to_f64().to_f32() - dy
+                let sx = c.to_f64().to_f32() - dx - slant * (r.to_f64().to_f32() - 3.5f32)
+                // Bilinear sample from canonical glyph template
+                let y0 = std.f32.floor(sy).to_i64()
+                let x0 = std.f32.floor(sx).to_i64()
+                let fy = sy - y0.to_f64().to_f32()
+                let fx = sx - x0.to_f64().to_f32()
+                let p00 = template_pixel(digit, y0, x0)
+                let p01 = template_pixel(digit, y0, x0 + 1i64)
+                let p10 = template_pixel(digit, y0 + 1i64, x0)
+                let p11 = template_pixel(digit, y0 + 1i64, x0 + 1i64)
+                let top = p00 * (1.0f32 - fx) + p01 * fx
+                let bot = p10 * (1.0f32 - fx) + p11 * fx
+                let val = (top * (1.0f32 - fy) + bot * fy) * gain + rng.normal_f32() * 0.08f32
+                images.push(std.f32.clamp(val, 0.0f32, 1.0f32))
+            }
+        }
+    }
+    (move images, move labels)
+}
+
+/// Render an 8x8 grayscale digit image as ASCII art.
+pub fn render_digit_ascii(img: [f32], offset: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for r in 0u64..IMG_H {
+        let row: str = ""
+        for c in 0u64..IMG_W {
+            let v = img[offset + r * IMG_W + c]
+            if v > 0.72f32 { row.push("##") }
+            else if v > 0.42f32 { row.push("++") }
+            else if v > 0.18f32 { row.push("..") }
+            else { row.push("  ") }
+        }
+        lines.push(move row)
+    }
+    lines
+}
+
+/// Compact 2D Convolutional Neural Network for handwritten digit recognition:
+/// `Conv2d(1 -> 8, 3x3, pad=1) -> ReLU -> MaxPool2d(2x2) -> Linear(128 -> 32) -> GELU -> Linear(32 -> 10)`
+pub struct DigitCNN {
+    pub conv1: marrow_nn.Conv2d
+    pub fc1: marrow_nn.Linear
+    pub fc2: marrow_nn.Linear
+    // Reusable scratch buffers
+    pub cols1: Vec<f32>
+    pub c1_pre: Vec<f32>
+    pub c1_act: Vec<f32>
+    pub p1_out: Vec<f32>
+    pub p1_idx: Vec<u32>
+    pub fc1_pre: Vec<f32>
+    pub fc1_act: Vec<f32>
+    pub logits: Vec<f32>
+    pub dlogits: Vec<f32>
+    pub dfc1: Vec<f32>
+    pub dp1: Vec<f32>
+    pub dc1: Vec<f32>
+}
+
+pub fn DigitCNN.new(max_batch: u64, seed: u64) -> DigitCNN {
+    let rng = std.rand.seeded(seed)
+    let c1_ch: u64 = 8u64
+    let flat_dim: u64 = c1_ch * (IMG_H / 2u64) * (IMG_W / 2u64) // 8 * 4 * 4 = 128
+    DigitCNN {
+        conv1: marrow_nn.Conv2d.new(1u64, c1_ch, 3u64, 3u64, 1u64, 1u64, mut rng),
+        fc1: marrow_nn.Linear.new(flat_dim, 32u64, true, mut rng),
+        fc2: marrow_nn.Linear.new(32u64, 10u64, true, mut rng),
+        cols1: Vec.filled<f32>(max_batch * IMG_H * IMG_W * 9u64, 0.0f32),
+        c1_pre: Vec.filled<f32>(max_batch * c1_ch * IMG_H * IMG_W, 0.0f32),
+        c1_act: Vec.filled<f32>(max_batch * c1_ch * IMG_H * IMG_W, 0.0f32),
+        p1_out: Vec.filled<f32>(max_batch * flat_dim, 0.0f32),
+        p1_idx: Vec.filled<u32>(max_batch * flat_dim, 0u32),
+        fc1_pre: Vec.filled<f32>(max_batch * 32u64, 0.0f32),
+        fc1_act: Vec.filled<f32>(max_batch * 32u64, 0.0f32),
+        logits: Vec.filled<f32>(max_batch * 10u64, 0.0f32),
+        dlogits: Vec.filled<f32>(max_batch * 10u64, 0.0f32),
+        dfc1: Vec.filled<f32>(max_batch * 32u64, 0.0f32),
+        dp1: Vec.filled<f32>(max_batch * flat_dim, 0.0f32),
+        dc1: Vec.filled<f32>(max_batch * c1_ch * IMG_H * IMG_W, 0.0f32),
+    }
+}
+
+pub fn DigitCNN.forward(mut net: DigitCNN, x: [f32], batch: u64) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let c1_len = batch * 8u64 * IMG_H * IMG_W
+    net.conv1.forward(x, batch, IMG_H, IMG_W, mut net.cols1, mut net.c1_pre)?
+    for i in 0u64..c1_len {
+        net.c1_act[i] = marrow_core.eval_activation(.Relu, net.c1_pre[i])
+    }
+    marrow_nn.maxpool2d_2x2_fwd(net.c1_act, batch, 8u64, IMG_H, IMG_W, mut net.p1_out, mut net.p1_idx)
+    net.fc1.forward(net.p1_out, batch, .None, mut net.fc1_pre)?
+    for i in 0u64..(batch * 32u64) {
+        net.fc1_act[i] = marrow_core.eval_activation(.Gelu, net.fc1_pre[i])
+    }
+    net.fc2.forward(net.fc1_act, batch, .None, mut net.logits)?
+}
+
+pub fn DigitCNN.train_step(
+    mut net: DigitCNN,
+    x: [f32],
+    targets: [u32],
+    batch: u64,
+    opt: marrow_nn.OptimConfig,
+    lr: f32,
+    step_num: u64,
+) -> f32 needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let c1_len = batch * 8u64 * IMG_H * IMG_W
+    let flat_len = batch * 128u64
+
+    net.forward(x, batch)?
+    let loss = marrow_core.Compute.fused_softmax_ce(batch, 10u64, net.logits, targets, mut net.dlogits, true)?
+
+    net.conv1.zero_grad()
+    net.fc1.zero_grad()
+    net.fc2.zero_grad()
+    for i in 0u64..(batch * 32u64) { net.dfc1[i] = 0.0f32 }
+    for i in 0u64..flat_len { net.dp1[i] = 0.0f32 }
+    for i in 0u64..c1_len { net.dc1[i] = 0.0f32 }
+
+    net.fc2.backward(net.fc1_act, net.dlogits, batch, mut net.dfc1, true)?
+    for i in 0u64..(batch * 32u64) {
+        net.dfc1[i] = net.dfc1[i] * marrow_core.eval_activation_grad(.Gelu, net.fc1_pre[i])
+    }
+    net.fc1.backward(net.p1_out, net.dfc1, batch, mut net.dp1, true)?
+
+    // Backprop through MaxPool2d + ReLU + Conv2d
+    marrow_nn.maxpool2d_2x2_bwd(net.dp1.slice(0u64, flat_len), net.p1_idx.slice(0u64, flat_len), mut net.dc1)
+    for i in 0u64..c1_len {
+        if net.c1_pre[i] <= 0.0f32 { net.dc1[i] = 0.0f32 }
+    }
+    let dummy_dx: [f32; 1] = [0.0f32]
+    net.conv1.backward(net.cols1, net.dc1, batch, IMG_H, IMG_W, mut dummy_dx, false)?
+
+    net.conv1.step(opt, lr, step_num)?
+    net.fc1.step(opt, lr, step_num)?
+    net.fc2.step(opt, lr, step_num)?
+    loss
+}
+
+/// Evaluate top-1 digit recognition accuracy on `[batch, 1, 8, 8]`.
+pub fn DigitCNN.eval_accuracy(mut net: DigitCNN, x: [f32], targets: [u32], batch: u64) -> f32 needs { marrow_core.Compute } fails { marrow_core.Error } {
+    net.forward(x, batch)?
+    let correct: u64 = 0u64
+    for r in 0u64..batch {
+        let pred = marrow_core.argmax_slice(net.logits.slice(r * 10u64, (r + 1u64) * 10u64))
+        if pred == targets[r].to_u64() { correct += 1u64 }
+    }
+    (correct.to_f64() / batch.to_f64()).to_f32()
+}
+
+/// Train and evaluate DigitCNN end-to-end; returns `(final_loss, test_accuracy)`.
+pub fn run_digit_recognition(epochs: u64) -> (f32, f32) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let (train_x, train_y) = make_digit_dataset(24u64, 42u64) // 240 train digits
+    let (test_x, test_y) = make_digit_dataset(10u64, 999u64)  // 100 unseen test digits
+    let batch: u64 = 40u64
+    let net = DigitCNN.new(100u64, 7u64)
+    let opt = marrow_nn.OptimConfig.adamw(0.015f32, 0.005f32)
+
+    let step: u64 = 0u64
+    let last_loss: f32 = 0.0f32
+    let n_train = train_y.len()
+    let total_steps = epochs * (n_train / batch)
+
+    for _ep in 0u64..epochs {
+        let off: u64 = 0u64
+        while off + batch <= n_train {
+            step += 1u64
+            let bx = train_x.slice(off * IMG_PIXELS, (off + batch) * IMG_PIXELS)
+            let by = train_y.slice(off, off + batch)
+            let lr = marrow_nn.cosine_lr(step - 1u64, 5u64, total_steps, opt.lr, opt.lr * 0.1f32)
+            last_loss = net.train_step(bx, by, batch, opt, lr, step)?
+            off += batch
+        }
+    }
+    let test_acc = net.eval_accuracy(test_x, test_y, test_y.len())?
+    (last_loss, test_acc)
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let b: [u8] = line
+    std.sys.Stdio.write_out(b) catch { std.sys.IoError { .. } => () }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, marrow_gpu.Sys } {
+        provide { marrow_gpu.AutoGpu } {
+            let ok = try {
+                let st = marrow_core.Compute.backend_stats()
+                println("=== Example 01: Classic Handwritten Digit Recognition (MNIST CNN) ===")
+                println("Backend: ${st.name}")
+                let t0 = std.perf.now_ns()
+                let (train_x, train_y) = make_digit_dataset(24u64, 42u64)
+                let (test_x, test_y) = make_digit_dataset(10u64, 999u64)
+                let batch: u64 = 40u64
+                let net = DigitCNN.new(100u64, 7u64)
+                let opt = marrow_nn.OptimConfig.adamw(0.015f32, 0.005f32)
+                let step: u64 = 0u64
+                let epochs: u64 = 25u64
+                let total_steps = epochs * (train_y.len() / batch)
+                for ep in 1u64..(epochs + 1u64) {
+                    let off: u64 = 0u64
+                    let ep_loss: f32 = 0.0f32
+                    while off + batch <= train_y.len() {
+                        step += 1u64
+                        let bx = train_x.slice(off * IMG_PIXELS, (off + batch) * IMG_PIXELS)
+                        let by = train_y.slice(off, off + batch)
+                        let lr = marrow_nn.cosine_lr(step - 1u64, 5u64, total_steps, opt.lr, opt.lr * 0.1f32)
+                        ep_loss = net.train_step(bx, by, batch, opt, lr, step)?
+                        off += batch
+                    }
+                    if ep == 1u64 || ep == 10u64 || ep == epochs {
+                        let acc = net.eval_accuracy(test_x, test_y, test_y.len())? * 100.0f32
+                        println("  epoch ${ep}/${epochs}  loss=${std.f64.round(ep_loss.to_f64() * 1000.0) / 1000.0}  test_acc=${std.f64.round(acc.to_f64() * 10.0) / 10.0}%")
+                    }
+                }
+                let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+                println("Trained in ${std.f64.round(ms)} ms | Peak RSS: ${std.f64.round((std.perf.peak_rss_bytes() ?? 0u64).to_f64() / 10485.76) / 100.0} MiB")
+
+                // Show 3 sample held-out digit predictions with ASCII art
+                net.forward(test_x, test_y.len())?
+                println("\nSample held-out test predictions:")
+                for s in 0u64..3u64 {
+                    let pred = marrow_core.argmax_slice(net.logits.slice(s * 10u64, (s + 1u64) * 10u64))
+                    println("  [Sample ${s}] True=${test_y[s]}  Predicted=${pred}")
+                    let art = render_digit_ascii(test_x, s * IMG_PIXELS)
+                    for row in 0u64..art.len() {
+                        println("    |${art[row]}|")
+                    }
+                }
+                true
+            } catch {
+                _ => { println("digit recognition error"); false }
+            }
+            if ok { 0u8 } else { 1u8 }
+        }
+    }
+}

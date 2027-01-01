@@ -1,0 +1,18 @@
+/// marrow_examples: runnable, end-to-end tested classic ML & Deep Learning examples modeled on
+/// `pytorch/examples` (MNIST CNN digit recognition, Polynomial & Sine Regression, Variational
+/// Autoencoder, Word-Level Transformer Language Model, and Sentiment QLoRA fine-tuning).
+Package {
+    name: "marrow_examples"
+    src: "."
+    entry: "marrow_examples.mnist.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "marrow_core" },
+        Dep { name: "marrow_quant" },
+        Dep { name: "marrow_graph" },
+        Dep { name: "marrow_nn" },
+        Dep { name: "marrow_io", caps: [.Fs] },
+        Dep { name: "marrow_gpu", allow_ffi: true },
+    ]
+}

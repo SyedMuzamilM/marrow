@@ -1,0 +1,225 @@
+/// Example 03: Variational Autoencoder (VAE) on Handwritten Digits.
+/// Modeled on `pytorch/examples/vae` (Kingma & Welling 2013, "Auto-Encoding Variational Bayes").
+///
+/// Architecture:
+/// - Encoder: `Linear(64 -> 32) -> ReLU -> (fc_mu: 32 -> 4, fc_logvar: 32 -> 4)`
+/// - Reparameterization trick: `z = mu + exp(0.5 * logvar) * eps`, `eps ~ N(0, I)`
+/// - Decoder: `Linear(4 -> 32) -> ReLU -> Linear(32 -> 64) -> Sigmoid`
+/// - Exact ELBO loss = Binary Cross-Entropy reconstruction + `-0.5 * sum(1 + logvar - mu^2 - exp(logvar))`
+///
+/// Run: `blood run marrow_examples.vae.main`
+namespace marrow_examples.vae
+
+pub const IN_DIM: u64 = 64u64
+pub const HIDDEN_DIM: u64 = 32u64
+pub const LATENT_DIM: u64 = 4u64
+
+@inline
+priv fn sigmoid(x: f32) -> f32 {
+    let cx = std.f32.clamp(x, -40.0f32, 40.0f32)
+    1.0f32 / (1.0f32 + std.f32.exp(-cx))
+}
+
+pub struct DigitVAE {
+    pub enc_fc1: marrow_nn.Linear
+    pub enc_mu: marrow_nn.Linear
+    pub enc_logvar: marrow_nn.Linear
+    pub dec_fc1: marrow_nn.Linear
+    pub dec_out: marrow_nn.Linear
+    // Reusable scratch buffers
+    pub h_enc_pre: Vec<f32>
+    pub h_enc: Vec<f32>
+    pub mu: Vec<f32>
+    pub logvar: Vec<f32>
+    pub eps_buf: Vec<f32>
+    pub z: Vec<f32>
+    pub h_dec_pre: Vec<f32>
+    pub h_dec: Vec<f32>
+    pub recon_logits: Vec<f32>
+    pub recon: Vec<f32>
+}
+
+pub fn DigitVAE.new(max_batch: u64, seed: u64) -> DigitVAE {
+    let rng = std.rand.seeded(seed)
+    DigitVAE {
+        enc_fc1: marrow_nn.Linear.new(IN_DIM, HIDDEN_DIM, true, mut rng),
+        enc_mu: marrow_nn.Linear.new(HIDDEN_DIM, LATENT_DIM, true, mut rng),
+        enc_logvar: marrow_nn.Linear.new(HIDDEN_DIM, LATENT_DIM, true, mut rng),
+        dec_fc1: marrow_nn.Linear.new(LATENT_DIM, HIDDEN_DIM, true, mut rng),
+        dec_out: marrow_nn.Linear.new(HIDDEN_DIM, IN_DIM, true, mut rng),
+        h_enc_pre: Vec.filled<f32>(max_batch * HIDDEN_DIM, 0.0f32),
+        h_enc: Vec.filled<f32>(max_batch * HIDDEN_DIM, 0.0f32),
+        mu: Vec.filled<f32>(max_batch * LATENT_DIM, 0.0f32),
+        logvar: Vec.filled<f32>(max_batch * LATENT_DIM, 0.0f32),
+        eps_buf: Vec.filled<f32>(max_batch * LATENT_DIM, 0.0f32),
+        z: Vec.filled<f32>(max_batch * LATENT_DIM, 0.0f32),
+        h_dec_pre: Vec.filled<f32>(max_batch * HIDDEN_DIM, 0.0f32),
+        h_dec: Vec.filled<f32>(max_batch * HIDDEN_DIM, 0.0f32),
+        recon_logits: Vec.filled<f32>(max_batch * IN_DIM, 0.0f32),
+        recon: Vec.filled<f32>(max_batch * IN_DIM, 0.0f32),
+    }
+}
+
+/// One full VAE training step (forward, reparameterization, BCE + beta*KL ELBO, exact backprop).
+/// Returns `(total_elbo, bce_recon, kl_div)`.
+pub fn DigitVAE.train_step(
+    mut vae: DigitVAE,
+    x: [f32],
+    batch: u64,
+    beta_kl: f32,
+    opt: marrow_nn.OptimConfig,
+    lr: f32,
+    step_num: u64,
+    mut rng: std.rand.Rng,
+) -> (f32, f32, f32) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let bh = batch * HIDDEN_DIM
+    let bl = batch * LATENT_DIM
+    let bi = batch * IN_DIM
+    let inv_b = 1.0f32 / batch.to_f64().to_f32()
+
+    // 1. Encode
+    vae.enc_fc1.forward(x, batch, .None, mut vae.h_enc_pre)?
+    for i in 0u64..bh { vae.h_enc[i] = marrow_core.eval_activation(.Relu, vae.h_enc_pre[i]) }
+    vae.enc_mu.forward(vae.h_enc, batch, .None, mut vae.mu)?
+    vae.enc_logvar.forward(vae.h_enc, batch, .None, mut vae.logvar)?
+
+    // 2. Reparameterization trick: z = mu + exp(0.5 * logvar) * eps
+    for i in 0u64..bl {
+        let lv = std.f32.clamp(vae.logvar[i], -10.0f32, 10.0f32)
+        vae.logvar[i] = lv
+        let eps = rng.normal_f32()
+        vae.eps_buf[i] = eps
+        vae.z[i] = vae.mu[i] + std.f32.exp(0.5f32 * lv) * eps
+    }
+
+    // 3. Decode
+    vae.dec_fc1.forward(vae.z, batch, .None, mut vae.h_dec_pre)?
+    for i in 0u64..bh { vae.h_dec[i] = marrow_core.eval_activation(.Relu, vae.h_dec_pre[i]) }
+    vae.dec_out.forward(vae.h_dec, batch, .None, mut vae.recon_logits)?
+
+    // 4. Binary Cross-Entropy reconstruction loss + exact gradient d(BCE)/d(logits) = (p - x) / batch
+    let bce_sum: f64 = 0.0
+    let dlogits = Vec.filled<f32>(bi, 0.0f32)
+    for i in 0u64..bi {
+        let p = sigmoid(vae.recon_logits[i])
+        vae.recon[i] = p
+        let xi = x[i]
+        let p_safe = std.f32.clamp(p, 1.0e-6f32, 1.0f32 - 1.0e-6f32)
+        bce_sum = bce_sum - (xi * std.f32.ln(p_safe) + (1.0f32 - xi) * std.f32.ln(1.0f32 - p_safe)).to_f64()
+        dlogits[i] = (p - xi) * inv_b
+    }
+    let bce_loss = (bce_sum / batch.to_f64()).to_f32()
+
+    // 5. KL Divergence loss: -0.5 * sum(1 + logvar - mu^2 - exp(logvar)) / batch
+    let kl_sum: f64 = 0.0
+    for i in 0u64..bl {
+        let m = vae.mu[i]
+        let lv = vae.logvar[i]
+        kl_sum = kl_sum - 0.5 * (1.0 + lv.to_f64() - (m * m).to_f64() - std.f64.exp(lv.to_f64()))
+    }
+    let kl_loss = (kl_sum / batch.to_f64()).to_f32()
+
+    // 6. Backprop through Decoder
+    vae.enc_fc1.zero_grad()
+    vae.enc_mu.zero_grad()
+    vae.enc_logvar.zero_grad()
+    vae.dec_fc1.zero_grad()
+    vae.dec_out.zero_grad()
+
+    let dh_dec = Vec.filled<f32>(bh, 0.0f32)
+    vae.dec_out.backward(vae.h_dec, dlogits, batch, mut dh_dec, true)?
+    for i in 0u64..bh {
+        if vae.h_dec_pre[i] <= 0.0f32 { dh_dec[i] = 0.0f32 }
+    }
+    let dz = Vec.filled<f32>(bl, 0.0f32)
+    vae.dec_fc1.backward(vae.z, dh_dec, batch, mut dz, true)?
+
+    // 7. Backprop through Reparameterization Trick + KL gradients
+    let dmu = Vec.filled<f32>(bl, 0.0f32)
+    let dlogvar = Vec.filled<f32>(bl, 0.0f32)
+    for i in 0u64..bl {
+        let lv = vae.logvar[i]
+        let std_v = std.f32.exp(0.5f32 * lv)
+        // dL/dmu = dz + beta * mu / batch
+        dmu[i] = dz[i] + beta_kl * vae.mu[i] * inv_b
+        // dL/dlogvar = dz * 0.5 * std * eps + beta * 0.5 * (exp(logvar) - 1) / batch
+        dlogvar[i] = dz[i] * 0.5f32 * std_v * vae.eps_buf[i] + beta_kl * 0.5f32 * (std.f32.exp(lv) - 1.0f32) * inv_b
+    }
+
+    // 8. Backprop through Encoder
+    let dh_enc = Vec.filled<f32>(bh, 0.0f32)
+    vae.enc_mu.backward(vae.h_enc, dmu, batch, mut dh_enc, true)?
+    vae.enc_logvar.backward(vae.h_enc, dlogvar, batch, mut dh_enc, true)?
+    for i in 0u64..bh {
+        if vae.h_enc_pre[i] <= 0.0f32 { dh_enc[i] = 0.0f32 }
+    }
+    let dummy_dx: [f32; 1] = [0.0f32]
+    vae.enc_fc1.backward(x, dh_enc, batch, mut dummy_dx, false)?
+
+    // 9. Optimizer step
+    vae.enc_fc1.step(opt, lr, step_num)?
+    vae.enc_mu.step(opt, lr, step_num)?
+    vae.enc_logvar.step(opt, lr, step_num)?
+    vae.dec_fc1.step(opt, lr, step_num)?
+    vae.dec_out.step(opt, lr, step_num)?
+
+    (bce_loss + beta_kl * kl_loss, bce_loss, kl_loss)
+}
+
+/// Generate a novel digit image by decoding a latent sample `z ~ N(0, I)`.
+pub fn DigitVAE.sample_prior(mut vae: DigitVAE, mut rng: std.rand.Rng) -> Vec<f32> needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let z_one: Vec<f32> = []
+    for _i in 0u64..LATENT_DIM { z_one.push(rng.normal_f32()) }
+    let h = Vec.filled<f32>(HIDDEN_DIM, 0.0f32)
+    let out_l = Vec.filled<f32>(IN_DIM, 0.0f32)
+    vae.dec_fc1.forward(z_one, 1u64, .Relu, mut h)?
+    vae.dec_out.forward(h, 1u64, .None, mut out_l)?
+    for i in 0u64..IN_DIM { out_l[i] = sigmoid(out_l[i]) }
+    out_l
+}
+
+/// Train DigitVAE end-to-end; returns `(initial_elbo, final_elbo, sample_img)`.
+pub fn run_vae_demo(epochs: u64) -> (f32, f32, Vec<f32>) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let (imgs, _labels) = marrow_examples.mnist.make_digit_dataset(16u64, 55u64) // 160 digits
+    let n: u64 = 160u64
+    let vae = DigitVAE.new(n, 17u64)
+    let opt = marrow_nn.OptimConfig.adamw(0.02f32, 0.0f32)
+    let rng = std.rand.seeded(88u64)
+
+    let (elbo0, _b0, _k0) = vae.train_step(imgs, n, 0.5f32, opt, opt.lr, 1u64, mut rng)?
+    let last_elbo = elbo0
+    for ep in 2u64..(epochs + 1u64) {
+        let lr = marrow_nn.cosine_lr(ep - 1u64, 10u64, epochs, opt.lr, opt.lr * 0.1f32)
+        let (e, _b, _k) = vae.train_step(imgs, n, 0.5f32, opt, lr, ep, mut rng)?
+        last_elbo = e
+    }
+    let generated = vae.sample_prior(mut rng)?
+    (elbo0, last_elbo, move generated)
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let b: [u8] = line
+    std.sys.Stdio.write_out(b) catch { std.sys.IoError { .. } => () }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, marrow_gpu.Sys } {
+        provide { marrow_gpu.AutoGpu } {
+            let ok = try {
+                println("=== Example 03: Variational Autoencoder (VAE — Kingma & Welling 2013) ===")
+                let (e0, ef, sample) = run_vae_demo(120u64)?
+                println("  ELBO loss (BCE + 0.5*KL): ${std.f64.round(e0.to_f64() * 100.0) / 100.0} -> ${std.f64.round(ef.to_f64() * 100.0) / 100.0}")
+                println("  Novel digit sampled from latent prior z ~ N(0, I):")
+                let art = marrow_examples.mnist.render_digit_ascii(sample, 0u64)
+                for r in 0u64..art.len() {
+                    println("    |${art[r]}|")
+                }
+                true
+            } catch {
+                _ => { println("vae error"); false }
+            }
+            if ok { 0u8 } else { 1u8 }
+        }
+    }
+}
