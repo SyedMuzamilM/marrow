@@ -73,3 +73,79 @@ test "native metal gpu flash attention matches pure blood reference" {
         assert std.f32.abs(lse_pure[i] - lse_gpu[i]) < 1.0e-3f32
     }
 }
+
+// The optimizer tests call the native kernels directly: the `CudaGpu` layer falls back to the CPU
+// on a nonzero return code (and for params below 16384 elements), which would hide a broken kernel.
+// 16421 elements also leaves a partial final 256-thread block. Without CUDA, the kernels must report
+// failure so that the layer takes the CPU path.
+
+test "native cuda adamw step matches pure blood reference" {
+    provide { Sys } {
+        if cuda_available() {
+            let n: u64 = 16421u64
+            let rng = std.rand.seeded(991u64)
+            let init = marrow_core.Tensor.randn(marrow_core.Shape.d1(n), 0.0f32, 0.5f32, mut rng)
+            let p_pure = init.data.clone()
+            let p_gpu = init.data.clone()
+            let m_pure = Vec.filled<f32>(n, 0.0f32)
+            let m_gpu = Vec.filled<f32>(n, 0.0f32)
+            let v_pure = Vec.filled<f32>(n, 0.0f32)
+            let v_gpu = Vec.filled<f32>(n, 0.0f32)
+
+            for step in 1u64..6u64 {
+                let g = marrow_core.Tensor.randn(marrow_core.Shape.d1(n), 0.0f32, 0.1f32, mut rng)
+                let t = step.to_f64().to_f32()
+                let bc1 = 1.0f32 - std.f32.pow(0.9f32, t)
+                let bc2 = 1.0f32 - std.f32.pow(0.999f32, t)
+                marrow_core.pure_adamw_step(mut p_pure, g.data, mut m_pure, mut v_pure, 0.01f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.1f32, bc1, bc2)?
+                let rc = Sys.gpu_adamw_step(BACKEND_CUDA, n, mut p_gpu, g.data, mut m_gpu, mut v_gpu, 0.01f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.1f32, bc1, bc2)
+                assert rc == 0i32
+            }
+
+            for i in 0u64..n {
+                assert std.f32.abs(p_pure[i] - p_gpu[i]) < 1.0e-5f32
+                assert std.f32.abs(m_pure[i] - m_gpu[i]) < 1.0e-6f32
+                assert std.f32.abs(v_pure[i] - v_gpu[i]) < 1.0e-7f32
+            }
+        } else {
+            let p = Vec.filled<f32>(4u64, 1.0f32)
+            let g = Vec.filled<f32>(4u64, 1.0f32)
+            let m = Vec.filled<f32>(4u64, 0.0f32)
+            let v = Vec.filled<f32>(4u64, 0.0f32)
+            let rc = Sys.gpu_adamw_step(BACKEND_CUDA, 4u64, mut p, g, mut m, mut v, 0.01f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.1f32, 0.1f32, 0.001f32)
+            assert rc != 0i32
+        }
+    }
+}
+
+test "native cuda lion step matches pure blood reference" {
+    provide { Sys } {
+        if cuda_available() {
+            let n: u64 = 16421u64
+            let rng = std.rand.seeded(992u64)
+            let init = marrow_core.Tensor.randn(marrow_core.Shape.d1(n), 0.0f32, 0.5f32, mut rng)
+            let p_pure = init.data.clone()
+            let p_gpu = init.data.clone()
+            let m_pure = Vec.filled<f32>(n, 0.0f32)
+            let m_gpu = Vec.filled<f32>(n, 0.0f32)
+
+            for _step in 0u64..5u64 {
+                let g = marrow_core.Tensor.randn(marrow_core.Shape.d1(n), 0.0f32, 0.1f32, mut rng)
+                marrow_core.pure_lion_step(mut p_pure, g.data, mut m_pure, 0.01f32, 0.9f32, 0.99f32, 0.1f32)?
+                let rc = Sys.gpu_lion_step(BACKEND_CUDA, n, mut p_gpu, g.data, mut m_gpu, 0.01f32, 0.9f32, 0.99f32, 0.1f32)
+                assert rc == 0i32
+            }
+
+            for i in 0u64..n {
+                assert std.f32.abs(p_pure[i] - p_gpu[i]) < 1.0e-5f32
+                assert std.f32.abs(m_pure[i] - m_gpu[i]) < 1.0e-6f32
+            }
+        } else {
+            let p = Vec.filled<f32>(4u64, 1.0f32)
+            let g = Vec.filled<f32>(4u64, 1.0f32)
+            let m = Vec.filled<f32>(4u64, 0.0f32)
+            let rc = Sys.gpu_lion_step(BACKEND_CUDA, 4u64, mut p, g, mut m, 0.01f32, 0.9f32, 0.99f32, 0.1f32)
+            assert rc != 0i32
+        }
+    }
+}
