@@ -4,11 +4,24 @@ namespace marrow_gpu
 pub shareable extern service Sys {
     priv fn probe_metal() -> i32 = "marrow_native_probe_metal";
     priv fn probe_cuda() -> i32 = "marrow_native_probe_cuda";
+    priv fn probe_cuda_status() -> i32 = "marrow_native_probe_cuda_status";
     priv fn probe_accel() -> i32 = "marrow_native_probe_accel";
 
     priv fn device_name(backend: i32, @ptr mut buf: [u8], cap: u64) -> u64 = "marrow_native_device_name";
     priv fn gpu_allocated_bytes(backend: i32) -> u64 = "marrow_native_gpu_allocated_bytes";
     priv fn gpu_working_set_bytes(backend: i32) -> u64 = "marrow_native_gpu_working_set_bytes";
+
+    priv fn gpu_buf_alloc(backend: i32, num_floats: u64) -> u64 = "marrow_native_gpu_buf_alloc";
+    priv fn gpu_buf_upload(backend: i32, handle: u64, @ptr src: [f32], num_floats: u64) -> i32 = "marrow_native_gpu_buf_upload";
+    priv fn gpu_buf_download(backend: i32, handle: u64, @ptr mut dst: [f32], num_floats: u64) -> i32 = "marrow_native_gpu_buf_download";
+    priv fn gpu_buf_free(backend: i32, handle: u64) = "marrow_native_gpu_buf_free";
+    priv fn gpu_sgemm_resident(
+        backend: i32,
+        m: u64, n: u64, k: u64,
+        h_a: u64, h_b: u64, h_c: u64,
+        trans_a: i32, trans_b: i32, beta: f32,
+    ) -> i32 = "marrow_native_gpu_sgemm_resident";
+    priv fn gpu_sync(backend: i32) -> i32 = "marrow_native_gpu_sync";
 
     priv fn accel_sgemm(
         m: u64, n: u64, k: u64,

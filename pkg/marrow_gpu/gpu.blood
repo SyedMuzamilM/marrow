@@ -5,13 +5,15 @@
 /// - `AutoGpu`: Automatically selects CUDA (Linux/Win NVIDIA) -> Metal (macOS) -> Accelerate -> Pure SIMD
 namespace marrow_gpu
 
-priv const BACKEND_METAL: i32 = 1i32
-priv const BACKEND_ACCEL: i32 = 2i32
-priv const BACKEND_CUDA: i32  = 3i32
+pub const BACKEND_METAL: i32 = 1i32
+pub const BACKEND_ACCEL: i32 = 2i32
+pub const BACKEND_CUDA: i32  = 3i32
 
-/// Minimum work threshold to offload to GPU vs stay on zero-latency CPU/AMX.
-/// (Small ops like 16x16 run faster in-cache without GPU command buffer roundtrip!)
-priv const GPU_MATMUL_FLOP_THRESHOLD: u64 = 131072u64
+/// Unified-memory (Apple Metal) offload threshold vs PCIe discrete GPU (CUDA) host-copy threshold.
+/// Keeping tiny matrices (<128^3) off host-copy PCIe transfers avoids transfer-bound slowdowns
+/// on small demo models while large matrices & resident VRAM buffers run at peak GPU TFLOP/s!
+priv const METAL_MATMUL_FLOP_THRESHOLD: u64 = 131072u64
+priv const CUDA_HOST_MATMUL_FLOP_THRESHOLD: u64 = 2_097_152u64
 
 pub fn metal_available() -> bool needs { Sys } {
     Sys.probe_metal() != 0i32
@@ -21,8 +23,80 @@ pub fn cuda_available() -> bool needs { Sys } {
     Sys.probe_cuda() != 0i32
 }
 
+/// Returns `1` if CUDA is ready, `0` if no NVIDIA GPU/driver is present, or `-1` if an NVIDIA GPU
+/// was found but NVRTC/module initialization failed.
+pub fn cuda_status() -> i32 needs { Sys } {
+    Sys.probe_cuda_status()
+}
+
 pub fn accelerate_available() -> bool needs { Sys } {
     Sys.probe_accel() != 0i32
+}
+
+/// Persistent GPU-resident float buffer (stays in CUDA VRAM or Apple Metal Unified Memory across ops).
+pub struct GpuBuffer {
+    pub backend: i32
+    pub handle: u64
+    pub len: u64
+}
+
+pub fn GpuBuffer.alloc(backend: i32, num_floats: u64) -> GpuBuffer needs { Sys } fails { marrow_core.Error } {
+    let h = Sys.gpu_buf_alloc(backend, num_floats)
+    if h == 0u64 {
+        fail marrow_core.Error.BackendError { detail: "gpu_buf_alloc failed" }
+    }
+    GpuBuffer { backend: backend, handle: h, len: num_floats }
+}
+
+pub fn GpuBuffer.upload(buf: GpuBuffer, src: [f32]) needs { Sys } fails { marrow_core.Error } {
+    if src.len() < buf.len {
+        fail marrow_core.Error.BufferTooSmall { expected: buf.len, actual: src.len() }
+    }
+    let rc = Sys.gpu_buf_upload(buf.backend, buf.handle, src, buf.len)
+    if rc != 0i32 {
+        fail marrow_core.Error.BackendError { detail: "gpu_buf_upload failed" }
+    }
+}
+
+pub fn GpuBuffer.download(buf: GpuBuffer, mut dst: [f32]) needs { Sys } fails { marrow_core.Error } {
+    if dst.len() < buf.len {
+        fail marrow_core.Error.BufferTooSmall { expected: buf.len, actual: dst.len() }
+    }
+    let rc = Sys.gpu_buf_download(buf.backend, buf.handle, mut dst, buf.len)
+    if rc != 0i32 {
+        fail marrow_core.Error.BackendError { detail: "gpu_buf_download failed" }
+    }
+}
+
+pub fn GpuBuffer.free(move buf: GpuBuffer) needs { Sys } {
+    if buf.handle != 0u64 {
+        Sys.gpu_buf_free(buf.backend, buf.handle)
+    }
+}
+
+/// Zero-transfer resident GPU SGEMM: `c = beta * c + op(a) @ op(b)` entirely inside GPU memory!
+pub fn resident_sgemm(
+    m: u64, n: u64, k: u64,
+    a: GpuBuffer, b: GpuBuffer, c: GpuBuffer,
+    trans_a: bool, trans_b: bool, beta: f32,
+) needs { Sys } fails { marrow_core.Error } {
+    let rc = Sys.gpu_sgemm_resident(
+        a.backend, m, n, k, a.handle, b.handle, c.handle,
+        if trans_a { 1i32 } else { 0i32 },
+        if trans_b { 1i32 } else { 0i32 },
+        beta,
+    )
+    if rc != 0i32 {
+        fail marrow_core.Error.BackendError { detail: "gpu_sgemm_resident failed" }
+    }
+}
+
+/// Wait for all pending resident GPU operations on `backend` to complete.
+pub fn gpu_sync(backend: i32) needs { Sys } fails { marrow_core.Error } {
+    let rc = Sys.gpu_sync(backend)
+    if rc != 0i32 {
+        fail marrow_core.Error.BackendError { detail: "gpu_sync failed" }
+    }
 }
 
 pub fn query_device_name(backend_code: i32) -> str needs { Sys } {
@@ -62,7 +136,8 @@ priv fn dispatch_gpu_matmul(
     if m == 0u64 || n == 0u64 || k == 0u64 { return }
 
     let flops = m * n * k
-    if flops >= GPU_MATMUL_FLOP_THRESHOLD {
+    let thresh = if backend_code == BACKEND_CUDA { CUDA_HOST_MATMUL_FLOP_THRESHOLD } else { METAL_MATMUL_FLOP_THRESHOLD }
+    if flops >= thresh {
         let rc = Sys.gpu_sgemm(
             backend_code, m, n, k, a, b, mut out,
             if trans_a { 1i32 } else { 0i32 },
@@ -93,7 +168,8 @@ priv fn dispatch_gpu_linear_bias_act(
 ) needs { Sys } fails { marrow_core.Error } {
     if m == 0u64 || n == 0u64 || k == 0u64 { return }
     let flops = m * n * k
-    if flops >= GPU_MATMUL_FLOP_THRESHOLD {
+    let thresh = if backend_code == BACKEND_CUDA { CUDA_HOST_MATMUL_FLOP_THRESHOLD } else { METAL_MATMUL_FLOP_THRESHOLD }
+    if flops >= thresh {
         // Zero heap allocation: pass `x` as dummy non-null bias ptr when `has_bias == false` (ignored in kernel)
         let b_slice: [f32] = if has_bias { bias } else { x }
         let rc = Sys.gpu_fused_linear_bias_act(

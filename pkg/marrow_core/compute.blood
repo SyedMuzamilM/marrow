@@ -283,28 +283,96 @@ pub fn pure_matmul(
     }
 
     if !trans_a && !trans_b {
-        // Cache-blocked i-p-j order with SIMD axpy inner loop
+        // 4x8 register-blocked NEON/AVX f32x4 FMA microkernel with cache blocking over K:
+        // Reuses each B[p, j..j+8] vector load across 4 output rows simultaneously (4x less memory traffic!).
         let block_k: u64 = 64u64
-        let block_m: u64 = 32u64
-        let ii: u64 = 0u64
-        while ii < m {
-            let i_end = if ii + block_m < m { ii + block_m } else { m }
-            let kk: u64 = 0u64
-            while kk < k {
-                let k_end = if kk + block_k < k { kk + block_k } else { k }
-                for i in ii..i_end {
-                    let a_row = i * k
-                    let c_row = i * n
+        let kk: u64 = 0u64
+        while kk < k {
+            let k_end = if kk + block_k < k { kk + block_k } else { k }
+            let i: u64 = 0u64
+            while i + 4u64 <= m {
+                let r0 = i * k
+                let r1 = (i + 1u64) * k
+                let r2 = (i + 2u64) * k
+                let r3 = (i + 3u64) * k
+                let c0_base = i * n
+                let c1_base = (i + 1u64) * n
+                let c2_base = (i + 2u64) * n
+                let c3_base = (i + 3u64) * n
+
+                let j: u64 = 0u64
+                while j + 8u64 <= n {
+                    let c00 = std.simd.f32x4.load_slice(out, c0_base + j)
+                    let c01 = std.simd.f32x4.load_slice(out, c0_base + j + 4u64)
+                    let c10 = std.simd.f32x4.load_slice(out, c1_base + j)
+                    let c11 = std.simd.f32x4.load_slice(out, c1_base + j + 4u64)
+                    let c20 = std.simd.f32x4.load_slice(out, c2_base + j)
+                    let c21 = std.simd.f32x4.load_slice(out, c2_base + j + 4u64)
+                    let c30 = std.simd.f32x4.load_slice(out, c3_base + j)
+                    let c31 = std.simd.f32x4.load_slice(out, c3_base + j + 4u64)
+
                     for p in kk..k_end {
-                        let a_val = a[a_row + p]
-                        if a_val != 0.0f32 {
-                            simd_axpy_f32(a_val, b, p * n, mut out, c_row, n)
-                        }
+                        let b_off = p * n + j
+                        let b0 = std.simd.f32x4.load_slice(b, b_off)
+                        let b1 = std.simd.f32x4.load_slice(b, b_off + 4u64)
+
+                        let a0 = std.simd.f32x4.splat(a[r0 + p])
+                        let a1 = std.simd.f32x4.splat(a[r1 + p])
+                        let a2 = std.simd.f32x4.splat(a[r2 + p])
+                        let a3 = std.simd.f32x4.splat(a[r3 + p])
+
+                        c00 = std.simd.f32x4.fma(a0, b0, c00)
+                        c01 = std.simd.f32x4.fma(a0, b1, c01)
+                        c10 = std.simd.f32x4.fma(a1, b0, c10)
+                        c11 = std.simd.f32x4.fma(a1, b1, c11)
+                        c20 = std.simd.f32x4.fma(a2, b0, c20)
+                        c21 = std.simd.f32x4.fma(a2, b1, c21)
+                        c30 = std.simd.f32x4.fma(a3, b0, c30)
+                        c31 = std.simd.f32x4.fma(a3, b1, c31)
+                    }
+
+                    std.simd.f32x4.store_slice(c00, mut out, c0_base + j)
+                    std.simd.f32x4.store_slice(c01, mut out, c0_base + j + 4u64)
+                    std.simd.f32x4.store_slice(c10, mut out, c1_base + j)
+                    std.simd.f32x4.store_slice(c11, mut out, c1_base + j + 4u64)
+                    std.simd.f32x4.store_slice(c20, mut out, c2_base + j)
+                    std.simd.f32x4.store_slice(c21, mut out, c2_base + j + 4u64)
+                    std.simd.f32x4.store_slice(c30, mut out, c3_base + j)
+                    std.simd.f32x4.store_slice(c31, mut out, c3_base + j + 4u64)
+                    j += 8u64
+                }
+                while j < n {
+                    let s0 = out[c0_base + j]
+                    let s1 = out[c1_base + j]
+                    let s2 = out[c2_base + j]
+                    let s3 = out[c3_base + j]
+                    for p in kk..k_end {
+                        let bv = b[p * n + j]
+                        s0 = std.f32.fma(a[r0 + p], bv, s0)
+                        s1 = std.f32.fma(a[r1 + p], bv, s1)
+                        s2 = std.f32.fma(a[r2 + p], bv, s2)
+                        s3 = std.f32.fma(a[r3 + p], bv, s3)
+                    }
+                    out[c0_base + j] = s0
+                    out[c1_base + j] = s1
+                    out[c2_base + j] = s2
+                    out[c3_base + j] = s3
+                    j += 1u64
+                }
+                i += 4u64
+            }
+            while i < m {
+                let a_row = i * k
+                let c_row = i * n
+                for p in kk..k_end {
+                    let a_val = a[a_row + p]
+                    if a_val != 0.0f32 {
+                        simd_axpy_f32(a_val, b, p * n, mut out, c_row, n)
                     }
                 }
-                kk += block_k
+                i += 1u64
             }
-            ii += block_m
+            kk += block_k
         }
         return
     }

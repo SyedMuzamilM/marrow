@@ -259,6 +259,38 @@ priv fn run_demo_lora() needs { std.sys.Stdio, marrow_core.Compute } fails { mar
     out_line("  MSE Loss Convergence  : ${fmt_fixed2(loss_start.to_f64())} -> ${fmt_fixed2(loss_end.to_f64())}")
 }
 
+priv fn bench_resident_gpu_matmul(backend_code: i32, n: u64, iters: u64) needs { std.sys.Stdio, marrow_gpu.Sys } fails { marrow_core.Error } {
+    let rng = std.rand.seeded(102u64)
+    let a = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, n), 0.0f32, 0.5f32, mut rng)
+    let b = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, n), 0.0f32, 0.5f32, mut rng)
+
+    let da = marrow_gpu.GpuBuffer.alloc(backend_code, n * n)?
+    let db = marrow_gpu.GpuBuffer.alloc(backend_code, n * n)?
+    let dc = marrow_gpu.GpuBuffer.alloc(backend_code, n * n)?
+    da.upload(a.data)?
+    db.upload(b.data)?
+
+    // Warmup
+    marrow_gpu.resident_sgemm(n, n, n, da, db, dc, false, false, 0.0f32)?
+    marrow_gpu.gpu_sync(backend_code)?
+
+    let t0 = std.perf.now_ns()
+    for _i in 0u64..iters {
+        marrow_gpu.resident_sgemm(n, n, n, da, db, dc, false, false, 0.0f32)?
+    }
+    marrow_gpu.gpu_sync(backend_code)?
+    let dt_ns = std.perf.now_ns() - t0
+    da.free()
+    db.free()
+    dc.free()
+
+    let avg_ms = (dt_ns.to_f64() / iters.to_f64()) / 1_000_000.0
+    let flops = 2.0 * n.to_f64() * n.to_f64() * n.to_f64()
+    let gflops = flops / (dt_ns.to_f64() / iters.to_f64())
+    let dev_name = marrow_gpu.query_device_name(backend_code)
+    out_line("    [${n}x${n}] ${dev_name} [RESIDENT VRAM]: ${fmt_fixed2(avg_ms)} ms/op (${fmt_fixed2(gflops)} GFLOP/s)")
+}
+
 priv fn bench_matmul_size(n: u64, iters: u64) needs { std.sys.Stdio, marrow_core.Compute } fails { marrow_core.Error } {
     let rng = std.rand.seeded(101u64)
     let a = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, n), 0.0f32, 0.5f32, mut rng)
@@ -391,15 +423,17 @@ pub fn main() -> u8 {
                     let sizes: [u64; 3] = [256u64, 512u64, 1024u64]
                     for s_idx in 0u64..3u64 {
                         let n = sizes[s_idx]
-                        let iters: u64 = if n <= 256u64 { 10u64 } else if n <= 512u64 { 5u64 } else { 3u64 }
+                        let iters: u64 = if n <= 256u64 { 20u64 } else if n <= 512u64 { 15u64 } else { 10u64 }
                         if n <= 512u64 {
-                            provide { marrow_core.Pure } { bench_matmul_size(n, iters)? }
+                            provide { marrow_core.Pure } { bench_matmul_size(n, if n <= 256u64 { 10u64 } else { 5u64 })? }
                         }
                         if marrow_gpu.metal_available() {
-                            provide { marrow_gpu.MetalGpu } { bench_matmul_size(n, iters)? }
+                            provide { marrow_gpu.MetalGpu } { bench_matmul_size(n, 5u64)? }
+                            bench_resident_gpu_matmul(marrow_gpu.BACKEND_METAL, n, iters)?
                         }
                         if marrow_gpu.cuda_available() {
-                            provide { marrow_gpu.CudaGpu } { bench_matmul_size(n, iters)? }
+                            provide { marrow_gpu.CudaGpu } { bench_matmul_size(n, 5u64)? }
+                            bench_resident_gpu_matmul(marrow_gpu.BACKEND_CUDA, n, iters)?
                         }
                         if marrow_gpu.accelerate_available() {
                             provide { marrow_gpu.Accelerate } { bench_matmul_size(n, iters)? }

@@ -12,6 +12,8 @@ extern "C" {
 // 0 = None/Pure, 1 = Apple Metal, 2 = Apple Accelerate AMX, 3 = NVIDIA CUDA
 int32_t marrow_native_probe_metal(void);
 int32_t marrow_native_probe_cuda(void);
+// Distinguishes missing CUDA hardware/driver (0), ready (1), and NVRTC/kernel init error (-1).
+int32_t marrow_native_probe_cuda_status(void);
 int32_t marrow_native_probe_accel(void);
 
 // Copy NUL-terminated device name into `buf[0..cap]`; returns byte length written.
@@ -21,13 +23,30 @@ uint64_t marrow_native_device_name(int32_t backend, uint8_t *buf, uint64_t cap);
 uint64_t marrow_native_gpu_allocated_bytes(int32_t backend);
 uint64_t marrow_native_gpu_working_set_bytes(int32_t backend);
 
+// Persistent GPU-Resident Buffer API (eliminates per-op Host <-> GPU transfer overhead!)
+// Returns non-zero opaque handle (1..64) on success, 0 on failure.
+uint64_t marrow_native_gpu_buf_alloc(int32_t backend, uint64_t num_floats);
+int32_t  marrow_native_gpu_buf_upload(int32_t backend, uint64_t handle, const float *src, uint64_t num_floats);
+int32_t  marrow_native_gpu_buf_download(int32_t backend, uint64_t handle, float *dst, uint64_t num_floats);
+void     marrow_native_gpu_buf_free(int32_t backend, uint64_t handle);
+
+// Zero-transfer resident GPU SGEMM: C = beta * C + op(A) @ op(B) entirely in GPU VRAM / Unified Memory!
+int32_t marrow_native_gpu_sgemm_resident(
+    int32_t backend,
+    uint64_t m, uint64_t n, uint64_t k,
+    uint64_t h_a, uint64_t h_b, uint64_t h_c,
+    int32_t trans_a, int32_t trans_b, float beta);
+
+// Synchronize pending GPU work on `backend`.
+int32_t marrow_native_gpu_sync(int32_t backend);
+
 // Apple Accelerate AMX / CBLAS SGEMM
 int32_t marrow_native_accel_sgemm(
     uint64_t m, uint64_t n, uint64_t k,
     const float *a, const float *b, float *c,
     int32_t trans_a, int32_t trans_b, float beta);
 
-// GPU SGEMM (backend: 1=Metal, 3=CUDA)
+// Host-slice GPU SGEMM (backend: 1=Metal, 3=CUDA)
 int32_t marrow_native_gpu_sgemm(
     int32_t backend,
     uint64_t m, uint64_t n, uint64_t k,

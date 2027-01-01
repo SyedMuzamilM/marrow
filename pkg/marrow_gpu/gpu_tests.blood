@@ -81,7 +81,10 @@ test "native metal gpu flash attention matches pure blood reference" {
 
 test "native cuda adamw step matches pure blood reference" {
     provide { Sys } {
-        if cuda_available() {
+        // Distinguish genuinely missing CUDA hardware (0) from NVRTC/kernel init error (-1).
+        let st = cuda_status()
+        assert st != -1i32
+        if st == 1i32 {
             let n: u64 = 16421u64
             let rng = std.rand.seeded(991u64)
             let init = marrow_core.Tensor.randn(marrow_core.Shape.d1(n), 0.0f32, 0.5f32, mut rng)
@@ -120,7 +123,9 @@ test "native cuda adamw step matches pure blood reference" {
 
 test "native cuda lion step matches pure blood reference" {
     provide { Sys } {
-        if cuda_available() {
+        let st = cuda_status()
+        assert st != -1i32
+        if st == 1i32 {
             let n: u64 = 16421u64
             let rng = std.rand.seeded(992u64)
             let init = marrow_core.Tensor.randn(marrow_core.Shape.d1(n), 0.0f32, 0.5f32, mut rng)
@@ -146,6 +151,83 @@ test "native cuda lion step matches pure blood reference" {
             let m = Vec.filled<f32>(4u64, 0.0f32)
             let rc = Sys.gpu_lion_step(BACKEND_CUDA, 4u64, mut p, g, mut m, 0.01f32, 0.9f32, 0.99f32, 0.1f32)
             assert rc != 0i32
+        }
+    }
+}
+
+test "native metal adamw and lion kernels match pure blood reference" {
+    provide { Sys } {
+        if metal_available() {
+            let n: u64 = 16421u64
+            let rng = std.rand.seeded(993u64)
+            let init = marrow_core.Tensor.randn(marrow_core.Shape.d1(n), 0.0f32, 0.5f32, mut rng)
+            let p_pure = init.data.clone()
+            let p_mtl = init.data.clone()
+            let m_pure = Vec.filled<f32>(n, 0.0f32)
+            let m_mtl = Vec.filled<f32>(n, 0.0f32)
+            let v_pure = Vec.filled<f32>(n, 0.0f32)
+            let v_mtl = Vec.filled<f32>(n, 0.0f32)
+
+            for step in 1u64..4u64 {
+                let g = marrow_core.Tensor.randn(marrow_core.Shape.d1(n), 0.0f32, 0.1f32, mut rng)
+                let t = step.to_f64().to_f32()
+                let bc1 = 1.0f32 - std.f32.pow(0.9f32, t)
+                let bc2 = 1.0f32 - std.f32.pow(0.999f32, t)
+                marrow_core.pure_adamw_step(mut p_pure, g.data, mut m_pure, mut v_pure, 0.01f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.1f32, bc1, bc2)?
+                let rc = Sys.gpu_adamw_step(BACKEND_METAL, n, mut p_mtl, g.data, mut m_mtl, mut v_mtl, 0.01f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.1f32, bc1, bc2)
+                assert rc == 0i32
+            }
+            for i in 0u64..n {
+                assert std.f32.abs(p_pure[i] - p_mtl[i]) < 1.0e-5f32
+                assert std.f32.abs(m_pure[i] - m_mtl[i]) < 1.0e-6f32
+            }
+
+            let lp_pure = init.data.clone()
+            let lp_mtl = init.data.clone()
+            let lm_pure = Vec.filled<f32>(n, 0.0f32)
+            let lm_mtl = Vec.filled<f32>(n, 0.0f32)
+            for _step in 0u64..3u64 {
+                let g = marrow_core.Tensor.randn(marrow_core.Shape.d1(n), 0.0f32, 0.1f32, mut rng)
+                marrow_core.pure_lion_step(mut lp_pure, g.data, mut lm_pure, 0.01f32, 0.9f32, 0.99f32, 0.1f32)?
+                let rc = Sys.gpu_lion_step(BACKEND_METAL, n, mut lp_mtl, g.data, mut lm_mtl, 0.01f32, 0.9f32, 0.99f32, 0.1f32)
+                assert rc == 0i32
+            }
+            for i in 0u64..n {
+                assert std.f32.abs(lp_pure[i] - lp_mtl[i]) < 1.0e-5f32
+            }
+        }
+    }
+}
+
+test "resident gpu buffer sgemm matches pure blood reference with zero per-op host copy" {
+    provide { Sys } {
+        let backend: i32 = if cuda_available() { BACKEND_CUDA } else if metal_available() { BACKEND_METAL } else { 0i32 }
+        if backend == 0i32 { return }
+        let rng = std.rand.seeded(2028u64)
+        let m: u64 = 128u64
+        let n: u64 = 128u64
+        let k: u64 = 128u64
+        let a = marrow_core.Tensor.randn(marrow_core.Shape.d2(m, k), 0.0f32, 0.5f32, mut rng)
+        let b = marrow_core.Tensor.randn(marrow_core.Shape.d2(k, n), 0.0f32, 0.5f32, mut rng)
+
+        let c_pure = Vec.filled<f32>(m * n, 0.0f32)
+        marrow_core.pure_matmul(m, n, k, a.data, b.data, mut c_pure, false, false, 0.0f32)?
+
+        let da = GpuBuffer.alloc(backend, m * k)?
+        let db = GpuBuffer.alloc(backend, k * n)?
+        let dc = GpuBuffer.alloc(backend, m * n)?
+        da.upload(a.data)?
+        db.upload(b.data)?
+        resident_sgemm(m, n, k, da, db, dc, false, false, 0.0f32)?
+        gpu_sync(backend)?
+        let c_gpu = Vec.filled<f32>(m * n, 0.0f32)
+        dc.download(mut c_gpu)?
+        da.free()
+        db.free()
+        dc.free()
+
+        for i in 0u64..(m * n) {
+            assert std.f32.abs(c_pure[i] - c_gpu[i]) < 1.0e-2f32
         }
     }
 }

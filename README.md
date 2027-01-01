@@ -43,11 +43,11 @@ A low-memory, GPU-accelerated machine learning & deep learning framework built *
 
 ### 1. Dense FP32 MatMul Throughput
 
-| Size | Pure Blood SIMD (`f32x4.fma`) | Apple M3 Metal GPU (Tiled MSL) | Apple Accelerate AMX (CBLAS) |
-|---|---:|---:|---:|
-| `256 × 256` | 3.80 ms (**8.83 GFLOP/s**) | 0.77 ms (**43.71 GFLOP/s**) | **0.02 ms (1,392 GFLOP/s)** |
-| `512 × 512` | 29.74 ms (**9.03 GFLOP/s**) | 2.42 ms (**110.84 GFLOP/s**) | **0.17 ms (1,619 GFLOP/s)** |
-| `1024 × 1024` | — | 6.29 ms (**341.19 GFLOP/s**) | **1.41 ms (1,528 GFLOP/s)** |
+| Size | Pure Blood SIMD (`4×8` `f32x4.fma`, `caps: []`) | Apple M3 Metal + MPS (Host Copy) | Apple M3 Metal + MPS (Resident VRAM) | Apple Accelerate AMX (CBLAS) |
+|---|---:|---:|---:|---:|
+| `256 × 256` | 1.11 ms (**30.10 GFLOP/s**) | 0.34 ms (**99.06 GFLOP/s**) | **0.09 ms (354.35 GFLOP/s)** | **0.02 ms (1,404 GFLOP/s)** |
+| `512 × 512` | 3.82 ms (**70.22 GFLOP/s**) | 0.79 ms (**340.37 GFLOP/s**) | **0.45 ms (601.38 GFLOP/s)** | **0.17 ms (1,620 GFLOP/s)** |
+| `1024 × 1024` | — | 1.96 ms (**1,095 GFLOP/s**) | **1.26 ms (1,701 GFLOP/s)** | 1.40 ms (**1,532 GFLOP/s**) |
 
 ### 2. Activation Memory Planner (12-Layer Transformer: `B=2, D=512, H=8, D_ff=1536, V=8192`)
 
