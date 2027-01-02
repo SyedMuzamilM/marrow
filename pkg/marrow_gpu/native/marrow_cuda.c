@@ -800,6 +800,10 @@ int32_t marrow_native_gpu_softmax_ce(
 {
     if (backend != 3 || !loss_out) return -1;
     if (rows == 0 || cols == 0) { *loss_out = 0.0f; return 0; }
+    if (!logits || !targets || (compute_grad && !dlogits)) return -22;
+    for (uint64_t r = 0; r < rows; ++r) {
+        if ((uint64_t)targets[r] >= cols) return -22;
+    }
     cu_lock();
     if (marrow_cu_init_locked() != 1) { cu_unlock(); return -1; }
     if (g_cu.cuCtxSetCurrent(g_cu.ctx) != CUDA_SUCCESS) { cu_unlock(); return -10; }

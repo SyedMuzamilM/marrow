@@ -4,10 +4,72 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CU="$ROOT/pkg/marrow_gpu/native/marrow_kernels.cu"
 OUT="$ROOT/pkg/marrow_gpu/native/marrow_cuda_ptx.h"
+CUDA_PTX_ARCH="${CUDA_PTX_ARCH:-compute_50}"
 TMP_PTX="$(mktemp --suffix=.ptx)"
 trap 'rm -f "$TMP_PTX"' EXIT
 
-nvcc --ptx -arch=compute_75 --use_fast_math -O3 ${NVCC_FLAGS:-} "$CU" -o "$TMP_PTX"
+if [[ -z "${NVRTC_LIB:-}" ]] && command -v nvcc >/dev/null 2>&1 && nvcc --list-gpu-arch 2>/dev/null | grep -qx "$CUDA_PTX_ARCH"; then
+    nvcc --ptx -arch="$CUDA_PTX_ARCH" --use_fast_math -O3 ${NVCC_FLAGS:-} "$CU" -o "$TMP_PTX"
+else
+    python3 - "$CU" "$TMP_PTX" "$CUDA_PTX_ARCH" <<'PY'
+import ctypes, os, pathlib, sys
+
+cu_path = pathlib.Path(sys.argv[1])
+ptx_path = pathlib.Path(sys.argv[2])
+arch = sys.argv[3].encode("ascii")
+
+candidates = []
+env_lib = os.environ.get("NVRTC_LIB", "").strip()
+if env_lib:
+    candidates.append(env_lib)
+else:
+    candidates.extend(["libnvrtc.so.12", "libnvrtc.so"])
+
+lib = None
+last_err = None
+for name in candidates:
+    try:
+        lib = ctypes.CDLL(name)
+        break
+    except OSError as exc:
+        last_err = exc
+
+if lib is None:
+    sys.stderr.write(
+        f"error: could not compile {arch.decode()} PTX (no supporting nvcc and failed to load {candidates}: {last_err}).\n"
+        "Install CUDA 12.x nvcc/libnvrtc, or set NVRTC_LIB or CUDA_PTX_ARCH.\n"
+    )
+    sys.exit(1)
+
+src = cu_path.read_bytes()
+prog = ctypes.c_void_p()
+rc = lib.nvrtcCreateProgram(ctypes.byref(prog), src, b"marrow_kernels.cu", 0, None, None)
+if rc != 0:
+    sys.stderr.write(f"error: nvrtcCreateProgram failed ({rc})\n")
+    sys.exit(1)
+
+opts = (ctypes.c_char_p * 2)(b"--gpu-architecture=" + arch, b"--use_fast_math")
+rc = lib.nvrtcCompileProgram(prog, 2, opts)
+if rc != 0:
+    log_sz = ctypes.c_size_t()
+    lib.nvrtcGetProgramLogSize(prog, ctypes.byref(log_sz))
+    log_buf = ctypes.create_string_buffer(log_sz.value)
+    lib.nvrtcGetProgramLog(prog, log_buf)
+    lib.nvrtcDestroyProgram(ctypes.byref(prog))
+    sys.stderr.write(
+        f"error: NVRTC failed to compile for {arch.decode()} (rc={rc}): {log_buf.value.decode(errors='replace')}\n"
+        "Install CUDA 12.x libnvrtc, or set NVRTC_LIB or CUDA_PTX_ARCH.\n"
+    )
+    sys.exit(1)
+
+ptx_sz = ctypes.c_size_t()
+lib.nvrtcGetPTXSize(prog, ctypes.byref(ptx_sz))
+ptx_buf = ctypes.create_string_buffer(ptx_sz.value)
+lib.nvrtcGetPTX(prog, ptx_buf)
+lib.nvrtcDestroyProgram(ctypes.byref(prog))
+ptx_path.write_bytes(ptx_buf.value)
+PY
+fi
 
 python3 - "$CU" "$TMP_PTX" "$OUT" <<'PY'
 import sys, pathlib

@@ -140,9 +140,10 @@ __global__ void marrow_cuda_bias_act(
             v = 0.5f * v * (1.0f + tanhf(inner));
         }
     } else if (act == 3) {
-        float nv = -v;
-        nv = nv > 80.0f ? 80.0f : (nv < -80.0f ? -80.0f : nv);
-        v = v / (1.0f + expf(nv));
+        if (v <= -104.0f) { v = 0.0f; }
+        else if (v >= 88.0f) { /* keep v */ }
+        else if (v >= 0.0f) { v = v / (1.0f + expf(-v)); }
+        else { float e = expf(v); v = (v * e) / (1.0f + e); }
     } else if (act == 4) {
         float cv = v > 10.0f ? 10.0f : (v < -10.0f ? -10.0f : v);
         v = tanhf(cv);
@@ -226,6 +227,7 @@ __global__ void marrow_cuda_softmax_ce(
     float sum_exp = block_reduce_sum(sum_local, smem);
 
     unsigned int target = targets[r];
+    if (target >= cols) return;
     if (threadIdx.x == 0u) {
         float row_loss = (max_v + logf(sum_exp)) - logits[off + target];
         atomicAdd(loss_out, row_loss / (float)rows);

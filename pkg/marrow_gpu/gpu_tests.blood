@@ -345,3 +345,187 @@ test "cuda rmsnorm fwd/bwd, softmax_ce, flash_attn_bwd, sgemm layouts, and >64 r
         }
     }
 }
+
+test "cuda and auto gpu validate slice lengths and targets before fast path dispatch" {
+    provide { Sys, CudaGpu } {
+        let rows: u64 = 32u64
+        let cols: u64 = 256u64
+        let full = Vec.filled<f32>(rows * cols, 0.0f32)
+        let out_full = Vec.filled<f32>(rows * cols, 0.0f32)
+        let short = Vec.filled<f32>(8u64, 0.0f32)
+        let col_vec = Vec.filled<f32>(cols, 1.0f32)
+        let dcol_vec = Vec.filled<f32>(cols, 0.0f32)
+        let row_vec = Vec.filled<f32>(rows, 1.0f32)
+        let row_short = Vec.filled<f32>(4u64, 1.0f32)
+        let col_short = Vec.filled<f32>(4u64, 1.0f32)
+
+        let rn_fwd_err = try {
+            marrow_core.Compute.fused_rmsnorm_fwd(rows, cols, 1.0e-5f32, full, col_vec, mut out_full, mut row_short)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { .. } => true,
+            _ => false,
+        }
+        assert rn_fwd_err
+
+        let rn_bwd_dx_err = try {
+            marrow_core.Compute.fused_rmsnorm_bwd(rows, cols, full, col_vec, row_vec, full, mut short, mut dcol_vec)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { .. } => true,
+            _ => false,
+        }
+        assert rn_bwd_dx_err
+
+        let rn_bwd_dg_err = try {
+            marrow_core.Compute.fused_rmsnorm_bwd(rows, cols, full, col_vec, row_vec, full, mut out_full, mut col_short)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { .. } => true,
+            _ => false,
+        }
+        assert rn_bwd_dg_err
+
+        let tgts = Vec.filled<u32>(rows, 0u32)
+        let tgts_short = Vec.filled<u32>(4u64, 0u32)
+        let ce_logits_err = try {
+            let _ = marrow_core.Compute.fused_softmax_ce(rows, cols, short, tgts, mut out_full, true)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { .. } => true,
+            _ => false,
+        }
+        assert ce_logits_err
+
+        let ce_tgts_err = try {
+            let _ = marrow_core.Compute.fused_softmax_ce(rows, cols, full, tgts_short, mut out_full, true)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { .. } => true,
+            _ => false,
+        }
+        assert ce_tgts_err
+
+        let ce_dl_err = try {
+            let _ = marrow_core.Compute.fused_softmax_ce(rows, cols, full, tgts, mut short, true)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { .. } => true,
+            _ => false,
+        }
+        assert ce_dl_err
+
+        tgts[5u64] = cols.to_u32()
+        let ce_oob_grad = try {
+            let _ = marrow_core.Compute.fused_softmax_ce(rows, cols, full, tgts, mut out_full, true)?
+            false
+        } catch {
+            marrow_core.Error.IndexOutOfBounds { .. } => true,
+            _ => false,
+        }
+        assert ce_oob_grad
+
+        let ce_oob_nograd = try {
+            let _ = marrow_core.Compute.fused_softmax_ce(rows, cols, full, tgts, mut short, false)?
+            false
+        } catch {
+            marrow_core.Error.IndexOutOfBounds { .. } => true,
+            _ => false,
+        }
+        assert ce_oob_nograd
+
+        let bh: u64 = 4u64
+        let seq: u64 = 32u64
+        let hd: u64 = 16u64
+        let fa_n = bh * seq * hd
+        let fa = Vec.filled<f32>(fa_n, 0.0f32)
+        let fa_dq = Vec.filled<f32>(fa_n, 0.0f32)
+        let fa_dk = Vec.filled<f32>(fa_n, 0.0f32)
+        let fa_dv = Vec.filled<f32>(fa_n, 0.0f32)
+        let fa_lse = Vec.filled<f32>(bh * seq, 0.0f32)
+        let fa_lse_short = Vec.filled<f32>(4u64, 0.0f32)
+        let fa_dq_err = try {
+            marrow_core.Compute.fused_flash_attn_bwd(bh, seq, hd, true, fa, fa, fa, fa, fa_lse, fa, mut short, mut fa_dk, mut fa_dv)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { .. } => true,
+            _ => false,
+        }
+        assert fa_dq_err
+
+        let fa_lse_err = try {
+            marrow_core.Compute.fused_flash_attn_bwd(bh, seq, hd, true, fa, fa, fa, fa, fa_lse_short, fa, mut fa_dq, mut fa_dk, mut fa_dv)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { .. } => true,
+            _ => false,
+        }
+        assert fa_lse_err
+
+        let big_p = Vec.filled<f32>(16384u64, 0.0f32)
+        let big_g = Vec.filled<f32>(16384u64, 0.0f32)
+        let big_m = Vec.filled<f32>(16384u64, 0.0f32)
+        let adamw_err = try {
+            marrow_core.Compute.fused_adamw_step(mut big_p, big_g, mut big_m, mut short, 1.0e-3f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.0f32, 0.1f32, 0.001f32)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { .. } => true,
+            _ => false,
+        }
+        assert adamw_err
+
+        let lion_err = try {
+            marrow_core.Compute.fused_lion_step(mut big_p, big_g, mut short, 1.0e-3f32, 0.9f32, 0.99f32, 0.0f32)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { .. } => true,
+            _ => false,
+        }
+        assert lion_err
+    }
+
+    provide { Sys, AutoGpu } {
+        let rows: u64 = 32u64
+        let cols: u64 = 256u64
+        let full = Vec.filled<f32>(rows * cols, 0.0f32)
+        let out_full = Vec.filled<f32>(rows * cols, 0.0f32)
+        let short = Vec.filled<f32>(8u64, 0.0f32)
+        let col_vec = Vec.filled<f32>(cols, 1.0f32)
+        let dcol_vec = Vec.filled<f32>(cols, 0.0f32)
+        let row_vec = Vec.filled<f32>(rows, 1.0f32)
+        let tgts = Vec.filled<u32>(rows, 0u32)
+        tgts[0u64] = cols.to_u32()
+
+        let auto_bwd_err = try {
+            marrow_core.Compute.fused_rmsnorm_bwd(rows, cols, full, col_vec, row_vec, full, mut short, mut dcol_vec)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { .. } => true,
+            _ => false,
+        }
+        assert auto_bwd_err
+
+        let auto_oob_err = try {
+            let _ = marrow_core.Compute.fused_softmax_ce(rows, cols, full, tgts, mut out_full, true)?
+            false
+        } catch {
+            marrow_core.Error.IndexOutOfBounds { .. } => true,
+            _ => false,
+        }
+        assert auto_oob_err
+    }
+
+    provide { Sys } {
+        if cuda_status() == 1i32 {
+            let rows: u64 = 2u64
+            let cols: u64 = 8u64
+            let logits = Vec.filled<f32>(rows * cols, 0.0f32)
+            let dlogits = Vec.filled<f32>(rows * cols, 0.0f32)
+            let tgts = Vec.filled<u32>(rows, 0u32)
+            let loss: [f32; 1] = [0.0f32]
+            tgts[0u64] = cols.to_u32()
+            let rc = Sys.gpu_softmax_ce(BACKEND_CUDA, rows, cols, logits, tgts, mut dlogits, 1i32, mut loss)
+            assert rc == -22i32
+        }
+    }
+}
