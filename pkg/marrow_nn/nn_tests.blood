@@ -588,3 +588,65 @@ test "llm parallel prefill with shared activation prequant matches serial prefil
     }
 }
 
+test "ngram matcher drafts longest most-recent continuation with zero allocs" {
+    let ng = NgramMatcher.new(128u64, 6u64)
+    let seq: Vec<u32> = [10u32, 20u32, 30u32, 40u32, 50u32, 99u32, 10u32, 20u32, 30u32, 41u32, 51u32, 10u32, 20u32, 30u32]
+    let draft = Vec.filled<u32>(6u64, 0u32)
+
+    let a0 = std.perf.heap_allocs()
+    ng.append_slice(seq)
+    let g = ng.draft(6u64, mut draft)
+    let a_delta = std.perf.heap_allocs() - a0
+    assert a_delta == 0u64
+    // Most recent match of [10, 20, 30] continues with [41, 51, 10, 20, 30] (capped by available len)
+    assert g >= 2u64
+    assert draft[0u64] == 41u32
+    assert draft[1u64] == 51u32
+
+    // Feedback shrinks on partial acceptance and doubles on full acceptance
+    ng.feedback(4u64, 1u64)
+    assert ng.window == 2u64
+    ng.feedback(2u64, 2u64)
+    assert ng.window == 4u64
+}
+
+test "speculative ngram decode matches standard greedy decode bit-for-bit with zero allocs" {
+    let cfg = LlmConfig {
+        vocab_size: 64u64,
+        max_seq: 64u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        d_model: 64u64,
+        head_dim: 16u64,
+        d_ff: 128u64,
+        rms_eps: 1.0e-5f32,
+        rope_theta: 10000.0,
+        rope_neox: false,
+        tie_embeddings: true,
+    }
+    let m = LlmModel.random(cfg, .Q4, 1234u64)?
+    let scfg = SamplerConfig.greedy()
+    // Repeated prompt pattern triggers N-gram drafting on first step!
+    let prompt: Vec<u32> = [5u32, 12u32, 19u32, 27u32, 33u32, 5u32, 12u32, 19u32]
+
+    let st_ref = LlmState.new_with_kv(cfg, 16u64, .F16)
+    let st_spec = LlmState.new_with_kv(cfg, 16u64, .F16)
+    let s1 = Sampler.new(cfg.vocab_size)
+    let s2 = Sampler.new(cfg.vocab_size)
+    let r1 = std.rand.seeded(42u64)
+    let r2 = std.rand.seeded(42u64)
+
+    provide { std.tasks.PoolTasks } {
+        let out_ref = m.par_generate(mut st_ref, mut s1, scfg, prompt, 16u64, NO_TOKEN, mut r1)?
+        let (out_spec, stats) = m.par_generate_speculative(mut st_spec, mut s2, scfg, prompt, 16u64, 4u64, NO_TOKEN, mut r2)?
+        assert out_ref.len() == out_spec.len()
+        for i in 0u64..out_ref.len() {
+            assert out_ref[i] == out_spec[i]
+        }
+        assert stats.steps > 0u64
+        assert stats.total_emitted >= 15u64
+    }
+}
+
+

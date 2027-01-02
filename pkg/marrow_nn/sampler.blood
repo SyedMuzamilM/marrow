@@ -282,3 +282,186 @@ pub fn Sampler.sample(
     }
     s.cand_ids[keep - 1u64]
 }
+
+/// Exact lossless verification of a single lookup-drafted token `draft` against `logits`.
+///
+/// For greedy decoding, accepts iff `argmax(logits) == draft`.
+/// For stochastic decoding (`temperature > 0`), performs exact speculative rejection sampling
+/// for a point-mass draft: accepts `draft` with probability `p(draft)`, and otherwise samples
+/// from the exact residual distribution `p(v) / (1 - p(draft))` for `v != draft`.
+///
+/// Returns `(accepted, emitted_token)` with ZERO heap allocations!
+pub fn Sampler.verify_draft_token(
+    mut s: Sampler,
+    cfg: SamplerConfig,
+    logits: [f32],
+    recent_tokens: [u32],
+    draft: u32,
+    mut rng: std.rand.Rng,
+) -> (bool, u32) fails { marrow_core.Error } {
+    let v = s.vocab_size
+    if v == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "sampler vocab_size must be > 0" }
+    }
+    if logits.len() < v {
+        fail marrow_core.Error.BufferTooSmall { expected: v, actual: logits.len() }
+    }
+
+    let has_rep = cfg.repetition_penalty > 1.0001f32 && cfg.repetition_window > 0u64 && recent_tokens.len() > 0u64
+    if !has_rep && (cfg.temperature <= 0.0f32 || cfg.top_k == 1u64) {
+        let best_i: u64 = 0u64
+        let best_v = logits[0u64]
+        for i in 1u64..v {
+            if logits[i] > best_v {
+                best_v = logits[i]
+                best_i = i
+            }
+        }
+        let pred = best_i.to_u32()
+        return (pred == draft, pred)
+    }
+
+    for i in 0u64..v { s.work_logits[i] = logits[i] }
+    if has_rep {
+        let win = cfg.repetition_window
+        let start = if recent_tokens.len() > win { recent_tokens.len() - win } else { 0u64 }
+        let pen = cfg.repetition_penalty
+        let inv_pen = 1.0f32 / pen
+        for idx in start..recent_tokens.len() {
+            let tid = recent_tokens[idx].to_u64()
+            if tid < v {
+                let lv = s.work_logits[tid]
+                s.work_logits[tid] = if lv > 0.0f32 { lv * inv_pen } else { lv * pen }
+            }
+        }
+    }
+
+    if cfg.temperature <= 0.0f32 || cfg.top_k == 1u64 {
+        let best_i: u64 = 0u64
+        let best_v = s.work_logits[0u64]
+        for i in 1u64..v {
+            if s.work_logits[i] > best_v {
+                best_v = s.work_logits[i]
+                best_i = i
+            }
+        }
+        let pred = best_i.to_u32()
+        return (pred == draft, pred)
+    }
+
+    let count: u64 = 0u64
+    let inv_t = 1.0f32 / cfg.temperature
+    if cfg.top_k > 0u64 && cfg.top_k < v {
+        let k = cfg.top_k
+        for i in 0u64..k {
+            s.cand_ids[i] = i.to_u32()
+            s.cand_vals[i] = s.work_logits[i] * inv_t
+        }
+        let hi = k / 2u64
+        while hi > 0u64 {
+            hi -= 1u64
+            let root = hi
+            while root * 2u64 + 1u64 < k {
+                let left = root * 2u64 + 1u64
+                let sm = if s.cand_vals[left] < s.cand_vals[root] { left } else { root }
+                let right = left + 1u64
+                if right < k && s.cand_vals[right] < s.cand_vals[sm] { sm = right }
+                if sm == root { break }
+                let tv = s.cand_vals[root]; s.cand_vals[root] = s.cand_vals[sm]; s.cand_vals[sm] = tv
+                let ti = s.cand_ids[root]; s.cand_ids[root] = s.cand_ids[sm]; s.cand_ids[sm] = ti
+                root = sm
+            }
+        }
+        for i in k..v {
+            let lv = s.work_logits[i] * inv_t
+            if lv > s.cand_vals[0u64] {
+                s.cand_vals[0u64] = lv
+                s.cand_ids[0u64] = i.to_u32()
+                sift_down_min(mut s.cand_vals, mut s.cand_ids, k)
+            }
+        }
+        count = k
+        sort_desc_pairs(mut s.cand_vals, mut s.cand_ids, count)
+    } else {
+        let max_l = s.work_logits[0u64] * inv_t
+        for i in 1u64..v {
+            let lv = s.work_logits[i] * inv_t
+            if lv > max_l { max_l = lv }
+        }
+        let min_l = max_l - 18.0f32
+        for i in 0u64..v {
+            let lv = s.work_logits[i] * inv_t
+            if lv >= min_l {
+                s.cand_ids[count] = i.to_u32()
+                s.cand_vals[count] = lv
+                count += 1u64
+            }
+        }
+        if count == 0u64 {
+            return (draft == 0u32, 0u32)
+        }
+        sort_desc_pairs(mut s.cand_vals, mut s.cand_ids, count)
+    }
+
+    let max_v = s.cand_vals[0u64]
+    let sum_exp: f32 = 0.0f32
+    for i in 0u64..count {
+        let e = std.f32.exp(s.cand_vals[i] - max_v)
+        s.cand_vals[i] = e
+        sum_exp = sum_exp + e
+    }
+    if sum_exp <= 0.0f32 {
+        let top = s.cand_ids[0u64]
+        return (top == draft, top)
+    }
+    let inv_sum = 1.0f32 / sum_exp
+    for i in 0u64..count {
+        s.cand_vals[i] = s.cand_vals[i] * inv_sum
+    }
+
+    let keep = count
+    if cfg.min_p > 0.0f32 && cfg.min_p < 1.0f32 {
+        let p_thresh = s.cand_vals[0u64] * cfg.min_p
+        keep = 1u64
+        while keep < count && s.cand_vals[keep] >= p_thresh {
+            keep += 1u64
+        }
+    }
+    if cfg.top_p > 0.0f32 && cfg.top_p < 1.0f32 && keep > 1u64 {
+        let cum: f32 = 0.0f32
+        let cut: u64 = 0u64
+        while cut < keep {
+            cum = cum + s.cand_vals[cut]
+            cut += 1u64
+            if cum >= cfg.top_p { break }
+        }
+        if cut < keep { keep = cut }
+    }
+
+    let kept_sum: f32 = 0.0f32
+    let p_draft: f32 = 0.0f32
+    for i in 0u64..keep {
+        kept_sum = kept_sum + s.cand_vals[i]
+        if s.cand_ids[i] == draft {
+            p_draft = s.cand_vals[i]
+        }
+    }
+    let u = rng.unit_f32() * kept_sum
+    if p_draft > 0.0f32 && u < p_draft {
+        return (true, draft)
+    }
+    // Rejected: draw from exact residual distribution excluding `draft`
+    let u_rem = u - p_draft
+    let cdf: f32 = 0.0f32
+    let fallback: u32 = s.cand_ids[0u64]
+    for i in 0u64..keep {
+        if s.cand_ids[i] == draft { continue }
+        fallback = s.cand_ids[i]
+        cdf = cdf + s.cand_vals[i]
+        if cdf >= u_rem {
+            return (false, s.cand_ids[i])
+        }
+    }
+    (false, fallback)
+}
+

@@ -1113,3 +1113,335 @@ pub fn LlmModel.par_generate(
     }
     generated
 }
+
+/// O(1) KV-cache rollback to `new_pos` (used to discard rejected speculative draft tokens or reuse a prompt prefix).
+pub fn LlmState.truncate_kv(mut st: LlmState, new_pos: u64) {
+    if new_pos < st.pos {
+        st.pos = new_pos
+    }
+}
+
+/// Batched multi-core forward pass for `tokens[0..seq]` starting at `st.pos`, populating the KV cache
+/// AND computing next-token logits for ALL `seq` positions into `out_logits[0..seq * vocab_size]`.
+/// Used for lossless speculative draft verification AND sliding-window perplexity evaluation!
+pub fn LlmModel.par_forward_batch_logits(
+    m: LlmModel,
+    mut st: LlmState,
+    tokens: [u32],
+    mut out_logits: [f32],
+) needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    let seq = tokens.len()
+    if seq == 0u64 { return }
+    let c = m.cfg
+    if st.pos + seq > c.max_seq {
+        fail marrow_core.Error.IndexOutOfBounds { index: st.pos + seq - 1u64, len: c.max_seq }
+    }
+    if seq > st.max_prefill {
+        fail marrow_core.Error.BufferTooSmall { expected: seq, actual: st.max_prefill }
+    }
+    let v = c.vocab_size
+    if out_logits.len() < seq * v {
+        fail marrow_core.Error.BufferTooSmall { expected: seq * v, actual: out_logits.len() }
+    }
+    if seq == 1u64 {
+        m.par_forward_token(mut st, tokens[0u64], st.pos)?
+        for i in 0u64..v {
+            out_logits[i] = st.logits[i]
+        }
+        return
+    }
+
+    let d = c.d_model
+    let qd = c.q_dim()
+    let kvd = c.kv_dim()
+    let ff = c.d_ff
+    let layer_kv_stride = c.n_kv_heads * c.max_seq * c.head_dim
+    let layer_sc_stride = c.n_kv_heads * c.max_seq
+    let start_pos = st.pos
+
+    for t in 0u64..seq {
+        let x_off = t * d
+        m.tok_emb.lookup_row_into(tokens[t].to_u64(), mut st.x[x_off..(x_off + d)])?
+    }
+
+    for l in 0u64..m.blocks.len() {
+        marrow_core.pure_rmsnorm_fwd(seq, d, c.rms_eps, st.x, m.blocks[l].norm1_gamma, mut st.xb, mut st.rstd)?
+        let qkv_q8 = false
+        let qkv_q4 = false
+        par_matmul_prequant(m.blocks[l].wq, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.q)?
+        par_matmul_prequant(m.blocks[l].wk, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.k)?
+        par_matmul_prequant(m.blocks[l].wv, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.v)?
+        if m.blocks[l].has_qkv_bias {
+            for t in 0u64..seq {
+                let qoff = t * qd
+                let koff = t * kvd
+                marrow_core.pure_add_inplace(mut st.q[qoff..(qoff + qd)], m.blocks[l].bq, qd)
+                marrow_core.pure_add_inplace(mut st.k[koff..(koff + kvd)], m.blocks[l].bk, kvd)
+                marrow_core.pure_add_inplace(mut st.v[koff..(koff + kvd)], m.blocks[l].bv, kvd)
+            }
+        }
+
+        st.rope.apply_seq(mut st.q, c.n_heads, start_pos, seq, c.rope_neox)?
+        st.rope.apply_seq(mut st.k, c.n_kv_heads, start_pos, seq, c.rope_neox)?
+
+        for t in 0u64..seq {
+            let koff = t * kvd
+            store_kv_pos(mut st, l, start_pos + t, st.k[koff..(koff + kvd)], st.v[koff..(koff + kvd)])
+        }
+
+        let lbase = l * layer_kv_stride
+        let lend = lbase + layer_kv_stride
+        let sbase = l * layer_sc_stride
+        let send = sbase + layer_sc_stride
+        for t in 0u64..seq {
+            let qoff = t * qd
+            let kv_len = start_pos + t + 1u64
+            match st.kv_dtype {
+                .F16 => {
+                    marrow_core.par_decode_gqa_f16(
+                        st.q[qoff..(qoff + qd)], st.k_f16[lbase..lend], st.v_f16[lbase..lend],
+                        c.n_heads, c.n_kv_heads, c.max_seq, kv_len, c.head_dim,
+                        mut st.att_out[qoff..(qoff + qd)],
+                    )?
+                },
+                .Q8 => {
+                    marrow_core.par_decode_gqa_q8(
+                        st.q[qoff..(qoff + qd)], st.k_q8[lbase..lend], st.k_q8_scales[sbase..send],
+                        st.v_q8[lbase..lend], st.v_q8_scales[sbase..send],
+                        c.n_heads, c.n_kv_heads, c.max_seq, kv_len, c.head_dim,
+                        mut st.att_out[qoff..(qoff + qd)],
+                    )?
+                },
+                .Fp32 => {
+                    marrow_core.par_decode_gqa_f32(
+                        st.q[qoff..(qoff + qd)], st.k_f32[lbase..lend], st.v_f32[lbase..lend],
+                        c.n_heads, c.n_kv_heads, c.max_seq, kv_len, c.head_dim,
+                        mut st.att_out[qoff..(qoff + qd)],
+                    )?
+                },
+            }
+        }
+
+        par_matmul_weight(m.blocks[l].wo, seq, st.att_out, mut st.q8_scratch, mut st.q4_scratch, mut st.xb2)?
+        marrow_core.pure_add_inplace(mut st.x, st.xb2, seq * d)
+
+        marrow_core.pure_rmsnorm_fwd(seq, d, c.rms_eps, st.x, m.blocks[l].norm2_gamma, mut st.xb, mut st.rstd)?
+        let ffn_q8 = false
+        let ffn_q4 = false
+        par_matmul_prequant(m.blocks[l].w_gate, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut ffn_q8, mut ffn_q4, mut st.gate)?
+        par_matmul_prequant(m.blocks[l].w_up, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut ffn_q8, mut ffn_q4, mut st.up)?
+        marrow_core.pure_swiglu_inplace(mut st.gate, st.up, seq * ff)?
+        par_matmul_weight(m.blocks[l].w_down, seq, st.gate, mut st.q8_scratch, mut st.q4_scratch, mut st.xb2)?
+        marrow_core.pure_add_inplace(mut st.x, st.xb2, seq * d)
+    }
+
+    // Batched final RMSNorm + batched LM head across ALL `seq` rows!
+    marrow_core.pure_rmsnorm_fwd(seq, d, c.rms_eps, st.x, m.final_norm, mut st.xb, mut st.rstd)?
+    if m.has_lm_head {
+        par_matmul_weight(m.lm_head, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut out_logits)?
+    } else {
+        par_matmul_weight(m.tok_emb, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut out_logits)?
+    }
+    st.pos = start_pos + seq
+}
+
+/// Telemetry counters for prompt-lookup N-gram speculative decoding.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct SpeculativeStats {
+    pub steps: u64
+    pub total_emitted: u64
+    pub total_drafted: u64
+    pub total_accepted: u64
+}
+
+/// Reusable pre-allocated buffers for zero-allocation speculative decode steps.
+pub struct SpeculativeWorkspace {
+    pub max_draft: u64
+    pub vocab_size: u64
+    pub draft_buf: Vec<u32>
+    pub batch_buf: Vec<u32>
+    pub batch_logits: Vec<f32>
+    pub out_tokens: Vec<u32>
+}
+
+pub fn SpeculativeWorkspace.new(vocab_size: u64, max_draft: u64) -> SpeculativeWorkspace {
+    let md = if max_draft == 0u64 { 1u64 } else if max_draft > 16u64 { 16u64 } else { max_draft }
+    let max_seq_batch = md + 1u64
+    SpeculativeWorkspace {
+        max_draft: md,
+        vocab_size: vocab_size,
+        draft_buf: Vec.filled<u32>(md, 0u32),
+        batch_buf: Vec.filled<u32>(max_seq_batch, 0u32),
+        batch_logits: Vec.filled<f32>(max_seq_batch * vocab_size, 0.0f32),
+        out_tokens: Vec.filled<u32>(max_seq_batch, 0u32),
+    }
+}
+
+/// Execute ONE zero-allocation N-gram speculative decode cycle.
+///
+/// Precondition: `cur_tok` has already been appended to `ngram` and `history`, and has NOT yet
+/// been fed into `st`'s KV cache at `st.pos`.
+/// Postcondition: writes `emitted` (`1..=max_draft+1`) newly confirmed tokens into `ws.out_tokens[0..emitted]`,
+/// updates `st.pos` so KV holds everything EXCEPT `ws.out_tokens[emitted - 1]`, and updates `stats`.
+/// Returns `emitted` (number of newly produced tokens).
+pub fn LlmModel.par_speculative_step(
+    m: LlmModel,
+    mut st: LlmState,
+    mut sampler: Sampler,
+    scfg: SamplerConfig,
+    mut ngram: NgramMatcher,
+    mut ws: SpeculativeWorkspace,
+    cur_tok: u32,
+    mut history: Vec<u32>,
+    remaining: u64,
+    mut rng: std.rand.Rng,
+    mut stats: SpeculativeStats,
+) -> u64 needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    if remaining == 0u64 || st.pos >= m.cfg.max_seq {
+        return 0u64
+    }
+    let kv_room = m.cfg.max_seq - st.pos
+    let max_room = if remaining < kv_room { remaining } else { kv_room }
+    let draft_lim = if max_room > 1u64 { max_room - 1u64 } else { 0u64 }
+    let cap_lim = if st.max_prefill > 1u64 { st.max_prefill - 1u64 } else { 0u64 }
+    if cap_lim < draft_lim { draft_lim = cap_lim }
+    if ws.max_draft < draft_lim { draft_lim = ws.max_draft }
+
+    let g = if draft_lim > 0u64 {
+        ngram.draft(draft_lim, mut ws.draft_buf)
+    } else {
+        0u64
+    }
+
+    stats.steps += 1u64
+
+    // Fast path: no n-gram match -> standard single-token decode (zero overhead!)
+    if g == 0u64 {
+        m.par_forward_token(mut st, cur_tok, st.pos)?
+        let next_tok = sampler.sample(scfg, st.logits, history, mut rng)?
+        ws.out_tokens[0u64] = next_tok
+        history.push(next_tok)
+        ngram.append(next_tok)
+        stats.total_emitted += 1u64
+        return 1u64
+    }
+
+    // Batched verification of [cur_tok, draft[0..g-1]] in ONE forward pass!
+    let base_pos = st.pos
+    ws.batch_buf[0u64] = cur_tok
+    for i in 0u64..g {
+        ws.batch_buf[1u64 + i] = ws.draft_buf[i]
+    }
+    let seq = 1u64 + g
+    let v = m.cfg.vocab_size
+    m.par_forward_batch_logits(mut st, ws.batch_buf[0u64..seq], mut ws.batch_logits[0u64..(seq * v)])?
+
+    stats.total_drafted += g
+    let accepted_n: u64 = 0u64
+    let emitted: u64 = 0u64
+    let all_accepted = true
+
+    for i in 0u64..g {
+        let row_off = i * v
+        let (ok, tok_i) = sampler.verify_draft_token(
+            scfg,
+            ws.batch_logits[row_off..(row_off + v)],
+            history,
+            ws.draft_buf[i],
+            mut rng,
+        )?
+        ws.out_tokens[emitted] = tok_i
+        history.push(tok_i)
+        ngram.append(tok_i)
+        emitted += 1u64
+        if ok {
+            accepted_n += 1u64
+        } else {
+            // Roll back KV slots for the rejected drafts [i..g-1]
+            st.truncate_kv(base_pos + i + 1u64)
+            all_accepted = false
+            break
+        }
+    }
+
+    if all_accepted && emitted < max_room {
+        // Every draft matched! Emit the free (g+1)-th bonus token from row `g`!
+        let last_off = g * v
+        let bonus = sampler.sample(scfg, ws.batch_logits[last_off..(last_off + v)], history, mut rng)?
+        ws.out_tokens[emitted] = bonus
+        history.push(bonus)
+        ngram.append(bonus)
+        emitted += 1u64
+    } else if all_accepted {
+        st.truncate_kv(base_pos + g)
+    }
+
+    ngram.feedback(g, accepted_n)
+    stats.total_accepted += accepted_n
+    stats.total_emitted += emitted
+    emitted
+}
+
+/// Complete autoregressive generation with lossless N-gram prompt-lookup speculative decoding.
+/// Produces identical output distribution to `par_generate` (exact bit-for-bit token parity on greedy).
+pub fn LlmModel.par_generate_speculative(
+    m: LlmModel,
+    mut st: LlmState,
+    mut sampler: Sampler,
+    scfg: SamplerConfig,
+    prompt: [u32],
+    max_new_tokens: u64,
+    max_draft: u64,
+    eos_token: u32,
+    mut rng: std.rand.Rng,
+) -> (Vec<u32>, SpeculativeStats) needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    st.reset()
+    let stats = SpeculativeStats { steps: 0u64, total_emitted: 0u64, total_drafted: 0u64, total_accepted: 0u64 }
+    let generated: Vec<u32> = Vec.with_capacity<u32>(prompt.len() + max_new_tokens + max_draft + 2u64)
+    for i in 0u64..prompt.len() { generated.push(prompt[i]) }
+    if prompt.len() == 0u64 || max_new_tokens == 0u64 {
+        return (move generated, stats)
+    }
+
+    let ng = NgramMatcher.new(m.cfg.max_seq + max_draft + 4u64, max_draft)
+    ng.append_slice(prompt)
+    let ws = SpeculativeWorkspace.new(m.cfg.vocab_size, max_draft)
+
+    m.par_prefill(mut st, prompt)?
+    let first_tok = sampler.sample(scfg, st.logits, generated, mut rng)?
+    generated.push(first_tok)
+    ng.append(first_tok)
+    let produced: u64 = 1u64
+    if first_tok == eos_token || produced >= max_new_tokens {
+        return (move generated, stats)
+    }
+
+    let cur_tok = first_tok
+    while produced < max_new_tokens && st.pos < m.cfg.max_seq {
+        let rem = max_new_tokens - produced
+        let emitted = m.par_speculative_step(
+            mut st, mut sampler, scfg, mut ng, mut ws,
+            cur_tok, mut generated, rem, mut rng, mut stats,
+        )?
+        if emitted == 0u64 { break }
+
+        // Check for EOS inside the emitted batch
+        let hit_eos = false
+        for i in 0u64..emitted {
+            produced += 1u64
+            if ws.out_tokens[i] == eos_token {
+                // Trim any tokens emitted after EOS
+                let extra = emitted - 1u64 - i
+                for _e in 0u64..extra {
+                    let _ = generated.pop() catch { std.NotFound => 0u32 }
+                }
+                hit_eos = true
+                break
+            }
+        }
+        if hit_eos { break }
+        cur_tok = ws.out_tokens[emitted - 1u64]
+    }
+    (move generated, stats)
+}
+
