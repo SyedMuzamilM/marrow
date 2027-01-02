@@ -5,5 +5,5 @@ Package {
     name: "marrow_core"
     src: "."
     caps: []
-    test_caps: []
+    test_caps: [.Scheduler]
 }

@@ -1,0 +1,530 @@
+/// Cache-blocked `f32x8` GEMM microkernels with stack-packed B-panel for all transpose layouts
+/// (`NN`, `NT`, `TN`, `TT`), small-M register-blocked `NT` fast path, and fused bias/activation
+/// epilogue. Strictly `caps: []`, zero heap allocations.
+namespace marrow_core
+
+priv const GEMM_KC: u64 = 128u64
+priv const GEMM_MR: u64 = 6u64
+priv const GEMM_NR: u64 = 16u64
+
+/// Pack `[k_len, min(16, n - j0)]` panel of `op(B)` contiguously into `bp` with row stride 16.
+/// Trailing columns past `n` are zero-padded so the `6x16` microkernel never branches on `n`.
+@inline
+@overflow(wrap)
+priv fn pack_b_panel_16(
+    b: [f32],
+    n: u64,
+    k: u64,
+    kk: u64,
+    k_len: u64,
+    j0: u64,
+    trans_b: bool,
+    mut bp: [f32],
+) {
+    let cols = if j0 + GEMM_NR <= n { GEMM_NR } else { n - j0 }
+    if !trans_b {
+        if cols == GEMM_NR {
+            for p in 0u64..k_len {
+                let src = (kk + p) * n + j0
+                let dst = p * GEMM_NR
+                let v0 = std.simd.f32x8.load_slice(b, src)
+                let v1 = std.simd.f32x8.load_slice(b, src + 8u64)
+                std.simd.f32x8.store_slice(v0, mut bp, dst)
+                std.simd.f32x8.store_slice(v1, mut bp, dst + 8u64)
+            }
+        } else {
+            for p in 0u64..k_len {
+                let src = (kk + p) * n + j0
+                let dst = p * GEMM_NR
+                for c in 0u64..cols {
+                    bp[dst + c] = b[src + c]
+                }
+                for c in cols..GEMM_NR {
+                    bp[dst + c] = 0.0f32
+                }
+            }
+        }
+    } else {
+        // Transpose in 8-element contiguous strips over `p` so reads from `B[j0+c, kp..kp+8]`
+        // hit full cache lines instead of strided scalar loads.
+        let p0: u64 = 0u64
+        while p0 + 8u64 <= k_len {
+            let kp = kk + p0
+            for c in 0u64..cols {
+                let b_arr = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(b, (j0 + c) * k + kp))
+                bp[(p0 + 0u64) * GEMM_NR + c] = b_arr[0u64]
+                bp[(p0 + 1u64) * GEMM_NR + c] = b_arr[1u64]
+                bp[(p0 + 2u64) * GEMM_NR + c] = b_arr[2u64]
+                bp[(p0 + 3u64) * GEMM_NR + c] = b_arr[3u64]
+                bp[(p0 + 4u64) * GEMM_NR + c] = b_arr[4u64]
+                bp[(p0 + 5u64) * GEMM_NR + c] = b_arr[5u64]
+                bp[(p0 + 6u64) * GEMM_NR + c] = b_arr[6u64]
+                bp[(p0 + 7u64) * GEMM_NR + c] = b_arr[7u64]
+            }
+            if cols < GEMM_NR {
+                for dp in 0u64..8u64 {
+                    let dst = (p0 + dp) * GEMM_NR
+                    for c in cols..GEMM_NR {
+                        bp[dst + c] = 0.0f32
+                    }
+                }
+            }
+            p0 += 8u64
+        }
+        while p0 < k_len {
+            let dst = p0 * GEMM_NR
+            let kp = kk + p0
+            for c in 0u64..cols {
+                bp[dst + c] = b[(j0 + c) * k + kp]
+            }
+            for c in cols..GEMM_NR {
+                bp[dst + c] = 0.0f32
+            }
+            p0 += 1u64
+        }
+    }
+}
+
+@inline
+priv fn load_a_val(a: [f32], m: u64, k: u64, row: u64, kp: u64, trans_a: bool) -> f32 {
+    if trans_a { a[kp * m + row] } else { a[row * k + kp] }
+}
+
+/// Unified 6x16 register-blocked `f32x8` FMA microkernel (12 accumulator YMM regs + 2 B + 2 A = 16).
+/// Computes `out[(i0-row_base)..+6, j0..+cols] += A[i0..+6, kk..+k_len] @ bp[0..k_len, 0..16]`.
+@inline
+@overflow(wrap)
+priv fn microkernel_6x16(
+    a: [f32],
+    bp: [f32],
+    mut out: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+    i0: u64,
+    row_base: u64,
+    j0: u64,
+    kk: u64,
+    k_len: u64,
+    trans_a: bool,
+    cols: u64,
+) {
+    let z = std.simd.f32x8.splat(0.0f32)
+    let c00 = z
+    let c01 = z
+    let c10 = z
+    let c11 = z
+    let c20 = z
+    let c21 = z
+    let c30 = z
+    let c31 = z
+    let c40 = z
+    let c41 = z
+    let c50 = z
+    let c51 = z
+
+    let li = i0 - row_base
+    let o0 = li * n + j0
+    let o1 = (li + 1u64) * n + j0
+    let o2 = (li + 2u64) * n + j0
+    let o3 = (li + 3u64) * n + j0
+    let o4 = (li + 4u64) * n + j0
+    let o5 = (li + 5u64) * n + j0
+
+    if cols == GEMM_NR {
+        c00 = std.simd.f32x8.load_slice(out, o0)
+        c01 = std.simd.f32x8.load_slice(out, o0 + 8u64)
+        c10 = std.simd.f32x8.load_slice(out, o1)
+        c11 = std.simd.f32x8.load_slice(out, o1 + 8u64)
+        c20 = std.simd.f32x8.load_slice(out, o2)
+        c21 = std.simd.f32x8.load_slice(out, o2 + 8u64)
+        c30 = std.simd.f32x8.load_slice(out, o3)
+        c31 = std.simd.f32x8.load_slice(out, o3 + 8u64)
+        c40 = std.simd.f32x8.load_slice(out, o4)
+        c41 = std.simd.f32x8.load_slice(out, o4 + 8u64)
+        c50 = std.simd.f32x8.load_slice(out, o5)
+        c51 = std.simd.f32x8.load_slice(out, o5 + 8u64)
+    }
+
+    if !trans_a {
+        let r0 = i0 * k + kk
+        let r1 = (i0 + 1u64) * k + kk
+        let r2 = (i0 + 2u64) * k + kk
+        let r3 = (i0 + 3u64) * k + kk
+        let r4 = (i0 + 4u64) * k + kk
+        let r5 = (i0 + 5u64) * k + kk
+        for p in 0u64..k_len {
+            let b_off = p * GEMM_NR
+            let b0 = std.simd.f32x8.load_slice(bp, b_off)
+            let b1 = std.simd.f32x8.load_slice(bp, b_off + 8u64)
+            let a0 = std.simd.f32x8.splat(a[r0 + p])
+            c00 = std.simd.f32x8.fma(a0, b0, c00)
+            c01 = std.simd.f32x8.fma(a0, b1, c01)
+            let a1 = std.simd.f32x8.splat(a[r1 + p])
+            c10 = std.simd.f32x8.fma(a1, b0, c10)
+            c11 = std.simd.f32x8.fma(a1, b1, c11)
+            let a2 = std.simd.f32x8.splat(a[r2 + p])
+            c20 = std.simd.f32x8.fma(a2, b0, c20)
+            c21 = std.simd.f32x8.fma(a2, b1, c21)
+            let a3 = std.simd.f32x8.splat(a[r3 + p])
+            c30 = std.simd.f32x8.fma(a3, b0, c30)
+            c31 = std.simd.f32x8.fma(a3, b1, c31)
+            let a4 = std.simd.f32x8.splat(a[r4 + p])
+            c40 = std.simd.f32x8.fma(a4, b0, c40)
+            c41 = std.simd.f32x8.fma(a4, b1, c41)
+            let a5 = std.simd.f32x8.splat(a[r5 + p])
+            c50 = std.simd.f32x8.fma(a5, b0, c50)
+            c51 = std.simd.f32x8.fma(a5, b1, c51)
+        }
+    } else {
+        for p in 0u64..k_len {
+            let b_off = p * GEMM_NR
+            let b0 = std.simd.f32x8.load_slice(bp, b_off)
+            let b1 = std.simd.f32x8.load_slice(bp, b_off + 8u64)
+            let ap = (kk + p) * m + i0
+            let a0 = std.simd.f32x8.splat(a[ap])
+            c00 = std.simd.f32x8.fma(a0, b0, c00)
+            c01 = std.simd.f32x8.fma(a0, b1, c01)
+            let a1 = std.simd.f32x8.splat(a[ap + 1u64])
+            c10 = std.simd.f32x8.fma(a1, b0, c10)
+            c11 = std.simd.f32x8.fma(a1, b1, c11)
+            let a2 = std.simd.f32x8.splat(a[ap + 2u64])
+            c20 = std.simd.f32x8.fma(a2, b0, c20)
+            c21 = std.simd.f32x8.fma(a2, b1, c21)
+            let a3 = std.simd.f32x8.splat(a[ap + 3u64])
+            c30 = std.simd.f32x8.fma(a3, b0, c30)
+            c31 = std.simd.f32x8.fma(a3, b1, c31)
+            let a4 = std.simd.f32x8.splat(a[ap + 4u64])
+            c40 = std.simd.f32x8.fma(a4, b0, c40)
+            c41 = std.simd.f32x8.fma(a4, b1, c41)
+            let a5 = std.simd.f32x8.splat(a[ap + 5u64])
+            c50 = std.simd.f32x8.fma(a5, b0, c50)
+            c51 = std.simd.f32x8.fma(a5, b1, c51)
+        }
+    }
+
+    if cols == GEMM_NR {
+        std.simd.f32x8.store_slice(c00, mut out, o0)
+        std.simd.f32x8.store_slice(c01, mut out, o0 + 8u64)
+        std.simd.f32x8.store_slice(c10, mut out, o1)
+        std.simd.f32x8.store_slice(c11, mut out, o1 + 8u64)
+        std.simd.f32x8.store_slice(c20, mut out, o2)
+        std.simd.f32x8.store_slice(c21, mut out, o2 + 8u64)
+        std.simd.f32x8.store_slice(c30, mut out, o3)
+        std.simd.f32x8.store_slice(c31, mut out, o3 + 8u64)
+        std.simd.f32x8.store_slice(c40, mut out, o4)
+        std.simd.f32x8.store_slice(c41, mut out, o4 + 8u64)
+        std.simd.f32x8.store_slice(c50, mut out, o5)
+        std.simd.f32x8.store_slice(c51, mut out, o5 + 8u64)
+    } else {
+        let t00 = std.simd.f32x8.to_array(c00)
+        let t01 = std.simd.f32x8.to_array(c01)
+        let t10 = std.simd.f32x8.to_array(c10)
+        let t11 = std.simd.f32x8.to_array(c11)
+        let t20 = std.simd.f32x8.to_array(c20)
+        let t21 = std.simd.f32x8.to_array(c21)
+        let t30 = std.simd.f32x8.to_array(c30)
+        let t31 = std.simd.f32x8.to_array(c31)
+        let t40 = std.simd.f32x8.to_array(c40)
+        let t41 = std.simd.f32x8.to_array(c41)
+        let t50 = std.simd.f32x8.to_array(c50)
+        let t51 = std.simd.f32x8.to_array(c51)
+        for c in 0u64..cols {
+            if c < 8u64 {
+                out[o0 + c] = out[o0 + c] + t00[c]
+                out[o1 + c] = out[o1 + c] + t10[c]
+                out[o2 + c] = out[o2 + c] + t20[c]
+                out[o3 + c] = out[o3 + c] + t30[c]
+                out[o4 + c] = out[o4 + c] + t40[c]
+                out[o5 + c] = out[o5 + c] + t50[c]
+            } else {
+                let c8 = c - 8u64
+                out[o0 + c] = out[o0 + c] + t01[c8]
+                out[o1 + c] = out[o1 + c] + t11[c8]
+                out[o2 + c] = out[o2 + c] + t21[c8]
+                out[o3 + c] = out[o3 + c] + t31[c8]
+                out[o4 + c] = out[o4 + c] + t41[c8]
+                out[o5 + c] = out[o5 + c] + t51[c8]
+            }
+        }
+    }
+}
+
+/// Tail row update against packed B-panel (`1 <= rem < 6` rows).
+@inline
+@overflow(wrap)
+priv fn microkernel_row_16(
+    a: [f32],
+    bp: [f32],
+    mut out: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+    row: u64,
+    row_base: u64,
+    j0: u64,
+    kk: u64,
+    k_len: u64,
+    trans_a: bool,
+    cols: u64,
+) {
+    let o_off = (row - row_base) * n + j0
+    if cols == GEMM_NR {
+        let c0 = std.simd.f32x8.load_slice(out, o_off)
+        let c1 = std.simd.f32x8.load_slice(out, o_off + 8u64)
+        for p in 0u64..k_len {
+            let av = load_a_val(a, m, k, row, kk + p, trans_a)
+            if av != 0.0f32 {
+                let va = std.simd.f32x8.splat(av)
+                let b_off = p * GEMM_NR
+                c0 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(bp, b_off), c0)
+                c1 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(bp, b_off + 8u64), c1)
+            }
+        }
+        std.simd.f32x8.store_slice(c0, mut out, o_off)
+        std.simd.f32x8.store_slice(c1, mut out, o_off + 8u64)
+    } else {
+        for c in 0u64..cols {
+            let s = out[o_off + c]
+            for p in 0u64..k_len {
+                let av = load_a_val(a, m, k, row, kk + p, trans_a)
+                s = std.f32.fma(av, bp[p * GEMM_NR + c], s)
+            }
+            out[o_off + c] = s
+        }
+    }
+}
+
+/// Small-M `NT` fast path (`m < 6`, `!trans_a && trans_b`): avoids B-packing overhead and reuses
+/// each `A` row vector across 4 output columns simultaneously.
+@overflow(wrap)
+priv fn small_m_nt_rows(
+    m_start: u64,
+    m_end: u64,
+    n: u64,
+    k: u64,
+    a: [f32],
+    b: [f32],
+    mut out: [f32],
+    out_row_base: u64,
+) {
+    let z = std.simd.f32x8.splat(0.0f32)
+    for i in m_start..m_end {
+        let a_off = i * k
+        let c_row = (i - out_row_base) * n
+        let j: u64 = 0u64
+        while j + 4u64 <= n {
+            let b0 = j * k
+            let b1 = (j + 1u64) * k
+            let b2 = (j + 2u64) * k
+            let b3 = (j + 3u64) * k
+            let s0 = z
+            let s1 = z
+            let s2 = z
+            let s3 = z
+            let p: u64 = 0u64
+            while p + 8u64 <= k {
+                let va = std.simd.f32x8.load_slice(a, a_off + p)
+                s0 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, b0 + p), s0)
+                s1 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, b1 + p), s1)
+                s2 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, b2 + p), s2)
+                s3 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, b3 + p), s3)
+                p += 8u64
+            }
+            let r0 = std.simd.f32x8.reduce_add(s0)
+            let r1 = std.simd.f32x8.reduce_add(s1)
+            let r2 = std.simd.f32x8.reduce_add(s2)
+            let r3 = std.simd.f32x8.reduce_add(s3)
+            while p < k {
+                let av = a[a_off + p]
+                r0 = std.f32.fma(av, b[b0 + p], r0)
+                r1 = std.f32.fma(av, b[b1 + p], r1)
+                r2 = std.f32.fma(av, b[b2 + p], r2)
+                r3 = std.f32.fma(av, b[b3 + p], r3)
+                p += 1u64
+            }
+            out[c_row + j] = out[c_row + j] + r0
+            out[c_row + j + 1u64] = out[c_row + j + 1u64] + r1
+            out[c_row + j + 2u64] = out[c_row + j + 2u64] + r2
+            out[c_row + j + 3u64] = out[c_row + j + 3u64] + r3
+            j += 4u64
+        }
+        while j < n {
+            let dot = simd_dot_f32(a, a_off, b, j * k, k)
+            out[c_row + j] = out[c_row + j] + dot
+            j += 1u64
+        }
+    }
+}
+
+/// Compute output rows `[r_start..r_end, 0..n]` of `out = beta * out + op(a) @ op(b)`.
+/// `out` must hold `(r_end - r_start) * n` floats (row `r_start` maps to offset `0`).
+pub fn pure_matmul_rows(
+    m: u64,
+    n: u64,
+    k: u64,
+    r_start: u64,
+    r_end: u64,
+    a: [f32],
+    b: [f32],
+    mut out: [f32],
+    trans_a: bool,
+    trans_b: bool,
+    beta: f32,
+) {
+    let rows = r_end - r_start
+    let out_mn = rows * n
+    if beta == 0.0f32 {
+        let z = std.simd.f32x8.splat(0.0f32)
+        let idx: u64 = 0u64
+        while idx + 8u64 <= out_mn {
+            std.simd.f32x8.store_slice(z, mut out, idx)
+            idx += 8u64
+        }
+        while idx < out_mn {
+            out[idx] = 0.0f32
+            idx += 1u64
+        }
+    } else if beta != 1.0f32 {
+        let vb = std.simd.f32x8.splat(beta)
+        let idx: u64 = 0u64
+        while idx + 8u64 <= out_mn {
+            let v = std.simd.f32x8.load_slice(out, idx)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, vb), mut out, idx)
+            idx += 8u64
+        }
+        while idx < out_mn {
+            out[idx] = out[idx] * beta
+            idx += 1u64
+        }
+    }
+
+    if rows == 0u64 || n == 0u64 || k == 0u64 {
+        return
+    }
+
+    if rows < GEMM_MR && !trans_a && trans_b {
+        small_m_nt_rows(r_start, r_end, n, k, a, b, mut out, r_start)
+        return
+    }
+
+    let bp: [f32; 2048] = [0.0f32; 2048]
+    let kk: u64 = 0u64
+    while kk < k {
+        let k_len = if kk + GEMM_KC <= k { GEMM_KC } else { k - kk }
+        let j0: u64 = 0u64
+        while j0 < n {
+            let cols = if j0 + GEMM_NR <= n { GEMM_NR } else { n - j0 }
+            pack_b_panel_16(b, n, k, kk, k_len, j0, trans_b, mut bp)
+
+            let i = r_start
+            while i + GEMM_MR <= r_end {
+                microkernel_6x16(a, bp, mut out, m, n, k, i, r_start, j0, kk, k_len, trans_a, cols)
+                i += GEMM_MR
+            }
+            while i < r_end {
+                microkernel_row_16(a, bp, mut out, m, n, k, i, r_start, j0, kk, k_len, trans_a, cols)
+                i += 1u64
+            }
+            j0 += GEMM_NR
+        }
+        kk += k_len
+    }
+}
+
+/// Pure-Blood SIMD cache-blocked matrix multiplication across all transpose modes.
+pub fn pure_matmul(
+    m: u64,
+    n: u64,
+    k: u64,
+    a: [f32],
+    b: [f32],
+    mut out: [f32],
+    trans_a: bool,
+    trans_b: bool,
+    beta: f32,
+) fails { Error } {
+    if out.len() < m * n {
+        fail Error.BufferTooSmall { expected: m * n, actual: out.len() }
+    }
+    if a.len() < m * k {
+        fail Error.BufferTooSmall { expected: m * k, actual: a.len() }
+    }
+    if b.len() < k * n {
+        fail Error.BufferTooSmall { expected: k * n, actual: b.len() }
+    }
+    pure_matmul_rows(m, n, k, 0u64, m, a, b, mut out, trans_a, trans_b, beta)
+}
+
+/// Vectorized bias + activation epilogue over `out[0..m*n]`.
+pub fn apply_bias_act_inplace(
+    m: u64,
+    n: u64,
+    bias: [f32],
+    has_bias: bool,
+    act: Activation,
+    mut out: [f32],
+) {
+    if !has_bias && act == .None {
+        return
+    }
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    for r in 0u64..m {
+        let off = r * n
+        let c: u64 = 0u64
+        if act == .None {
+            while c + 8u64 <= n {
+                let v = std.simd.f32x8.add(
+                    std.simd.f32x8.load_slice(out, off + c),
+                    std.simd.f32x8.load_slice(bias, c),
+                )
+                std.simd.f32x8.store_slice(v, mut out, off + c)
+                c += 8u64
+            }
+            while c < n {
+                out[off + c] = out[off + c] + bias[c]
+                c += 1u64
+            }
+        } else if act == .Relu {
+            while c + 8u64 <= n {
+                let v = std.simd.f32x8.load_slice(out, off + c)
+                if has_bias {
+                    v = std.simd.f32x8.add(v, std.simd.f32x8.load_slice(bias, c))
+                }
+                std.simd.f32x8.store_slice(std.simd.f32x8.max(v, zero8), mut out, off + c)
+                c += 8u64
+            }
+            while c < n {
+                let v = if has_bias { out[off + c] + bias[c] } else { out[off + c] }
+                out[off + c] = if v > 0.0f32 { v } else { 0.0f32 }
+                c += 1u64
+            }
+        } else {
+            while c < n {
+                let v = if has_bias { out[off + c] + bias[c] } else { out[off + c] }
+                out[off + c] = eval_activation(act, v)
+                c += 1u64
+            }
+        }
+    }
+}
+
+/// Fused Linear + Bias + Activation avoiding a redundant pass when `!has_bias && act == .None`.
+pub fn pure_fused_linear_bias_act(
+    m: u64,
+    n: u64,
+    k: u64,
+    x: [f32],
+    w: [f32],
+    bias: [f32],
+    has_bias: bool,
+    trans_b: bool,
+    act: Activation,
+    mut out: [f32],
+) fails { Error } {
+    if has_bias && bias.len() < n {
+        fail Error.BufferTooSmall { expected: n, actual: bias.len() }
+    }
+    pure_matmul(m, n, k, x, w, mut out, false, trans_b, 0.0f32)?
+    apply_bias_act_inplace(m, n, bias, has_bias, act, mut out)
+}

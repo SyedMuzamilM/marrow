@@ -140,6 +140,86 @@ pub fn LoraLinear.from_linear(l: Linear, rank: u64, alpha: f32, mut rng: std.ran
     }
 }
 
+/// Reusable scratch buffers for zero-alloc `LoraLinear.forward_into` / `backward_into`.
+pub struct LoraScratch {
+    pub delta: Vec<f32>
+    pub sdout: Vec<f32>
+    pub dhidden: Vec<f32>
+    pub q8_scratch: marrow_quant.Q8ActScratch
+}
+
+pub fn LoraScratch.new(max_m: u64, in_features: u64, out_features: u64, rank: u64) -> LoraScratch {
+    LoraScratch {
+        delta: Vec.filled<f32>(max_m * out_features, 0.0f32),
+        sdout: Vec.filled<f32>(max_m * out_features, 0.0f32),
+        dhidden: Vec.filled<f32>(max_m * rank, 0.0f32),
+        q8_scratch: marrow_quant.Q8ActScratch.new(max_m, in_features),
+    }
+}
+
+/// Direction-specific scratch allocating only forward buffers (`delta` and `q8_scratch`).
+pub fn LoraScratch.for_forward(max_m: u64, in_features: u64, out_features: u64) -> LoraScratch {
+    LoraScratch {
+        delta: Vec.filled<f32>(max_m * out_features, 0.0f32),
+        sdout: [],
+        dhidden: [],
+        q8_scratch: marrow_quant.Q8ActScratch.new(max_m, in_features),
+    }
+}
+
+/// Direction-specific scratch allocating only backward buffers (`sdout` and `dhidden`).
+pub fn LoraScratch.for_backward(max_m: u64, out_features: u64, rank: u64) -> LoraScratch {
+    LoraScratch {
+        delta: [],
+        sdout: Vec.filled<f32>(max_m * out_features, 0.0f32),
+        dhidden: Vec.filled<f32>(max_m * rank, 0.0f32),
+        q8_scratch: marrow_quant.Q8ActScratch.new(0u64, 0u64),
+    }
+}
+
+/// Zero-alloc forward pass: `out = x @ W_q8^T + bias + scale * (x @ A^T) @ B^T`.
+pub fn LoraLinear.forward_into(
+    l: LoraLinear,
+    x: [f32],
+    m: u64,
+    mut hidden: [f32],
+    mut scratch: LoraScratch,
+    mut out: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let x_need = m * l.in_features
+    let h_need = m * l.rank
+    let o_need = m * l.out_features
+    if x.len() < x_need {
+        fail marrow_core.Error.BufferTooSmall { expected: x_need, actual: x.len() }
+    }
+    if hidden.len() < h_need {
+        fail marrow_core.Error.BufferTooSmall { expected: h_need, actual: hidden.len() }
+    }
+    if out.len() < o_need {
+        fail marrow_core.Error.BufferTooSmall { expected: o_need, actual: out.len() }
+    }
+    if scratch.delta.len() < o_need {
+        fail marrow_core.Error.BufferTooSmall { expected: o_need, actual: scratch.delta.len() }
+    }
+    if scratch.q8_scratch.max_m < m || scratch.q8_scratch.k < l.in_features {
+        fail marrow_core.Error.BufferTooSmall { expected: x_need, actual: scratch.q8_scratch.quants.len() }
+    }
+    marrow_quant.q8_matmul_t_into(m, l.out_features, l.in_features, x, l.base_q8, mut scratch.q8_scratch, mut out)?
+    if l.has_bias {
+        for r in 0u64..m {
+            let off = r * l.out_features
+            for c in 0u64..l.out_features {
+                out[off + c] = out[off + c] + l.bias[c]
+            }
+        }
+    }
+    marrow_core.Compute.matmul(m, l.rank, l.in_features, x, l.lora_a.data, mut hidden, false, true, 0.0f32)?
+    marrow_core.Compute.matmul(m, l.out_features, l.rank, hidden, l.lora_b.data, mut scratch.delta, false, true, 0.0f32)?
+    for i in 0u64..o_need {
+        out[i] = out[i] + l.scale * scratch.delta[i]
+    }
+}
+
 /// Forward pass: `out = x @ W_q8^T + bias + scale * (x @ A^T) @ B^T`.
 /// Writes intermediate `hidden[m, rank] = x @ A^T` for backward pass.
 pub fn LoraLinear.forward(
@@ -149,24 +229,43 @@ pub fn LoraLinear.forward(
     mut hidden: [f32],
     mut out: [f32],
 ) needs { marrow_core.Compute } fails { marrow_core.Error } {
-    // 1. Frozen quantized base projection (zero FP32 base matrix materialization!)
-    marrow_quant.q8_matmul_t(m, l.out_features, l.in_features, x, l.base_q8, mut out)?
-    if l.has_bias {
-        for r in 0u64..m {
-            let off = r * l.out_features
-            for c in 0u64..l.out_features {
-                out[off + c] = out[off + c] + l.bias[c]
-            }
-        }
+    let scratch = LoraScratch.for_forward(m, l.in_features, l.out_features)
+    l.forward_into(x, m, mut hidden, mut scratch, mut out)?
+}
+
+/// Zero-alloc backward pass updating only low-rank adapters A and B.
+pub fn LoraLinear.backward_into(
+    mut l: LoraLinear,
+    x: [f32],
+    hidden: [f32],
+    dout: [f32],
+    m: u64,
+    mut scratch: LoraScratch,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let x_need = m * l.in_features
+    let h_need = m * l.rank
+    let o_need = m * l.out_features
+    if x.len() < x_need {
+        fail marrow_core.Error.BufferTooSmall { expected: x_need, actual: x.len() }
     }
-    // 2. Low-rank residual: hidden[m, r] = x[m, in] @ A[r, in]^T
-    marrow_core.Compute.matmul(m, l.rank, l.in_features, x, l.lora_a.data, mut hidden, false, true, 0.0f32)?
-    // 3. out[m, out] += scale * hidden[m, r] @ B[out, r]^T
-    let delta = Vec.filled<f32>(m * l.out_features, 0.0f32)
-    marrow_core.Compute.matmul(m, l.out_features, l.rank, hidden, l.lora_b.data, mut delta, false, true, 0.0f32)?
-    for i in 0u64..(m * l.out_features) {
-        out[i] = out[i] + l.scale * delta[i]
+    if hidden.len() < h_need {
+        fail marrow_core.Error.BufferTooSmall { expected: h_need, actual: hidden.len() }
     }
+    if dout.len() < o_need {
+        fail marrow_core.Error.BufferTooSmall { expected: o_need, actual: dout.len() }
+    }
+    if scratch.sdout.len() < o_need {
+        fail marrow_core.Error.BufferTooSmall { expected: o_need, actual: scratch.sdout.len() }
+    }
+    if scratch.dhidden.len() < h_need {
+        fail marrow_core.Error.BufferTooSmall { expected: h_need, actual: scratch.dhidden.len() }
+    }
+    for i in 0u64..o_need {
+        scratch.sdout[i] = dout[i] * l.scale
+    }
+    marrow_core.Compute.matmul(l.out_features, l.rank, m, scratch.sdout, hidden, mut l.lora_b.grad, true, false, 1.0f32)?
+    marrow_core.Compute.matmul(m, l.rank, l.out_features, scratch.sdout, l.lora_b.data, mut scratch.dhidden, false, false, 0.0f32)?
+    marrow_core.Compute.matmul(l.rank, l.in_features, m, scratch.dhidden, x, mut l.lora_a.grad, true, false, 1.0f32)?
 }
 
 /// Backward pass updates ONLY low-rank adapters A and B (zero gradient memory for frozen base!).
@@ -177,18 +276,8 @@ pub fn LoraLinear.backward(
     dout: [f32],
     m: u64,
 ) needs { marrow_core.Compute } fails { marrow_core.Error } {
-    // Scaled dout
-    let sdout = Vec.filled<f32>(m * l.out_features, 0.0f32)
-    for i in 0u64..(m * l.out_features) {
-        sdout[i] = dout[i] * l.scale
-    }
-    // dB[out, r] += sdout^T @ hidden
-    marrow_core.Compute.matmul(l.out_features, l.rank, m, sdout, hidden, mut l.lora_b.grad, true, false, 1.0f32)?
-    // dhidden[m, r] = sdout[m, out] @ B[out, r]
-    let dhidden = Vec.filled<f32>(m * l.rank, 0.0f32)
-    marrow_core.Compute.matmul(m, l.rank, l.out_features, sdout, l.lora_b.data, mut dhidden, false, false, 0.0f32)?
-    // dA[r, in] += dhidden^T @ x
-    marrow_core.Compute.matmul(l.rank, l.in_features, m, dhidden, x, mut l.lora_a.grad, true, false, 1.0f32)?
+    let scratch = LoraScratch.for_backward(m, l.out_features, l.rank)
+    l.backward_into(x, hidden, dout, m, mut scratch)?
 }
 
 pub fn LoraLinear.zero_grad(mut l: LoraLinear) {

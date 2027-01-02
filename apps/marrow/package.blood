@@ -4,8 +4,8 @@ Package {
     name: "marrow"
     src: "."
     entry: "marrow.main"
-    caps: [.Env, .Fs, .Stdio]
-    test_caps: [.Env, .Fs, .Stdio]
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
+    test_caps: [.Env, .Fs, .Scheduler, .Stdio]
     deps: [
         Dep { name: "marrow_core" },
         Dep { name: "marrow_quant" },

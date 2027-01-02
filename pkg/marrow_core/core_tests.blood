@@ -134,3 +134,167 @@ test "fused rmsnorm forward and backward match finite differences" {
         }
     }
 }
+
+priv fn naive_matmul_ref(
+    m: u64, n: u64, k: u64,
+    a: [f32], b: [f32], mut out: [f32],
+    trans_a: bool, trans_b: bool, beta: f32,
+) {
+    for i in 0u64..m {
+        for j in 0u64..n {
+            let s: f32 = 0.0f32
+            for p in 0u64..k {
+                let av = if trans_a { a[p * m + i] } else { a[i * k + p] }
+                let bv = if trans_b { b[j * k + p] } else { b[p * n + j] }
+                s = std.f32.fma(av, bv, s)
+            }
+            let base = if beta == 0.0f32 { 0.0f32 } else { out[i * n + j] * beta }
+            out[i * n + j] = base + s
+        }
+    }
+}
+
+test "blocked f32x8 matmul matches naive across NN/NT/TN/TT, tails, and beta" {
+    let rng = std.rand.seeded(1234u64)
+    let ms: [u64; 5] = [1u64, 5u64, 7u64, 13u64, 37u64]
+    let ns: [u64; 4] = [1u64, 7u64, 15u64, 33u64]
+    let ks: [u64; 3] = [1u64, 13u64, 131u64]
+    let betas: [f32; 3] = [0.0f32, 1.0f32, 0.5f32]
+
+    for mi in 0u64..ms.len() {
+        let m = ms[mi]
+        for ni in 0u64..ns.len() {
+            let n = ns[ni]
+            for ki in 0u64..ks.len() {
+                let k = ks[ki]
+                let a = Tensor.randn(Shape.d2(m, k), 0.0f32, 0.5f32, mut rng)
+                let b = Tensor.randn(Shape.d2(k, n), 0.0f32, 0.5f32, mut rng)
+                let c_init = Tensor.randn(Shape.d2(m, n), 0.0f32, 0.5f32, mut rng)
+                let beta = betas[(mi + ni + ki) % 3u64]
+                for mode in 0u64..4u64 {
+                    let ta = (mode & 1u64) != 0u64
+                    let tb = (mode & 2u64) != 0u64
+                    let c_got = c_init.data.clone()
+                    let c_ref = c_init.data.clone()
+                    pure_matmul(m, n, k, a.data, b.data, mut c_got, ta, tb, beta)?
+                    naive_matmul_ref(m, n, k, a.data, b.data, mut c_ref, ta, tb, beta)
+                    for idx in 0u64..(m * n) {
+                        assert std.f32.abs(c_got[idx] - c_ref[idx]) < 1.0e-3f32
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv layer WideTestTasks: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 4u64 }
+    ..
+}
+
+test "parallel pure matches pure on large matmul and fused linear" {
+    let rng = std.rand.seeded(5678u64)
+    let m: u64 = 67u64
+    let n: u64 = 96u64
+    let k: u64 = 352u64
+    let a = Tensor.randn(Shape.d2(m, k), 0.0f32, 0.4f32, mut rng)
+    let b_nn = Tensor.randn(Shape.d2(k, n), 0.0f32, 0.4f32, mut rng)
+    let b_nt = Tensor.randn(Shape.d2(n, k), 0.0f32, 0.4f32, mut rng)
+    let bias = Tensor.randn(Shape.d1(n), 0.0f32, 0.2f32, mut rng)
+    let c_init = Tensor.randn(Shape.d2(m, n), 0.0f32, 0.3f32, mut rng)
+
+    let mm_nn_pure = c_init.data.clone()
+    let mm_nn_wide = c_init.data.clone()
+    let mm_nn_pool = c_init.data.clone()
+    let mm_nt_pure = Vec.filled<f32>(m * n, 0.0f32)
+    let mm_nt_wide = Vec.filled<f32>(m * n, 0.0f32)
+    let mm_nt_pool = Vec.filled<f32>(m * n, 0.0f32)
+    let out_pure = Vec.filled<f32>(m * n, 0.0f32)
+    let out_wide = Vec.filled<f32>(m * n, 0.0f32)
+    let out_pool = Vec.filled<f32>(m * n, 0.0f32)
+
+    provide { Pure } {
+        Compute.matmul(m, n, k, a.data, b_nn.data, mut mm_nn_pure, false, false, 0.25f32)?
+        Compute.matmul(m, n, k, a.data, b_nt.data, mut mm_nt_pure, false, true, 0.0f32)?
+        Compute.fused_linear_bias_act(m, n, k, a.data, b_nt.data, bias.data, true, true, .Relu, mut out_pure)?
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        provide { WideTestTasks, ParallelPure } {
+            assert std.tasks.Tasks.width() > 1u64
+            Compute.matmul(m, n, k, a.data, b_nn.data, mut mm_nn_wide, false, false, 0.25f32)?
+            Compute.matmul(m, n, k, a.data, b_nt.data, mut mm_nt_wide, false, true, 0.0f32)?
+            Compute.fused_linear_bias_act(m, n, k, a.data, b_nt.data, bias.data, true, true, .Relu, mut out_wide)?
+        }
+    }
+    provide { std.tasks.PoolTasks, ParallelPure } {
+        Compute.matmul(m, n, k, a.data, b_nn.data, mut mm_nn_pool, false, false, 0.25f32)?
+        Compute.matmul(m, n, k, a.data, b_nt.data, mut mm_nt_pool, false, true, 0.0f32)?
+        Compute.fused_linear_bias_act(m, n, k, a.data, b_nt.data, bias.data, true, true, .Relu, mut out_pool)?
+    }
+    for i in 0u64..(m * n) {
+        assert std.f32.abs(mm_nn_pure[i] - mm_nn_wide[i]) < 1.0e-4f32
+        assert std.f32.abs(mm_nn_pure[i] - mm_nn_pool[i]) < 1.0e-4f32
+        assert std.f32.abs(mm_nt_pure[i] - mm_nt_wide[i]) < 1.0e-4f32
+        assert std.f32.abs(mm_nt_pure[i] - mm_nt_pool[i]) < 1.0e-4f32
+        assert std.f32.abs(out_pure[i] - out_wide[i]) < 1.0e-4f32
+        assert std.f32.abs(out_pure[i] - out_pool[i]) < 1.0e-4f32
+    }
+}
+
+test "activation forward and grad are finite at extreme inputs" {
+    let xs: [f32; 8] = [-1.0e38f32, -100.0f32, -20.0f32, -10.0f32, 10.0f32, 20.0f32, 100.0f32, 1.0e38f32]
+    let acts: [Activation; 4] = [.Relu, .Gelu, .Silu, .Tanh]
+    for ai in 0u64..acts.len() {
+        for xi in 0u64..xs.len() {
+            let y = eval_activation(acts[ai], xs[xi])
+            let g = eval_activation_grad(acts[ai], xs[xi])
+            assert std.f32.is_finite(y)
+            assert std.f32.is_finite(g)
+        }
+    }
+    assert eval_activation(.Silu, -1.0e38f32) == 0.0f32
+    assert eval_activation_grad(.Silu, -1.0e38f32) == 0.0f32
+    assert std.f32.abs(eval_activation(.Silu, -100.0f32)) < 1.0e-30f32
+    assert std.f32.abs(eval_activation_grad(.Silu, -100.0f32)) < 1.0e-30f32
+    assert eval_activation(.Silu, 1.0e38f32) == 1.0e38f32
+    assert eval_activation_grad(.Silu, 1.0e38f32) == 1.0f32
+}
+
+test "adamw simd scales large gradient before squaring to match scalar path" {
+    let param = Vec.filled<f32>(9u64, 1.0f32)
+    let grad = Vec.filled<f32>(9u64, 2.0e19f32)
+    let m = Vec.filled<f32>(9u64, 0.0f32)
+    let v = Vec.filled<f32>(9u64, 0.0f32)
+    pure_adamw_step(mut param, grad, mut m, mut v, 1.0e-3f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.0f32, 0.1f32, 0.001f32)?
+    assert std.f32.is_finite(v[0u64])
+    assert std.f32.is_finite(param[0u64])
+    assert std.f32.abs(v[0u64] - v[8u64]) / std.f32.abs(v[8u64]) < 1.0e-5f32
+}
+
+test "flash attention bwd validates all input buffer lengths" {
+    let full = Vec.filled<f32>(16u64, 0.0f32)
+    let short = Vec.filled<f32>(4u64, 0.0f32)
+    let lse_full = Vec.filled<f32>(4u64, 0.0f32)
+    let lse_short = Vec.filled<f32>(1u64, 0.0f32)
+    let dq = Vec.filled<f32>(16u64, 0.0f32)
+    let dk = Vec.filled<f32>(16u64, 0.0f32)
+    let dv = Vec.filled<f32>(16u64, 0.0f32)
+
+    let failed = try {
+        pure_flash_attn_bwd(2u64, 2u64, 4u64, false, full, short, full, full, lse_full, full, mut dq, mut dk, mut dv)?
+        false
+    } catch {
+        Error.BufferTooSmall { .. } => true,
+        _ => false,
+    }
+    assert failed
+
+    let failed_lse = try {
+        pure_flash_attn_bwd(2u64, 2u64, 4u64, false, full, full, full, full, lse_short, full, mut dq, mut dk, mut dv)?
+        false
+    } catch {
+        Error.BufferTooSmall { .. } => true,
+        _ => false,
+    }
+    assert failed_lse
+}

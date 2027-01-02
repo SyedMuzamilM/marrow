@@ -231,12 +231,13 @@ priv fn run_demo_lora() needs { std.sys.Stdio, marrow_core.Compute } fails { mar
     let hidden = Vec.filled<f32>(batch * rank, 0.0f32)
     let out = Vec.filled<f32>(batch * dim, 0.0f32)
     let dout = Vec.filled<f32>(batch * dim, 0.0f32)
+    let scratch = marrow_nn.LoraScratch.new(batch, dim, dim, rank)
     let opt = marrow_nn.OptimConfig.lion(0.02f32, 0.0f32)
 
     let loss_start: f32 = 0.0f32
     let loss_end: f32 = 0.0f32
     for s in 1u64..41u64 {
-        lora.forward(x.data, batch, mut hidden, mut out)?
+        lora.forward_into(x.data, batch, mut hidden, mut scratch, mut out)?
         let mse: f32 = 0.0f32
         for i in 0u64..out.len() {
             let d = out[i] - target.data[i]
@@ -247,7 +248,7 @@ priv fn run_demo_lora() needs { std.sys.Stdio, marrow_core.Compute } fails { mar
         if s == 1u64 { loss_start = mse }
         loss_end = mse
         lora.zero_grad()
-        lora.backward(x.data, hidden, dout, batch)?
+        lora.backward_into(x.data, hidden, dout, batch, mut scratch)?
         lora.step(opt, opt.lr, s)?
     }
 
@@ -291,25 +292,29 @@ priv fn bench_resident_gpu_matmul(backend_code: i32, n: u64, iters: u64) needs {
     out_line("    [${n}x${n}] ${dev_name} [RESIDENT VRAM]: ${fmt_fixed2(avg_ms)} ms/op (${fmt_fixed2(gflops)} GFLOP/s)")
 }
 
-priv fn bench_matmul_size(n: u64, iters: u64) needs { std.sys.Stdio, marrow_core.Compute } fails { marrow_core.Error } {
+priv fn bench_matmul_layout(n: u64, iters: u64, trans_a: bool, trans_b: bool, label: str) needs { std.sys.Stdio, marrow_core.Compute } fails { marrow_core.Error } {
     let rng = std.rand.seeded(101u64)
     let a = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, n), 0.0f32, 0.5f32, mut rng)
     let b = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, n), 0.0f32, 0.5f32, mut rng)
     let c = Vec.filled<f32>(n * n, 0.0f32)
 
     // Warmup
-    marrow_core.Compute.matmul(n, n, n, a.data, b.data, mut c, false, false, 0.0f32)?
+    marrow_core.Compute.matmul(n, n, n, a.data, b.data, mut c, trans_a, trans_b, 0.0f32)?
 
     let t0 = std.perf.now_ns()
     for _i in 0u64..iters {
-        marrow_core.Compute.matmul(n, n, n, a.data, b.data, mut c, false, false, 0.0f32)?
+        marrow_core.Compute.matmul(n, n, n, a.data, b.data, mut c, trans_a, trans_b, 0.0f32)?
     }
     let dt_ns = std.perf.now_ns() - t0
     let avg_ms = (dt_ns.to_f64() / iters.to_f64()) / 1_000_000.0
     let flops = 2.0 * n.to_f64() * n.to_f64() * n.to_f64()
-    let gflops = flops / ((dt_ns.to_f64() / iters.to_f64()))
+    let gflops = flops / (dt_ns.to_f64() / iters.to_f64())
     let st = marrow_core.Compute.backend_stats()
-    out_line("    [${n}x${n}] ${st.name}: ${fmt_fixed2(avg_ms)} ms/op (${fmt_fixed2(gflops)} GFLOP/s)")
+    out_line("    [${n}x${n} ${label}] ${st.name}: ${fmt_fixed2(avg_ms)} ms/op (${fmt_fixed2(gflops)} GFLOP/s)")
+}
+
+priv fn bench_matmul_size(n: u64, iters: u64) needs { std.sys.Stdio, marrow_core.Compute } fails { marrow_core.Error } {
+    bench_matmul_layout(n, iters, false, false, "NN")?
 }
 
 priv fn run_bench_memory_and_quant() needs { std.sys.Stdio, marrow_gpu.Sys } fails { marrow_core.Error } {
@@ -345,13 +350,23 @@ priv fn run_bench_memory_and_quant() needs { std.sys.Stdio, marrow_gpu.Sys } fai
     let s4 = marrow_quant.measure_quant_error(w.data, q4w.dequantize().data, q4w.bytes())
 
     let out_q = Vec.filled<f32>(16u64 * 512u64, 0.0f32)
+    let q8_scratch = marrow_quant.Q8ActScratch.new(16u64, 512u64)
+    let q4_scratch = marrow_quant.Q4ActScratch.new(16u64, 512u64)
+    let q_iters: u64 = 20u64
+    // Warmup
+    marrow_quant.q8_matmul_t_into(16u64, 512u64, 512u64, x.data, q8w, mut q8_scratch, mut out_q)?
     let tq8 = std.perf.now_ns()
-    marrow_quant.q8_matmul_t(16u64, 512u64, 512u64, x.data, q8w, mut out_q)?
-    let q8_ms = (std.perf.now_ns() - tq8).to_f64() / 1_000_000.0
+    for _i in 0u64..q_iters {
+        marrow_quant.q8_matmul_t_into(16u64, 512u64, 512u64, x.data, q8w, mut q8_scratch, mut out_q)?
+    }
+    let q8_ms = ((std.perf.now_ns() - tq8).to_f64() / q_iters.to_f64()) / 1_000_000.0
 
+    marrow_quant.q4_matmul_t_into(16u64, 512u64, 512u64, x.data, q4w, mut q4_scratch, mut out_q)?
     let tq4 = std.perf.now_ns()
-    marrow_quant.q4_matmul_t(16u64, 512u64, 512u64, x.data, q4w, mut out_q)?
-    let q4_ms = (std.perf.now_ns() - tq4).to_f64() / 1_000_000.0
+    for _i in 0u64..q_iters {
+        marrow_quant.q4_matmul_t_into(16u64, 512u64, 512u64, x.data, q4w, mut q4_scratch, mut out_q)?
+    }
+    let q4_ms = ((std.perf.now_ns() - tq4).to_f64() / q_iters.to_f64()) / 1_000_000.0
 
     out_line("    FP32 : ${fmt_kib(w.bytes())}  (1.00x baseline)")
     out_line("    F16  : ${fmt_kib(f16w.bytes())}  (${fmt_fixed2(s16.compression_ratio.to_f64())}x smaller, SQNR=${fmt_fixed2(s16.sqnr_db.to_f64())} dB)")
@@ -424,8 +439,18 @@ pub fn main() -> u8 {
                     for s_idx in 0u64..3u64 {
                         let n = sizes[s_idx]
                         let iters: u64 = if n <= 256u64 { 20u64 } else if n <= 512u64 { 15u64 } else { 10u64 }
-                        if n <= 512u64 {
-                            provide { marrow_core.Pure } { bench_matmul_size(n, if n <= 256u64 { 10u64 } else { 5u64 })? }
+                        if n <= 1024u64 {
+                            let p_iters: u64 = if n <= 256u64 { 20u64 } else if n <= 512u64 { 10u64 } else { 5u64 }
+                            provide { marrow_core.Pure } {
+                                bench_matmul_layout(n, p_iters, false, false, "NN")?
+                                bench_matmul_layout(n, p_iters, false, true, "NT")?
+                                bench_matmul_layout(n, p_iters, true, false, "TN")?
+                            }
+                            provide { std.tasks.PoolTasks, marrow_core.ParallelPure } {
+                                bench_matmul_layout(n, p_iters, false, false, "NN")?
+                                bench_matmul_layout(n, p_iters, false, true, "NT")?
+                                bench_matmul_layout(n, p_iters, true, false, "TN")?
+                            }
                         }
                         if marrow_gpu.metal_available() {
                             provide { marrow_gpu.MetalGpu } { bench_matmul_size(n, 5u64)? }
