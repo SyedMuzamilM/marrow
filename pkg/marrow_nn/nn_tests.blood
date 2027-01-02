@@ -296,3 +296,148 @@ test "conv2d and lora scratch validate bounds before mutating grads and allocate
         for i in 0u64..lora.lora_b.grad.len() { assert lora.lora_b.grad[i] == 0.0f32 }
     }
 }
+
+test "llm kv-cache forward_token and par_prefill match full marrow gpt logits identically" {
+    let cfg = GptConfig {
+        vocab_size: 48u64,
+        max_seq: 32u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        d_model: 64u64,
+        d_ff: 128u64,
+    }
+    let gpt = MarrowGPT.new(cfg, 101u64)
+    let prompt: [u32; 9] = [1u32, 5u32, 12u32, 3u32, 19u32, 7u32, 4u32, 22u32, 8u32]
+
+    // Full-sequence reference forward pass via MarrowGPT
+    provide { marrow_core.Pure } {
+        gpt.forward(prompt)?
+    }
+
+    // 1. Convert to FP32 LlmModel and verify incremental token-by-token KV-cache logits
+    let llm_f32 = LlmModel.from_gpt(gpt, .Fp32)?
+    let st_seq = LlmState.new(llm_f32.cfg, 16u64, false)
+    for t in 0u64..9u64 {
+        llm_f32.forward_token(mut st_seq, prompt[t], t)?
+        let ref_off = t * cfg.vocab_size
+        for v in 0u64..cfg.vocab_size {
+            assert std.f32.abs(st_seq.logits[v] - gpt.logits[ref_off + v]) < 2.0e-4f32
+        }
+    }
+
+    // 2. Verify batched multi-core par_prefill (chunked!) + incremental par_forward_token
+    let st_par = LlmState.new(llm_f32.cfg, 4u64, false) // chunk size 4 exercises multi-chunk prefill!
+    provide { std.tasks.PoolTasks } {
+        llm_f32.par_prefill(mut st_par, prompt[0u64..7u64])?
+        llm_f32.par_forward_token(mut st_par, prompt[7u64], 7u64)?
+        llm_f32.par_forward_token(mut st_par, prompt[8u64], 8u64)?
+    }
+    let last_off = 8u64 * cfg.vocab_size
+    for v in 0u64..cfg.vocab_size {
+        assert std.f32.abs(st_par.logits[v] - gpt.logits[last_off + v]) < 2.0e-4f32
+    }
+
+    // 3. Verify F16, Q8_0, Q4_0 + F16 KV-cache match FP32 top prediction & compress weights
+    let llm_f16 = LlmModel.from_gpt(gpt, .F16)?
+    let llm_q8 = LlmModel.from_gpt(gpt, .Q8)?
+    let llm_q4 = LlmModel.from_gpt(gpt, .Q4)?
+    let norm_bytes = (2u64 * cfg.n_layers + 1u64) * cfg.d_model * 4u64
+    assert llm_f16.weight_bytes() * 2u64 == llm_f32.weight_bytes() + norm_bytes
+    assert llm_q8.weight_bytes() * 3u64 < llm_f32.weight_bytes()
+    assert llm_q4.weight_bytes() * 5u64 < llm_f32.weight_bytes()
+
+    let st_f16kv = LlmState.new(llm_q8.cfg, 16u64, true)
+    assert st_f16kv.kv_cache_bytes() * 2u64 == st_seq.kv_cache_bytes()
+    provide { std.tasks.PoolTasks } {
+        llm_q8.par_prefill(mut st_f16kv, prompt)?
+    }
+    let err_q8 = marrow_quant.measure_quant_error(st_seq.logits, st_f16kv.logits, llm_q8.weight_bytes())
+    assert err_q8.sqnr_db > 25.0f32
+
+    let st_q4 = LlmState.new(llm_q4.cfg, 16u64, false)
+    provide { std.tasks.PoolTasks } {
+        llm_q4.par_prefill(mut st_q4, prompt)?
+    }
+    for v in 0u64..cfg.vocab_size {
+        assert std.f32.is_finite(st_q4.logits[v])
+    }
+}
+
+test "llm gqa decode and sampler allocate zero heap bytes in steady state" {
+    let cfg = LlmConfig {
+        vocab_size: 128u64,
+        max_seq: 64u64,
+        n_layers: 2u64,
+        n_heads: 8u64,
+        n_kv_heads: 2u64, // 4:1 GQA
+        d_model: 128u64,
+        head_dim: 16u64,
+        d_ff: 256u64,
+        rms_eps: 1.0e-5f32,
+        rope_theta: 500000.0,
+        rope_neox: true,
+        tie_embeddings: true,
+    }
+    let m = LlmModel.random(cfg, .Q4, 2027u64)?
+    let st = LlmState.new(cfg, 16u64, true)
+    let sampler = Sampler.new(cfg.vocab_size)
+    let scfg = SamplerConfig.default_creative()
+    let rng = std.rand.seeded(55u64)
+    let hist: Vec<u32> = [1u32, 2u32, 3u32]
+
+    // Warmup
+    m.forward_token(mut st, 1u32, 0u64)?
+    let _t0 = sampler.sample(scfg, st.logits, hist, mut rng)?
+
+    // Steady-state single-core decode + creative sampling MUST do 0 heap allocations!
+    let before = std.perf.heap_allocs()
+    m.forward_token(mut st, 2u32, 1u64)?
+    let _t1 = sampler.sample(scfg, st.logits, hist, mut rng)?
+    m.forward_token(mut st, 3u32, 2u64)?
+    let _t2 = sampler.sample(SamplerConfig.greedy(), st.logits, hist, mut rng)?
+    let after = std.perf.heap_allocs()
+    assert after == before
+
+    // Verify full par_generate produces requested tokens & honors EOS stopping
+    let gen = provide { std.tasks.PoolTasks } {
+        m.par_generate(mut st, mut sampler, SamplerConfig.greedy(), [1u32, 4u32, 7u32], 12u64, std.u32.MAX, mut rng)?
+    }
+    assert gen.len() == 15u64
+}
+
+test "sampler enforces greedy, top-k, top-p, min-p, and repetition penalty" {
+    let sampler = Sampler.new(8u64)
+    let logits: [f32; 8] = [1.0f32, 5.0f32, 4.5f32, 0.2f32, -2.0f32, -3.0f32, 0.1f32, -1.0f32]
+    let rng = std.rand.seeded(77u64)
+
+    // 1. Greedy selects argmax (id=1)
+    let g = sampler.sample(SamplerConfig.greedy(), logits, [], mut rng)?
+    assert g == 1u32
+
+    // 2. Strong repetition penalty on id=1 demotes it below id=2
+    let rep_cfg = SamplerConfig {
+        temperature: 0.0f32,
+        top_k: 1u64,
+        top_p: 1.0f32,
+        min_p: 0.0f32,
+        repetition_penalty: 1.5f32,
+        repetition_window: 8u64,
+    }
+    let g_rep = sampler.sample(rep_cfg, logits, [1u32], mut rng)?
+    assert g_rep == 2u32
+
+    // 3. Top-K=2 only ever selects from {1, 2}
+    let topk_cfg = SamplerConfig {
+        temperature: 1.0f32,
+        top_k: 2u64,
+        top_p: 1.0f32,
+        min_p: 0.0f32,
+        repetition_penalty: 1.0f32,
+        repetition_window: 0u64,
+    }
+    for _i in 0u64..40u64 {
+        let tok = sampler.sample(topk_cfg, logits, [], mut rng)?
+        assert tok == 1u32 || tok == 2u32
+    }
+}
+

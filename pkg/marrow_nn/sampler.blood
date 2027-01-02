@@ -1,0 +1,284 @@
+/// Zero-allocation LLM token sampler supporting greedy, temperature, repetition penalty,
+/// top-k, min-p, and top-p (nucleus) sampling (`caps: []`).
+namespace marrow_nn
+
+/// Sampling hyperparameters for autoregressive LLM generation.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct SamplerConfig {
+    pub temperature: f32
+    pub top_k: u64
+    pub top_p: f32
+    pub min_p: f32
+    pub repetition_penalty: f32
+    pub repetition_window: u64
+}
+
+pub fn SamplerConfig.greedy() -> SamplerConfig {
+    SamplerConfig {
+        temperature: 0.0f32,
+        top_k: 1u64,
+        top_p: 1.0f32,
+        min_p: 0.0f32,
+        repetition_penalty: 1.0f32,
+        repetition_window: 0u64,
+    }
+}
+
+pub fn SamplerConfig.default_creative() -> SamplerConfig {
+    SamplerConfig {
+        temperature: 0.7f32,
+        top_k: 40u64,
+        top_p: 0.9f32,
+        min_p: 0.05f32,
+        repetition_penalty: 1.1f32,
+        repetition_window: 64u64,
+    }
+}
+
+/// Reusable pre-allocated sampler workspace (zero heap allocations per sampled token).
+pub struct Sampler {
+    pub vocab_size: u64
+    pub work_logits: Vec<f32>
+    pub cand_ids: Vec<u32>
+    pub cand_vals: Vec<f32>
+}
+
+pub fn Sampler.new(vocab_size: u64) -> Sampler {
+    Sampler {
+        vocab_size: vocab_size,
+        work_logits: Vec.filled<f32>(vocab_size, 0.0f32),
+        cand_ids: Vec.filled<u32>(vocab_size, 0u32),
+        cand_vals: Vec.filled<f32>(vocab_size, 0.0f32),
+    }
+}
+
+/// In-place descending heapsort on parallel arrays `(vals[0..n], ids[0..n])` — zero allocs, O(n log n) worst case.
+@overflow(wrap)
+priv fn sort_desc_pairs(mut vals: [f32], mut ids: [u32], n: u64) {
+    if n <= 1u64 { return }
+    // Build min-heap (smallest at root so extracting to end yields descending order!)
+    let start = n / 2u64
+    let i = start
+    while i > 0u64 {
+        i -= 1u64
+        let root = i
+        while root * 2u64 + 1u64 < n {
+            let left = root * 2u64 + 1u64
+            let smallest = if vals[left] < vals[root] { left } else { root }
+            let right = left + 1u64
+            if right < n && vals[right] < vals[smallest] {
+                smallest = right
+            }
+            if smallest == root { break }
+            let tv = vals[root]; vals[root] = vals[smallest]; vals[smallest] = tv
+            let ti = ids[root]; ids[root] = ids[smallest]; ids[smallest] = ti
+            root = smallest
+        }
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tv = vals[0u64]; vals[0u64] = vals[end]; vals[end] = tv
+        let ti = ids[0u64]; ids[0u64] = ids[end]; ids[end] = ti
+        let root: u64 = 0u64
+        while root * 2u64 + 1u64 < end {
+            let left = root * 2u64 + 1u64
+            let smallest = if vals[left] < vals[root] { left } else { root }
+            let right = left + 1u64
+            if right < end && vals[right] < vals[smallest] {
+                smallest = right
+            }
+            if smallest == root { break }
+            let tv2 = vals[root]; vals[root] = vals[smallest]; vals[smallest] = tv2
+            let ti2 = ids[root]; ids[root] = ids[smallest]; ids[smallest] = ti2
+            root = smallest
+        }
+    }
+}
+
+/// Maintain a min-heap of size `k` over `(vals[0..k], ids[0..k])` when replacing root `0`.
+@inline
+@overflow(wrap)
+priv fn sift_down_min(mut vals: [f32], mut ids: [u32], k: u64) {
+    let root: u64 = 0u64
+    while root * 2u64 + 1u64 < k {
+        let left = root * 2u64 + 1u64
+        let smallest = if vals[left] < vals[root] { left } else { root }
+        let right = left + 1u64
+        if right < k && vals[right] < vals[smallest] {
+            smallest = right
+        }
+        if smallest == root { break }
+        let tv = vals[root]; vals[root] = vals[smallest]; vals[smallest] = tv
+        let ti = ids[root]; ids[root] = ids[smallest]; ids[smallest] = ti
+        root = smallest
+    }
+}
+
+/// Sample the next token ID from `logits[0..vocab_size]` with zero heap allocations.
+pub fn Sampler.sample(
+    mut s: Sampler,
+    cfg: SamplerConfig,
+    logits: [f32],
+    recent_tokens: [u32],
+    mut rng: std.rand.Rng,
+) -> u32 fails { marrow_core.Error } {
+    let v = s.vocab_size
+    if v == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "sampler vocab_size must be > 0" }
+    }
+    if logits.len() < v {
+        fail marrow_core.Error.BufferTooSmall { expected: v, actual: logits.len() }
+    }
+
+    // Fast path: greedy without repetition penalty touches logits directly in one pass!
+    let has_rep = cfg.repetition_penalty > 1.0001f32 && cfg.repetition_window > 0u64 && recent_tokens.len() > 0u64
+    if !has_rep && (cfg.temperature <= 0.0f32 || cfg.top_k == 1u64) {
+        let best_i: u64 = 0u64
+        let best_v = logits[0u64]
+        for i in 1u64..v {
+            if logits[i] > best_v {
+                best_v = logits[i]
+                best_i = i
+            }
+        }
+        return best_i.to_u32()
+    }
+
+    // Copy logits into scratch and apply repetition penalty (HuggingFace / llama.cpp convention)
+    for i in 0u64..v { s.work_logits[i] = logits[i] }
+    if has_rep {
+        let win = cfg.repetition_window
+        let start = if recent_tokens.len() > win { recent_tokens.len() - win } else { 0u64 }
+        let pen = cfg.repetition_penalty
+        let inv_pen = 1.0f32 / pen
+        for idx in start..recent_tokens.len() {
+            let tid = recent_tokens[idx].to_u64()
+            if tid < v {
+                let lv = s.work_logits[tid]
+                s.work_logits[tid] = if lv > 0.0f32 { lv * inv_pen } else { lv * pen }
+            }
+        }
+    }
+
+    // Greedy after repetition penalty
+    if cfg.temperature <= 0.0f32 || cfg.top_k == 1u64 {
+        let best_i: u64 = 0u64
+        let best_v = s.work_logits[0u64]
+        for i in 1u64..v {
+            if s.work_logits[i] > best_v {
+                best_v = s.work_logits[i]
+                best_i = i
+            }
+        }
+        return best_i.to_u32()
+    }
+
+    // Collect candidates: use O(V log K) min-heap when top_k is active & smaller than vocab
+    let count: u64 = 0u64
+    let inv_t = 1.0f32 / cfg.temperature
+    if cfg.top_k > 0u64 && cfg.top_k < v {
+        let k = cfg.top_k
+        for i in 0u64..k {
+            s.cand_ids[i] = i.to_u32()
+            s.cand_vals[i] = s.work_logits[i] * inv_t
+        }
+        // Heapify first k elements as min-heap
+        let hi = k / 2u64
+        while hi > 0u64 {
+            hi -= 1u64
+            let root = hi
+            while root * 2u64 + 1u64 < k {
+                let left = root * 2u64 + 1u64
+                let sm = if s.cand_vals[left] < s.cand_vals[root] { left } else { root }
+                let right = left + 1u64
+                if right < k && s.cand_vals[right] < s.cand_vals[sm] { sm = right }
+                if sm == root { break }
+                let tv = s.cand_vals[root]; s.cand_vals[root] = s.cand_vals[sm]; s.cand_vals[sm] = tv
+                let ti = s.cand_ids[root]; s.cand_ids[root] = s.cand_ids[sm]; s.cand_ids[sm] = ti
+                root = sm
+            }
+        }
+        for i in k..v {
+            let lv = s.work_logits[i] * inv_t
+            if lv > s.cand_vals[0u64] {
+                s.cand_vals[0u64] = lv
+                s.cand_ids[0u64] = i.to_u32()
+                sift_down_min(mut s.cand_vals, mut s.cand_ids, k)
+            }
+        }
+        count = k
+        sort_desc_pairs(mut s.cand_vals, mut s.cand_ids, count)
+    } else {
+        // Find max logit first, then prune negligible tail (< max - 18.0 -> exp < 1.5e-8)
+        let max_l = s.work_logits[0u64] * inv_t
+        for i in 1u64..v {
+            let lv = s.work_logits[i] * inv_t
+            if lv > max_l { max_l = lv }
+        }
+        let min_l = max_l - 18.0f32
+        for i in 0u64..v {
+            let lv = s.work_logits[i] * inv_t
+            if lv >= min_l {
+                s.cand_ids[count] = i.to_u32()
+                s.cand_vals[count] = lv
+                count += 1u64
+            }
+        }
+        if count == 0u64 {
+            return 0u32
+        }
+        sort_desc_pairs(mut s.cand_vals, mut s.cand_ids, count)
+    }
+
+    // Softmax over descending candidates (s.cand_vals[0] is max!)
+    let max_v = s.cand_vals[0u64]
+    let sum_exp: f32 = 0.0f32
+    for i in 0u64..count {
+        let e = std.f32.exp(s.cand_vals[i] - max_v)
+        s.cand_vals[i] = e
+        sum_exp = sum_exp + e
+    }
+    if sum_exp <= 0.0f32 {
+        return s.cand_ids[0u64]
+    }
+    let inv_sum = 1.0f32 / sum_exp
+    for i in 0u64..count {
+        s.cand_vals[i] = s.cand_vals[i] * inv_sum
+    }
+
+    // Apply min_p cutoff (relative to top token probability cand_vals[0])
+    let keep = count
+    if cfg.min_p > 0.0f32 && cfg.min_p < 1.0f32 {
+        let p_thresh = s.cand_vals[0u64] * cfg.min_p
+        keep = 1u64
+        while keep < count && s.cand_vals[keep] >= p_thresh {
+            keep += 1u64
+        }
+    }
+
+    // Apply top_p (nucleus) cutoff on descending probabilities
+    if cfg.top_p > 0.0f32 && cfg.top_p < 1.0f32 && keep > 1u64 {
+        let cum: f32 = 0.0f32
+        let cut: u64 = 0u64
+        while cut < keep {
+            cum = cum + s.cand_vals[cut]
+            cut += 1u64
+            if cum >= cfg.top_p { break }
+        }
+        if cut < keep { keep = cut }
+    }
+
+    // Renormalize kept probabilities and draw sample
+    let kept_sum: f32 = 0.0f32
+    for i in 0u64..keep { kept_sum = kept_sum + s.cand_vals[i] }
+    let r = rng.unit_f32() * kept_sum
+    let cdf: f32 = 0.0f32
+    for i in 0u64..keep {
+        cdf = cdf + s.cand_vals[i]
+        if cdf >= r {
+            return s.cand_ids[i]
+        }
+    }
+    s.cand_ids[keep - 1u64]
+}
