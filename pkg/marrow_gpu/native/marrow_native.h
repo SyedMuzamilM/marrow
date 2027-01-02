@@ -145,6 +145,19 @@ int32_t marrow_native_gpu_q4_gemv(
     const float *x, const float *scales, const uint8_t *packed,
     float *out);
 
+// OCP MXFP4 GEMV (E2M1 nibbles + 1-byte E8M0 shared exponent per 32 weights, k % 32 == 0)
+int32_t marrow_native_gpu_mxfp4_gemv(
+    int32_t backend,
+    uint64_t n, uint64_t k,
+    const float *x, const uint8_t *scales_e8m0, const uint8_t *packed,
+    float *out);
+
+int32_t marrow_native_gpu_mxfp4_gemv_resident(
+    int32_t backend,
+    uint64_t n, uint64_t k,
+    const float *x, uint64_t h_scales_e8m0, uint64_t h_packed,
+    float *out);
+
 // Fused SwiGLU in-place: gate[i] = silu(gate[i]) * up[i]
 int32_t marrow_native_gpu_swiglu_inplace(
     int32_t backend,

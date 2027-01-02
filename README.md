@@ -11,13 +11,14 @@
 >
 > **Documentation:** See [`docs/`](docs/README.md) — [Installation](docs/getting-started/installation.md) · [Quickstart](docs/getting-started/quickstart.md) · [Architecture](docs/architecture/overview.md) · [Memory Planner](docs/architecture/memory-planner.md) · [GPU Backends](docs/backends/gpu-and-hardware.md) · [Quantization & QLoRA](docs/guides/quantization-and-lora.md) · [Examples](docs/guides/examples.md) · [Benchmarks](docs/benchmarks/results.md).
 
-A low-memory, GPU-accelerated machine learning & deep learning framework built **from scratch in Blood `0.0.30`** — featuring a static operator-fusion & liveness arena memory planner, modern Transformer architecture (Pre-RMSNorm, RoPE, Causal FlashAttention-2, SwiGLU), F16/Q8_0/Q4_0 quantization, QLoRA fine-tuning, Lion & AdamW optimizers, and cross-platform **Apple Metal GPU**, **NVIDIA CUDA**, **Apple Accelerate AMX**, and **Pure-Blood SIMD** backends.
+A low-memory, GPU-accelerated machine learning & deep learning framework built **from scratch in Blood `0.0.30`** — featuring a static operator-fusion & liveness arena memory planner, **MoE heterogeneous CPU-GPU scheduling**, modern Transformer & frontier open-weight inference (**Pre-RMSNorm, RoPE, QK-Norm, GQA, Multi-Head Latent Attention (MLA) with Matrix Absorption, Paged 2-bit TurboQuant KV + Radix Prefix Cache, Sparse MoE, Multi-Token Prediction (MTP) & N-gram speculative decoding**), zero-copy `mmap` **GGUF v2/v3 & 64/128-byte aligned Safetensors**, **OCP MXFP4 + SpinQuant/QuaRot Hadamard rotation + BitNet b1.58 multiply-free TL1 LUT + Q8_0/Q4_0/K-quant** quantization, QLoRA fine-tuning, **APOLLO-Mini, SCALE, Lion & AdamW** optimizers with **$O(1)$ layer-wise in-place backward**, and cross-platform **Apple Metal GPU**, **NVIDIA CUDA**, **Apple Accelerate AMX**, and **Pure-Blood SIMD** backends.
 
-- **Single self-contained binary:** `604 KiB` release binary (vs ~1.5 GiB PyTorch + LibTorch install — **~2,500× smaller**)
-- **9–15 MiB Peak Process RSS** during MLP & Transformer training (vs ~350–600 MiB baseline for `python3 -c "import torch"`)
+- **Compact self-contained native binary:** `~604 KiB`–`2.1 MiB` full-featured release binary including native HTTP/SSE server, GGUF + Safetensors loaders, MLA/MoE/MTP, tabular/ModSet & runtime-JIT Metal/CUDA shaders (vs ~1.5 GiB PyTorch + LibTorch install — **~750×–2,500× smaller**)
+- **8.5–15 MiB Peak Process RSS** during MLP & Transformer training (vs ~350–600 MiB baseline for `python3 -c "import torch"`)
 - **67%–83% less training activation memory & 95%–97.5% less inference activation memory** via SoA graph operator fusion (`@derive(std.SoA)`) + liveness-driven static arena buffer aliasing + selective activation checkpointing
-- **50% less optimizer memory** via fused in-place **Lion** (single momentum buffer; `Param.v` is lazily allocated only for AdamW)
-- **3.56×–6.40× smaller weights** via native **Q8_0** (ARM64 NEON `std.simd.i8x16.sdot`) and **Q4_0** (nibble-packed) quantization with zero full-matrix FP32 dequantization
+- **98.9%–99.4% less optimizer memory + 75%+ less gradient RAM** via **APOLLO-Mini** (MLSys '25 rank-1 random projection), **SCALE** (ICML '26 column-normalized last-layer momentum — 0 bytes state on hidden layers!), **Lion** (-50%), and **$O(1)$ layer-wise in-place backward** (`--inplace`)
+- **3.56×–15.75× smaller weights** via **Q8_0** (`i8x16.sdot`), **Q4_0** (`u8x32.usdot`), **OCP MXFP4** (4.25 bpw, 7.53× + **SpinQuant/QuaRot** offline Hadamard outlier smoothing), and **BitNet b1.58** multiply-free **TL1 LUT** (15.75× smaller, 1.60 bpw base-3 codec)
+- **85%–97% smaller KV cache** via **Multi-Head Latent Attention (MLA) Matrix Absorption** + **Paged KV Pool with 2-bit Hadamard TurboQuant cold pages & Radix Prefix Reuse**
 - **10.6× less fine-tuning memory** via **QLoRA (`LoraLinear`)**: frozen Q8_0 base + trainable low-rank adapters
 - **Cross-platform Hardware Backends** behind Blood's algebraic effect `service marrow_core.Compute`:
   - **macOS Apple Silicon**: Native **Metal GPU** (tiled shared-memory MSL compute shaders + fused Linear+Bias+Act epilogue + FlashAttention-2 + persistent reusable `MTLResourceStorageModeShared` unified-memory pool) + **Apple Accelerate AMX** (`cblas_sgemm` up to **1.62 TFLOP/s** FP32 on Apple M3!)
@@ -115,8 +116,14 @@ blood build marrow.main -o target/marrow --opt 3
 # Train 3-layer MLP with Lion (50% less optimizer RAM) on Metal / CUDA / Accelerate / Pure
 ./target/marrow train-mlp --backend auto --optim lion --epochs 150
 
-# Train MarrowGPT Transformer, generate text, quantize to Q8_0, and save .mrw checkpoint
-./target/marrow train-gpt --backend accel --optim adamw --steps 250 --save model.mrw
+# Run v0.0.3 architecture benchmarks (MXFP4, SpinQuant, BitNet b1.58, MLA, TurboQ2, MoE, APOLLO-Mini, SCALE, Safetensors)
+./target/marrow bench-v3
+
+# Run LLM inference sweep across FP32, F16, Q8_0, Q4_0, MXFP4, and BitNet b1.58
+./target/marrow bench-llm --size 15m --quant all --kv-q8
+
+# Train MarrowGPT Transformer with SCALE + O(1) layer-wise in-place backward (~8.5 MiB Peak RSS!)
+./target/marrow train-gpt --backend accel --optim scale --inplace --steps 250 --save model.mrw
 
 # Run QLoRA (Q8_0 frozen base + Rank-4 adapters) low-memory fine-tuning demo
 ./target/marrow demo-lora
