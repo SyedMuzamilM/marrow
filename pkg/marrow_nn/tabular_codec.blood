@@ -1,0 +1,629 @@
+/// Pure (`caps: []`, WASM-safe) `MRWT` binary codec for `TabMQuantileNet`,
+/// `ModSetQuantileNet` (FP32), and `QuantizedModSetNet` (hybrid Q8_0 / F16 / FP32)
+/// with FNV-1a 64-bit integrity checksums and strict dimension/length validation.
+namespace marrow_nn
+
+pub const MRWT_MAGIC: [u8; 4] = [77u8, 82u8, 87u8, 84u8] // "MRWT"
+pub const MRWT_VERSION: u32 = 1u32
+pub const MRWT_KIND_TABM: u8 = 1u8
+pub const MRWT_KIND_MODSET: u8 = 2u8
+pub const MRWT_KIND_MODSET_Q8: u8 = 3u8
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum CodecError {
+    BadMagic,
+    Truncated,
+    ChecksumMismatch { expected: u64, got: u64 },
+    InvalidConfig,
+}
+
+@overflow(wrap)
+priv fn mrwt_fnv1a_64(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    for i in 0u64..data.len() {
+        h = (h ^ data[i].to_u64()) * prime
+    }
+    h
+}
+
+priv fn mrwt_push_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn mrwt_push_f32_slice(mut b: std.bytes.Bytes, xs: [f32]) {
+    b.push_u64_le(xs.len())
+    for i in 0u64..xs.len() {
+        b.push_u32_le(std.f32.to_bits(xs[i]))
+    }
+}
+
+priv fn mrwt_push_u16_slice(mut b: std.bytes.Bytes, xs: [u16]) {
+    b.push_u64_le(xs.len())
+    for i in 0u64..xs.len() {
+        b.push_byte((xs[i] & 0xFFu16).to_u8())
+        b.push_byte(((xs[i] >> 8u16) & 0xFFu16).to_u8())
+    }
+}
+
+priv fn mrwt_push_i8_slice(mut b: std.bytes.Bytes, xs: [i8]) {
+    b.push_u64_le(xs.len())
+    for i in 0u64..xs.len() {
+        b.push_byte(xs[i].to_u8())
+    }
+}
+
+priv fn mrwt_push_u64_slice(mut b: std.bytes.Bytes, xs: [u64]) {
+    b.push_u64_le(xs.len())
+    for i in 0u64..xs.len() {
+        b.push_u64_le(xs[i])
+    }
+}
+
+priv fn mrwt_read_u8(data: [u8], limit: u64, mut off: u64) -> u8 fails { CodecError } {
+    if off + 1u64 > limit { fail CodecError.Truncated }
+    let v = data[off]
+    off += 1u64
+    v
+}
+
+priv fn mrwt_read_u32_le(data: [u8], limit: u64, mut off: u64) -> u32 fails { CodecError } {
+    if off + 4u64 > limit { fail CodecError.Truncated }
+    let v: u32 = data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+    off += 4u64
+    v
+}
+
+priv fn mrwt_read_u64_le(data: [u8], limit: u64, mut off: u64) -> u64 fails { CodecError } {
+    if off + 8u64 > limit { fail CodecError.Truncated }
+    let v: u64 = data[off].to_u64()
+        | (data[off + 1u64].to_u64() << 8u64)
+        | (data[off + 2u64].to_u64() << 16u64)
+        | (data[off + 3u64].to_u64() << 24u64)
+        | (data[off + 4u64].to_u64() << 32u64)
+        | (data[off + 5u64].to_u64() << 40u64)
+        | (data[off + 6u64].to_u64() << 48u64)
+        | (data[off + 7u64].to_u64() << 56u64)
+    off += 8u64
+    v
+}
+
+priv fn mrwt_read_f32(data: [u8], limit: u64, mut off: u64) -> f32 fails { CodecError } {
+    std.f32.from_bits(mrwt_read_u32_le(data, limit, mut off)?)
+}
+
+priv fn mrwt_read_f32_vec(data: [u8], limit: u64, mut off: u64) -> Vec<f32> fails { CodecError } {
+    let n = mrwt_read_u64_le(data, limit, mut off)?
+    if n > (limit - off) / 4u64 { fail CodecError.Truncated }
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _i in 0u64..n { out.push(mrwt_read_f32(data, limit, mut off)?) }
+    out
+}
+
+priv fn mrwt_read_f32_vec_exact(data: [u8], limit: u64, mut off: u64, expected_len: u64) -> Vec<f32> fails { CodecError } {
+    let v = mrwt_read_f32_vec(data, limit, mut off)?
+    if v.len() != expected_len { fail CodecError.Truncated }
+    v
+}
+
+priv fn mrwt_read_u16_vec_exact(data: [u8], limit: u64, mut off: u64, expected_len: u64) -> Vec<u16> fails { CodecError } {
+    let n = mrwt_read_u64_le(data, limit, mut off)?
+    if n != expected_len || n > (limit - off) / 2u64 { fail CodecError.Truncated }
+    let out: Vec<u16> = Vec.with_capacity<u16>(n)
+    for _i in 0u64..n {
+        let lo = data[off].to_u16()
+        let hi = data[off + 1u64].to_u16()
+        off += 2u64
+        out.push(lo | (hi << 8u16))
+    }
+    out
+}
+
+priv fn mrwt_read_i8_vec_exact(data: [u8], limit: u64, mut off: u64, expected_len: u64) -> Vec<i8> fails { CodecError } {
+    let n = mrwt_read_u64_le(data, limit, mut off)?
+    if n != expected_len || n > (limit - off) { fail CodecError.Truncated }
+    let out: Vec<i8> = Vec.with_capacity<i8>(n)
+    for _i in 0u64..n {
+        out.push(data[off].to_i8())
+        off += 1u64
+    }
+    out
+}
+
+priv fn mrwt_read_u64_vec(data: [u8], limit: u64, mut off: u64) -> Vec<u64> fails { CodecError } {
+    let n = mrwt_read_u64_le(data, limit, mut off)?
+    if n > (limit - off) / 8u64 { fail CodecError.Truncated }
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _i in 0u64..n { out.push(mrwt_read_u64_le(data, limit, mut off)?) }
+    out
+}
+
+priv fn write_ple_encoder(mut b: std.bytes.Bytes, enc: PleEncoder) {
+    b.push_u64_le(enc.n_features)
+    b.push_u64_le(enc.total_bins)
+    mrwt_push_u64_slice(mut b, enc.bin_offsets)
+    mrwt_push_f32_slice(mut b, enc.edges)
+    mrwt_push_u64_slice(mut b, enc.edge_offsets)
+}
+
+priv fn read_ple_encoder(data: [u8], limit: u64, mut off: u64) -> PleEncoder fails { CodecError } {
+    let n_features = mrwt_read_u64_le(data, limit, mut off)?
+    let total_bins = mrwt_read_u64_le(data, limit, mut off)?
+    let bin_offsets = mrwt_read_u64_vec(data, limit, mut off)?
+    let edges = mrwt_read_f32_vec(data, limit, mut off)?
+    let edge_offsets = mrwt_read_u64_vec(data, limit, mut off)?
+    if bin_offsets.len() != n_features + 1u64 || edge_offsets.len() != n_features + 1u64 {
+        fail CodecError.Truncated
+    }
+    PleEncoder { n_features, bin_offsets: move bin_offsets, edges: move edges, edge_offsets: move edge_offsets, total_bins }
+}
+
+priv fn write_linear(mut b: std.bytes.Bytes, l: Linear) {
+    mrwt_push_f32_slice(mut b, l.w.data)
+    mrwt_push_f32_slice(mut b, l.b.data)
+}
+
+priv fn read_linear(data: [u8], limit: u64, mut off: u64, mut l: Linear) fails { CodecError } {
+    l.w.data = mrwt_read_f32_vec_exact(data, limit, mut off, l.w.data.len())?
+    l.b.data = mrwt_read_f32_vec_exact(data, limit, mut off, l.b.data.len())?
+}
+
+priv fn write_tabm_linear(mut b: std.bytes.Bytes, l: TabMLinear) {
+    write_linear(mut b, l.linear)
+    mrwt_push_f32_slice(mut b, l.r.data)
+    mrwt_push_f32_slice(mut b, l.s.data)
+    mrwt_push_f32_slice(mut b, l.head_b.data)
+}
+
+priv fn read_tabm_linear(data: [u8], limit: u64, mut off: u64, mut l: TabMLinear) fails { CodecError } {
+    read_linear(data, limit, mut off, mut l.linear)?
+    l.r.data = mrwt_read_f32_vec_exact(data, limit, mut off, l.r.data.len())?
+    l.s.data = mrwt_read_f32_vec_exact(data, limit, mut off, l.s.data.len())?
+    l.head_b.data = mrwt_read_f32_vec_exact(data, limit, mut off, l.head_b.data.len())?
+}
+
+priv fn write_cal_and_thresholds(mut b: std.bytes.Bytes, cal: CqrCalibrator, th: ReliabilityThresholds) {
+    mrwt_push_f32(mut b, cal.alpha)
+    mrwt_push_f32(mut b, cal.q_hat)
+    b.push_u64_le(cal.sample_count)
+    b.push_byte(if cal.scaled { 1u8 } else { 0u8 })
+    mrwt_push_f32(mut b, cal.min_spread)
+    mrwt_push_f32(mut b, th.high_max_spread)
+    mrwt_push_f32(mut b, th.moderate_max_spread)
+    mrwt_push_f32(mut b, th.high_max_epistemic)
+    mrwt_push_f32(mut b, th.moderate_max_epistemic)
+}
+
+priv fn read_cal_and_thresholds(data: [u8], limit: u64, mut off: u64) -> (CqrCalibrator, ReliabilityThresholds) fails { CodecError } {
+    let alpha = mrwt_read_f32(data, limit, mut off)?
+    let q_hat = mrwt_read_f32(data, limit, mut off)?
+    let sample_count = mrwt_read_u64_le(data, limit, mut off)?
+    let scaled = mrwt_read_u8(data, limit, mut off)? != 0u8
+    let min_spread = mrwt_read_f32(data, limit, mut off)?
+    let cal = CqrCalibrator { alpha, q_hat, sample_count, scaled, min_spread }
+    let th = ReliabilityThresholds {
+        high_max_spread: mrwt_read_f32(data, limit, mut off)?,
+        moderate_max_spread: mrwt_read_f32(data, limit, mut off)?,
+        high_max_epistemic: mrwt_read_f32(data, limit, mut off)?,
+        moderate_max_epistemic: mrwt_read_f32(data, limit, mut off)?,
+    }
+    (cal, th)
+}
+
+priv fn write_quantile_cfg(mut b: std.bytes.Bytes, q: QuantileConfig) {
+    mrwt_push_f32(mut b, q.tau_lo)
+    mrwt_push_f32(mut b, q.tau_mid)
+    mrwt_push_f32(mut b, q.tau_hi)
+    mrwt_push_f32(mut b, q.smooth_delta)
+    b.push_byte(if q.decouple_mid { 1u8 } else { 0u8 })
+    mrwt_push_f32(mut b, q.mid_weight)
+}
+
+priv fn read_quantile_cfg(data: [u8], limit: u64, mut off: u64) -> QuantileConfig fails { CodecError } {
+    let tau_lo = mrwt_read_f32(data, limit, mut off)?
+    let tau_mid = mrwt_read_f32(data, limit, mut off)?
+    let tau_hi = mrwt_read_f32(data, limit, mut off)?
+    let smooth_delta = mrwt_read_f32(data, limit, mut off)?
+    let decouple_b = mrwt_read_u8(data, limit, mut off)?
+    let mid_weight = mrwt_read_f32(data, limit, mut off)?
+    if !(tau_lo > 0.0f32 && tau_lo < tau_mid && tau_mid < tau_hi && tau_hi < 1.0f32) ||
+       !(smooth_delta >= 0.0f32 && smooth_delta.is_finite()) ||
+       decouple_b > 1u8 ||
+       !(mid_weight > 0.0f32 && mid_weight.is_finite()) {
+        fail CodecError.InvalidConfig
+    }
+    QuantileConfig { tau_lo, tau_mid, tau_hi, smooth_delta, decouple_mid: decouple_b != 0u8, mid_weight }
+}
+
+priv fn write_tabm_body(mut b: std.bytes.Bytes, m: TabMQuantileNet, max_batch_override: u64) {
+    b.push_u64_le(m.cfg.d_in)
+    b.push_u64_le(m.cfg.d_hidden)
+    b.push_u64_le(m.cfg.n_blocks)
+    b.push_u64_le(m.cfg.k_heads)
+    mrwt_push_f32(mut b, m.cfg.dropout_p)
+    b.push_u64_le(if max_batch_override > 0u64 { max_batch_override } else { m.cfg.max_batch })
+    write_quantile_cfg(mut b, m.cfg.q_cfg)
+    b.push_byte(if m.cfg.rademacher_init { 1u8 } else { 0u8 })
+    b.push_byte(if m.has_ple { 1u8 } else { 0u8 })
+    write_ple_encoder(mut b, m.encoder)
+    write_cal_and_thresholds(mut b, m.calibrator, m.thresholds)
+    write_tabm_linear(mut b, m.in_proj)
+    for i in 0u64..m.blocks.len() {
+        mrwt_push_f32_slice(mut b, m.blocks[i].norm.gamma.data)
+        write_tabm_linear(mut b, m.blocks[i].fc)
+    }
+    mrwt_push_f32_slice(mut b, m.final_norm.gamma.data)
+    write_tabm_linear(mut b, m.head)
+}
+
+priv fn read_tabm_body(data: [u8], limit: u64, mut off: u64) -> TabMQuantileNet fails { CodecError } {
+    let d_in = mrwt_read_u64_le(data, limit, mut off)?
+    let d_hidden = mrwt_read_u64_le(data, limit, mut off)?
+    let n_blocks = mrwt_read_u64_le(data, limit, mut off)?
+    let k_heads = mrwt_read_u64_le(data, limit, mut off)?
+    let dropout_p = mrwt_read_f32(data, limit, mut off)?
+    let max_batch = mrwt_read_u64_le(data, limit, mut off)?
+    let q_cfg = read_quantile_cfg(data, limit, mut off)?
+    let rademacher_init = mrwt_read_u8(data, limit, mut off)? != 0u8
+    let cfg = TabMConfig {
+        d_in, d_hidden, n_blocks, k_heads, dropout_p, max_batch,
+        q_cfg,
+        rademacher_init,
+    }
+    if cfg.d_hidden == 0u64 || cfg.k_heads == 0u64 || cfg.max_batch == 0u64 {
+        fail CodecError.InvalidConfig
+    }
+    let has_ple = mrwt_read_u8(data, limit, mut off)? != 0u8
+    let enc = read_ple_encoder(data, limit, mut off)?
+    if !has_ple && cfg.d_in == 0u64 { fail CodecError.InvalidConfig }
+    if has_ple && enc.total_bins == 0u64 { fail CodecError.InvalidConfig }
+    let (cal, th) = read_cal_and_thresholds(data, limit, mut off)?
+    let m = if has_ple { TabMQuantileNet.new_with_ple(cfg, move enc, 0u64) } else { TabMQuantileNet.new(cfg, 0u64) }
+    m.calibrator = cal
+    m.thresholds = th
+    read_tabm_linear(data, limit, mut off, mut m.in_proj)?
+    for i in 0u64..m.blocks.len() {
+        m.blocks[i].norm.gamma.data = mrwt_read_f32_vec_exact(data, limit, mut off, m.blocks[i].norm.gamma.data.len())?
+        read_tabm_linear(data, limit, mut off, mut m.blocks[i].fc)?
+    }
+    m.final_norm.gamma.data = mrwt_read_f32_vec_exact(data, limit, mut off, m.final_norm.gamma.data.len())?
+    read_tabm_linear(data, limit, mut off, mut m.head)?
+    m
+}
+
+priv fn mrwt_verify_header(data: [u8], expected_kind: u8) -> u64 fails { CodecError } {
+    if data.len() < 17u64 { fail CodecError.Truncated }
+    if data[0u64] != MRWT_MAGIC[0u64] || data[1u64] != MRWT_MAGIC[1u64] ||
+       data[2u64] != MRWT_MAGIC[2u64] || data[3u64] != MRWT_MAGIC[3u64] {
+        fail CodecError.BadMagic
+    }
+    let payload_len = data.len() - 8u64
+    let csum_off = payload_len
+    let expected = mrwt_read_u64_le(data, data.len(), mut csum_off)?
+    let got = mrwt_fnv1a_64(data[0u64..payload_len])
+    if expected != got { fail CodecError.ChecksumMismatch { expected, got } }
+    let off: u64 = 4u64
+    let version = mrwt_read_u32_le(data, payload_len, mut off)?
+    if version != MRWT_VERSION { fail CodecError.BadMagic }
+    let kind = mrwt_read_u8(data, payload_len, mut off)?
+    if kind != expected_kind { fail CodecError.BadMagic }
+    payload_len
+}
+
+/// Serializes a `TabMQuantileNet` into `MRWT` binary bytes (`caps: []`).
+pub fn encode_tabm_bytes(m: TabMQuantileNet) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(m.numel() * 4u64 + 512u64)
+    b.push_bytes(MRWT_MAGIC)
+    b.push_u32_le(MRWT_VERSION)
+    b.push_byte(MRWT_KIND_TABM)
+    write_tabm_body(mut b, m, 0u64)
+    b.push_u64_le(mrwt_fnv1a_64(b.view_of()))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Deserializes and strictly verifies a `TabMQuantileNet` from `MRWT` bytes (`caps: []`).
+pub fn decode_tabm_bytes(data: [u8]) -> TabMQuantileNet fails { CodecError } {
+    let payload_len = mrwt_verify_header(data, MRWT_KIND_TABM)?
+    let off: u64 = 9u64
+    let net = read_tabm_body(data, payload_len, mut off)?
+    if off != payload_len { fail CodecError.Truncated }
+    net
+}
+
+priv fn write_modset_cfg(mut b: std.bytes.Bytes, cfg: ModSetConfig) {
+    b.push_u64_le(cfg.n_num_features)
+    b.push_u64_le(cfg.num_ple_bins)
+    b.push_u64_le(cfg.mod_vocab_size)
+    b.push_u64_le(cfg.mod_val_dim)
+    b.push_u64_le(cfg.max_mods)
+    b.push_u64_le(cfg.d_model)
+    b.push_u64_le(cfg.n_heads)
+    b.push_u64_le(cfg.d_ff)
+    b.push_u64_le(cfg.n_attn_layers)
+    b.push_u64_le(cfg.k_ensemble)
+    b.push_u64_le(cfg.n_tabm_blocks)
+    mrwt_push_f32(mut b, cfg.dropout_p)
+    write_quantile_cfg(mut b, cfg.q_cfg)
+    let flags: u8 = (if cfg.use_film { 1u8 } else { 0u8 })
+        | (if cfg.use_cls_skip { 2u8 } else { 0u8 })
+        | (if cfg.rademacher_init { 4u8 } else { 0u8 })
+    b.push_byte(flags)
+}
+
+priv fn read_modset_cfg(data: [u8], limit: u64, mut off: u64) -> ModSetConfig fails { CodecError } {
+    let n_num_features = mrwt_read_u64_le(data, limit, mut off)?
+    let num_ple_bins = mrwt_read_u64_le(data, limit, mut off)?
+    let mod_vocab_size = mrwt_read_u64_le(data, limit, mut off)?
+    let mod_val_dim = mrwt_read_u64_le(data, limit, mut off)?
+    let max_mods = mrwt_read_u64_le(data, limit, mut off)?
+    let d_model = mrwt_read_u64_le(data, limit, mut off)?
+    let n_heads = mrwt_read_u64_le(data, limit, mut off)?
+    let d_ff = mrwt_read_u64_le(data, limit, mut off)?
+    let n_attn_layers = mrwt_read_u64_le(data, limit, mut off)?
+    let k_ensemble = mrwt_read_u64_le(data, limit, mut off)?
+    let n_tabm_blocks = mrwt_read_u64_le(data, limit, mut off)?
+    let dropout_p = mrwt_read_f32(data, limit, mut off)?
+    let q_cfg = read_quantile_cfg(data, limit, mut off)?
+    let flags = mrwt_read_u8(data, limit, mut off)?
+    let cfg = ModSetConfig {
+        n_num_features, num_ple_bins, mod_vocab_size, mod_val_dim, max_mods,
+        d_model, n_heads, d_ff, n_attn_layers, k_ensemble, n_tabm_blocks, dropout_p,
+        q_cfg,
+        use_film: (flags & 1u8) != 0u8,
+        use_cls_skip: (flags & 2u8) != 0u8,
+        rademacher_init: (flags & 4u8) != 0u8,
+    }
+    if cfg.n_num_features == 0u64 || cfg.d_model == 0u64 || cfg.n_heads == 0u64 ||
+       cfg.d_model % cfg.n_heads != 0u64 || cfg.d_ff == 0u64 ||
+       cfg.k_ensemble == 0u64 || cfg.mod_val_dim == 0u64 || cfg.mod_vocab_size == 0u64 {
+        fail CodecError.InvalidConfig
+    }
+    cfg
+}
+
+/// Serializes a `ModSetQuantileNet` into `MRWT` binary bytes (`caps: []`).
+/// Clamps the embedded `tabm_head.max_batch` to `1` so inference loads avoid oversized scratch.
+pub fn encode_modset_bytes(m: ModSetQuantileNet) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(m.numel() * 4u64 + 1024u64)
+    b.push_bytes(MRWT_MAGIC)
+    b.push_u32_le(MRWT_VERSION)
+    b.push_byte(MRWT_KIND_MODSET)
+    write_modset_cfg(mut b, m.cfg)
+    write_ple_encoder(mut b, m.header_emb.encoder)
+    write_linear(mut b, m.header_emb.proj)
+    mrwt_push_f32_slice(mut b, m.mod_emb.weight.data)
+    write_linear(mut b, m.mod_val_proj)
+    if m.cfg.use_film { write_linear(mut b, m.mod_val_scale) }
+    if m.cfg.use_cls_skip { mrwt_push_f32_slice(mut b, m.cls_token.data) }
+    for l in 0u64..m.attn_blocks.len() {
+        let blk = m.attn_blocks[l]
+        mrwt_push_f32_slice(mut b, blk.norm1.gamma.data)
+        mrwt_push_f32_slice(mut b, blk.wq.w.data)
+        mrwt_push_f32_slice(mut b, blk.wk.w.data)
+        mrwt_push_f32_slice(mut b, blk.wv.w.data)
+        mrwt_push_f32_slice(mut b, blk.wo.w.data)
+        mrwt_push_f32_slice(mut b, blk.norm2.gamma.data)
+        mrwt_push_f32_slice(mut b, blk.w_gate.w.data)
+        mrwt_push_f32_slice(mut b, blk.w_up.w.data)
+        mrwt_push_f32_slice(mut b, blk.w_down.w.data)
+    }
+    mrwt_push_f32_slice(mut b, m.cls_norm.gamma.data)
+    write_tabm_body(mut b, m.tabm_head, 1u64)
+    b.push_u64_le(mrwt_fnv1a_64(b.view_of()))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Deserializes and strictly verifies a `ModSetQuantileNet` from `MRWT` bytes (`caps: []`).
+pub fn decode_modset_bytes(data: [u8]) -> ModSetQuantileNet fails { CodecError } {
+    let payload_len = mrwt_verify_header(data, MRWT_KIND_MODSET)?
+    let off: u64 = 9u64
+    let cfg = read_modset_cfg(data, payload_len, mut off)?
+    let header_enc = read_ple_encoder(data, payload_len, mut off)?
+    if header_enc.n_features != cfg.n_num_features || header_enc.total_bins == 0u64 {
+        fail CodecError.InvalidConfig
+    }
+    let m = ModSetQuantileNet.new(cfg, move header_enc, 0u64)
+    read_linear(data, payload_len, mut off, mut m.header_emb.proj)?
+    m.mod_emb.weight.data = mrwt_read_f32_vec_exact(data, payload_len, mut off, m.mod_emb.weight.data.len())?
+    read_linear(data, payload_len, mut off, mut m.mod_val_proj)?
+    if m.cfg.use_film { read_linear(data, payload_len, mut off, mut m.mod_val_scale)? }
+    if m.cfg.use_cls_skip { m.cls_token.data = mrwt_read_f32_vec_exact(data, payload_len, mut off, m.cls_token.data.len())? }
+    for l in 0u64..m.attn_blocks.len() {
+        m.attn_blocks[l].norm1.gamma.data = mrwt_read_f32_vec_exact(data, payload_len, mut off, m.attn_blocks[l].norm1.gamma.data.len())?
+        m.attn_blocks[l].wq.w.data = mrwt_read_f32_vec_exact(data, payload_len, mut off, m.attn_blocks[l].wq.w.data.len())?
+        m.attn_blocks[l].wk.w.data = mrwt_read_f32_vec_exact(data, payload_len, mut off, m.attn_blocks[l].wk.w.data.len())?
+        m.attn_blocks[l].wv.w.data = mrwt_read_f32_vec_exact(data, payload_len, mut off, m.attn_blocks[l].wv.w.data.len())?
+        m.attn_blocks[l].wo.w.data = mrwt_read_f32_vec_exact(data, payload_len, mut off, m.attn_blocks[l].wo.w.data.len())?
+        m.attn_blocks[l].norm2.gamma.data = mrwt_read_f32_vec_exact(data, payload_len, mut off, m.attn_blocks[l].norm2.gamma.data.len())?
+        m.attn_blocks[l].w_gate.w.data = mrwt_read_f32_vec_exact(data, payload_len, mut off, m.attn_blocks[l].w_gate.w.data.len())?
+        m.attn_blocks[l].w_up.w.data = mrwt_read_f32_vec_exact(data, payload_len, mut off, m.attn_blocks[l].w_up.w.data.len())?
+        m.attn_blocks[l].w_down.w.data = mrwt_read_f32_vec_exact(data, payload_len, mut off, m.attn_blocks[l].w_down.w.data.len())?
+    }
+    m.cls_norm.gamma.data = mrwt_read_f32_vec_exact(data, payload_len, mut off, m.cls_norm.gamma.data.len())?
+    let head = read_tabm_body(data, payload_len, mut off)?
+    if head.cfg.d_in != m.cfg.tabm_in_dim() || head.cfg.d_hidden != m.cfg.d_model ||
+       head.cfg.k_heads != m.cfg.k_ensemble || head.cfg.n_blocks != m.cfg.n_tabm_blocks {
+        fail CodecError.InvalidConfig
+    }
+    m.tabm_head = move head
+    if off != payload_len { fail CodecError.Truncated }
+    m
+}
+
+priv fn write_maybe_q8_linear(mut b: std.bytes.Bytes, l: MaybeQ8Linear) {
+    b.push_u64_le(l.in_features)
+    b.push_u64_le(l.out_features)
+    b.push_byte(if l.has_bias { 1u8 } else { 0u8 })
+    b.push_byte(l.storage)
+    match l.storage {
+        STORAGE_Q8 => {
+            mrwt_push_f32_slice(mut b, l.w_q8.scales)
+            mrwt_push_i8_slice(mut b, l.w_q8.quants)
+        },
+        STORAGE_F16 => mrwt_push_u16_slice(mut b, l.w_f16.bits),
+        _ => mrwt_push_f32_slice(mut b, l.w_fp32),
+    }
+    mrwt_push_f32_slice(mut b, l.b)
+}
+
+priv fn read_maybe_q8_linear_checked(
+    data: [u8],
+    limit: u64,
+    mut off: u64,
+    exp_in: u64,
+    exp_out: u64,
+) -> MaybeQ8Linear fails { CodecError } {
+    let in_features = mrwt_read_u64_le(data, limit, mut off)?
+    let out_features = mrwt_read_u64_le(data, limit, mut off)?
+    if in_features != exp_in || out_features != exp_out { fail CodecError.InvalidConfig }
+    let has_bias = mrwt_read_u8(data, limit, mut off)? != 0u8
+    let storage = mrwt_read_u8(data, limit, mut off)?
+    let shape = marrow_core.Shape.d2(out_features, in_features)
+    let n = out_features * in_features
+    let w_q8 = empty_q8_tensor()
+    let w_f16 = empty_f16_tensor()
+    let w_fp32: Vec<f32> = []
+    if storage == STORAGE_Q8 {
+        if in_features % marrow_quant.BLOCK_SIZE != 0u64 { fail CodecError.InvalidConfig }
+        let nb = (n + marrow_quant.BLOCK_SIZE - 1u64) / marrow_quant.BLOCK_SIZE
+        let scales = mrwt_read_f32_vec_exact(data, limit, mut off, nb)?
+        let quants = mrwt_read_i8_vec_exact(data, limit, mut off, nb * marrow_quant.BLOCK_SIZE)?
+        w_q8 = marrow_quant.Q8Tensor { shape, scales: move scales, quants: move quants }
+    } else if storage == STORAGE_F16 {
+        let bits = mrwt_read_u16_vec_exact(data, limit, mut off, n)?
+        w_f16 = marrow_quant.F16Tensor { shape, bits: move bits }
+    } else if storage == STORAGE_FP32 {
+        w_fp32 = mrwt_read_f32_vec_exact(data, limit, mut off, n)?
+    } else {
+        fail CodecError.InvalidConfig
+    }
+    let bias_len = if has_bias { out_features } else { 0u64 }
+    let bias = mrwt_read_f32_vec_exact(data, limit, mut off, bias_len)?
+    MaybeQ8Linear { in_features, out_features, has_bias, storage, w_q8: move w_q8, w_f16: move w_f16, w_fp32: move w_fp32, b: move bias }
+}
+
+priv fn write_q8_tabm_linear(mut b: std.bytes.Bytes, l: Q8TabMLinear) {
+    write_maybe_q8_linear(mut b, l.linear)
+    mrwt_push_f32_slice(mut b, l.r)
+    mrwt_push_f32_slice(mut b, l.s)
+    mrwt_push_f32_slice(mut b, l.head_b)
+}
+
+priv fn read_q8_tabm_linear_checked(
+    data: [u8],
+    limit: u64,
+    mut off: u64,
+    exp_in: u64,
+    exp_out: u64,
+    k_heads: u64,
+) -> Q8TabMLinear fails { CodecError } {
+    let linear = read_maybe_q8_linear_checked(data, limit, mut off, exp_in, exp_out)?
+    let r = mrwt_read_f32_vec_exact(data, limit, mut off, k_heads * linear.in_features)?
+    let s = mrwt_read_f32_vec_exact(data, limit, mut off, k_heads * linear.out_features)?
+    let head_b = mrwt_read_f32_vec_exact(data, limit, mut off, k_heads * linear.out_features)?
+    Q8TabMLinear { linear, r: move r, s: move s, head_b: move head_b, k_heads }
+}
+
+/// Serializes a hybrid Q8_0/F16/FP32 `QuantizedModSetNet` into `MRWT` bytes (`caps: []`).
+pub fn encode_q8_modset_bytes(q: QuantizedModSetNet) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(q.weight_bytes() + 1024u64)
+    b.push_bytes(MRWT_MAGIC)
+    b.push_u32_le(MRWT_VERSION)
+    b.push_byte(MRWT_KIND_MODSET_Q8)
+    write_modset_cfg(mut b, q.cfg)
+    write_ple_encoder(mut b, q.header_enc)
+    write_maybe_q8_linear(mut b, q.header_proj)
+    b.push_byte(if q.mod_emb_is_f16 { 1u8 } else { 0u8 })
+    if q.mod_emb_is_f16 { mrwt_push_u16_slice(mut b, q.mod_emb_f16) } else { mrwt_push_f32_slice(mut b, q.mod_emb_weight) }
+    write_maybe_q8_linear(mut b, q.mod_val_proj)
+    if q.cfg.use_film { write_maybe_q8_linear(mut b, q.mod_val_scale) }
+    if q.cfg.use_cls_skip { mrwt_push_f32_slice(mut b, q.cls_token) }
+    for l in 0u64..q.attn_blocks.len() {
+        let blk = q.attn_blocks[l]
+        mrwt_push_f32_slice(mut b, blk.norm1_gamma)
+        write_maybe_q8_linear(mut b, blk.wq)
+        write_maybe_q8_linear(mut b, blk.wk)
+        write_maybe_q8_linear(mut b, blk.wv)
+        write_maybe_q8_linear(mut b, blk.wo)
+        mrwt_push_f32_slice(mut b, blk.norm2_gamma)
+        write_maybe_q8_linear(mut b, blk.w_gate)
+        write_maybe_q8_linear(mut b, blk.w_up)
+        write_maybe_q8_linear(mut b, blk.w_down)
+    }
+    mrwt_push_f32_slice(mut b, q.cls_norm_gamma)
+    write_cal_and_thresholds(mut b, q.calibrator, q.thresholds)
+    write_q8_tabm_linear(mut b, q.tabm_in)
+    for bi in 0u64..q.tabm_blocks.len() {
+        mrwt_push_f32_slice(mut b, q.tabm_blocks[bi].norm_gamma)
+        write_q8_tabm_linear(mut b, q.tabm_blocks[bi].fc)
+    }
+    mrwt_push_f32_slice(mut b, q.tabm_final_gamma)
+    write_q8_tabm_linear(mut b, q.tabm_head)
+    b.push_u64_le(mrwt_fnv1a_64(b.view_of()))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Deserializes and strictly verifies a hybrid Q8_0/F16/FP32 `QuantizedModSetNet` (`caps: []`).
+pub fn decode_q8_modset_bytes(data: [u8]) -> QuantizedModSetNet fails { CodecError } {
+    let payload_len = mrwt_verify_header(data, MRWT_KIND_MODSET_Q8)?
+    let off: u64 = 9u64
+    let cfg = read_modset_cfg(data, payload_len, mut off)?
+    let header_enc = read_ple_encoder(data, payload_len, mut off)?
+    if header_enc.n_features != cfg.n_num_features || header_enc.total_bins == 0u64 {
+        fail CodecError.InvalidConfig
+    }
+    let d = cfg.d_model
+    let ff = cfg.d_ff
+    let header_proj = read_maybe_q8_linear_checked(data, payload_len, mut off, header_enc.total_bins, d)?
+    let mod_emb_is_f16 = mrwt_read_u8(data, payload_len, mut off)? != 0u8
+    let emb_n = cfg.mod_vocab_size * d
+    let mod_emb_f16: Vec<u16> = if mod_emb_is_f16 { mrwt_read_u16_vec_exact(data, payload_len, mut off, emb_n)? } else { [] }
+    let mod_emb_weight: Vec<f32> = if mod_emb_is_f16 { [] } else { mrwt_read_f32_vec_exact(data, payload_len, mut off, emb_n)? }
+    let mod_val_proj = read_maybe_q8_linear_checked(data, payload_len, mut off, cfg.mod_val_dim, d)?
+    let mod_val_scale = if cfg.use_film {
+        read_maybe_q8_linear_checked(data, payload_len, mut off, cfg.mod_val_dim, d)?
+    } else {
+        MaybeQ8Linear.empty()
+    }
+    let cls_token: Vec<f32> = if cfg.use_cls_skip { mrwt_read_f32_vec_exact(data, payload_len, mut off, d)? } else { [] }
+    let attn_blocks: Vec<Q8BiAttnBlock> = Vec.with_capacity<Q8BiAttnBlock>(cfg.n_attn_layers)
+    for _l in 0u64..cfg.n_attn_layers {
+        let norm1_gamma = mrwt_read_f32_vec_exact(data, payload_len, mut off, d)?
+        let wq = read_maybe_q8_linear_checked(data, payload_len, mut off, d, d)?
+        let wk = read_maybe_q8_linear_checked(data, payload_len, mut off, d, d)?
+        let wv = read_maybe_q8_linear_checked(data, payload_len, mut off, d, d)?
+        let wo = read_maybe_q8_linear_checked(data, payload_len, mut off, d, d)?
+        let norm2_gamma = mrwt_read_f32_vec_exact(data, payload_len, mut off, d)?
+        let w_gate = read_maybe_q8_linear_checked(data, payload_len, mut off, d, ff)?
+        let w_up = read_maybe_q8_linear_checked(data, payload_len, mut off, d, ff)?
+        let w_down = read_maybe_q8_linear_checked(data, payload_len, mut off, ff, d)?
+        attn_blocks.push(Q8BiAttnBlock {
+            d_model: d, n_heads: cfg.n_heads, d_ff: ff,
+            norm1_gamma, norm1_eps: 1.0e-5f32, wq, wk, wv, wo,
+            norm2_gamma, norm2_eps: 1.0e-5f32, w_gate, w_up, w_down,
+        })
+    }
+    let cls_norm_gamma = mrwt_read_f32_vec_exact(data, payload_len, mut off, d)?
+    let (calibrator, thresholds) = read_cal_and_thresholds(data, payload_len, mut off)?
+    let tabm_in = read_q8_tabm_linear_checked(data, payload_len, mut off, cfg.tabm_in_dim(), d, cfg.k_ensemble)?
+    let tabm_blocks: Vec<Q8TabMBlock> = Vec.with_capacity<Q8TabMBlock>(cfg.n_tabm_blocks)
+    for _bi in 0u64..cfg.n_tabm_blocks {
+        let norm_gamma = mrwt_read_f32_vec_exact(data, payload_len, mut off, d)?
+        let fc = read_q8_tabm_linear_checked(data, payload_len, mut off, d, d, cfg.k_ensemble)?
+        tabm_blocks.push(Q8TabMBlock { norm_gamma, norm_eps: 1.0e-5f32, fc })
+    }
+    let tabm_final_gamma = mrwt_read_f32_vec_exact(data, payload_len, mut off, d)?
+    let tabm_head = read_q8_tabm_linear_checked(data, payload_len, mut off, d, 3u64, cfg.k_ensemble)?
+    if off != payload_len { fail CodecError.Truncated }
+    QuantizedModSetNet {
+        cfg, header_enc, header_proj, header_act: .Silu,
+        mod_emb_is_f16, mod_emb_f16: move mod_emb_f16, mod_emb_weight: move mod_emb_weight,
+        mod_val_proj, mod_val_scale, cls_token: move cls_token,
+        attn_blocks: move attn_blocks, cls_norm_gamma, cls_norm_eps: 1.0e-5f32,
+        tabm_in, tabm_blocks: move tabm_blocks, tabm_final_gamma, tabm_final_eps: 1.0e-5f32,
+        tabm_head, calibrator, thresholds,
+    }
+}

@@ -1,0 +1,139 @@
+/// Unit tests for the pure (`caps: []`) unified `MRWT` binary codec:
+/// FP32 + hybrid Q8_0/F16 roundtrips, clamped `max_batch`, trailing bytes,
+/// checksum corruption, and dimension cross-check rejection.
+namespace marrow_nn
+
+priv fn make_codec_test_net() -> ModSetQuantileNet fails { marrow_core.Error } {
+    let data: [f32; 12] = [1.0f32, 0.1f32, 0.2f32, 10.0f32, 0.5f32, 0.4f32, 15.0f32, 0.8f32, 0.6f32, 16.0f32, 1.0f32, 0.9f32]
+    let enc = PleEncoder.fit(data, 4u64, 3u64, 4u64)?
+    let cfg = ModSetConfig {
+        n_num_features: 3u64,
+        num_ple_bins: 4u64,
+        mod_vocab_size: 32u64,
+        mod_val_dim: 6u64,
+        max_mods: 4u64,
+        d_model: 32u64,
+        n_heads: 4u64,
+        d_ff: 64u64,
+        n_attn_layers: 1u64,
+        k_ensemble: 4u64,
+        n_tabm_blocks: 1u64,
+        dropout_p: 0.0f32,
+        q_cfg: QuantileConfig {
+            tau_lo: 0.15f32,
+            tau_mid: 0.5f32,
+            tau_hi: 0.85f32,
+            smooth_delta: 0.07f32,
+            decouple_mid: true,
+            mid_weight: 2.5f32,
+        },
+        use_film: true,
+        use_cls_skip: true,
+        rademacher_init: true,
+    }
+    ModSetQuantileNet.new(cfg, move enc, 314u64)
+}
+
+priv fn resign_mrwt(payload: [u8]) -> Vec<u8> {
+    let out = payload.to_vec()
+    let csum = mrwt_fnv1a_64(out)
+    let tmp = std.bytes.Bytes.with_capacity(8u64)
+    tmp.push_u64_le(csum)
+    let cb = std.bytes.Bytes.into_vec(move tmp)
+    for i in 0u64..8u64 { out.push(cb[i]) }
+    out
+}
+
+test "caps-free mrwt codec roundtrips fp32 and q8/f16 and clamps max_batch" {
+    provide { marrow_core.Pure } {
+        let net = make_codec_test_net()?
+        net.tabm_head.ensure_train_batch(16u64)
+        net.tabm_head.calibrator = CqrCalibrator {
+            alpha: 0.4f32, q_hat: 0.14f32, sample_count: 50u64, scaled: true, min_spread: 0.05f32,
+        }
+        let encoded = encode_modset_bytes(net)
+        let loaded = decode_modset_bytes(encoded)?
+        assert loaded.cfg.n_num_features == net.cfg.n_num_features
+        assert loaded.cfg.mod_vocab_size == net.cfg.mod_vocab_size
+        assert loaded.cfg.mod_val_dim == net.cfg.mod_val_dim
+        assert loaded.cfg.d_model == net.cfg.d_model
+        assert loaded.cfg.use_film == net.cfg.use_film
+        assert loaded.cfg.use_cls_skip == net.cfg.use_cls_skip
+        assert loaded.cfg.rademacher_init == net.cfg.rademacher_init
+        assert loaded.tabm_head.cfg.max_batch == 1u64
+        assert loaded.tabm_head.calibrator.scaled
+        assert loaded.cfg.q_cfg == net.cfg.q_cfg
+        assert loaded.tabm_head.cfg.q_cfg == net.tabm_head.cfg.q_cfg
+
+        let num_x: [f32; 3] = [15.0f32, 0.5f32, 0.6f32]
+        let mod_ids: [u32; 2] = [1u32, 5u32]
+        let mod_vals = Vec.filled<f32>(12u64, 0.35f32)
+        let (p0, _) = net.explain_mods_loo(num_x, mod_ids, mod_vals)?
+        let (p1, _) = loaded.explain_mods_loo(num_x, mod_ids, mod_vals)?
+        assert p0.q_mid == p1.q_mid
+
+        let tabm_bytes = encode_tabm_bytes(net.tabm_head)
+        let tabm_loaded = decode_tabm_bytes(tabm_bytes)?
+        assert tabm_loaded.cfg.q_cfg == net.tabm_head.cfg.q_cfg
+
+        let qnet = QuantizedModSetNet.from_fp32(net)?
+        let qbytes = encode_q8_modset_bytes(qnet)
+        assert qbytes.len() * 2u64 < encoded.len()
+        let qloaded = decode_q8_modset_bytes(qbytes)?
+        assert qloaded.cfg.q_cfg == net.cfg.q_cfg
+        let qsc = Q8ModSetScratch.new(qloaded)
+        let dummy = ModAttribution { mod_index: 0u64, mod_id: 0u32, log_delta: 0.0f32, exp_delta: 1.0f32 }
+        let attrs = Vec.filled<ModAttribution>(2u64, dummy)
+        let qp = qloaded.explain_mods_loo_with_scratch(num_x, mod_ids, mod_vals, mut qsc, mut attrs)?
+        assert std.f32.abs(p0.q_mid - qp.q_mid) < 0.08f32
+    }
+}
+
+test "caps-free mrwt codec rejects trailing bytes and mismatched header dims" {
+    let net = make_codec_test_net()?
+    let encoded = encode_modset_bytes(net)
+
+    // Append 1 trailing byte + recompute checksum -> must fail CodecError.Truncated
+    let extra = encoded[0u64..(encoded.len() - 8u64)].to_vec()
+    extra.push(0xAAu8)
+    let extra_rejected = try {
+        let _ = decode_modset_bytes(resign_mrwt(extra))?
+        false
+    } catch {
+        CodecError.Truncated => true,
+        CodecError.BadMagic => false,
+        CodecError.ChecksumMismatch { .. } => false,
+        CodecError.InvalidConfig => false,
+    }
+    assert extra_rejected
+
+    // Flip n_num_features (offset 9) from 3 -> 4 with valid checksum -> must fail InvalidConfig
+    let bad_dim = encoded[0u64..(encoded.len() - 8u64)].to_vec()
+    bad_dim[9u64] = 4u8
+    let dim_rejected = try {
+        let _ = decode_modset_bytes(resign_mrwt(bad_dim))?
+        false
+    } catch {
+        CodecError.InvalidConfig => true,
+        CodecError.BadMagic => false,
+        CodecError.Truncated => false,
+        CodecError.ChecksumMismatch { .. } => false,
+    }
+    assert dim_rejected
+
+    // Same mismatch check on Q8/F16 checkpoint
+    let qnet = QuantizedModSetNet.from_fp32(net)?
+    let qencoded = encode_q8_modset_bytes(qnet)
+    let qbad_dim = qencoded[0u64..(qencoded.len() - 8u64)].to_vec()
+    qbad_dim[9u64] = 4u8
+    let qdim_rejected = try {
+        let _ = decode_q8_modset_bytes(resign_mrwt(qbad_dim))?
+        false
+    } catch {
+        CodecError.InvalidConfig => true,
+        CodecError.BadMagic => false,
+        CodecError.Truncated => false,
+        CodecError.ChecksumMismatch { .. } => false,
+    }
+    assert qdim_rejected
+}

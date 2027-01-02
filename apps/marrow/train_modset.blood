@@ -1,0 +1,804 @@
+/// Generic CLI trainer & evaluator for `ModSetQuantileNet` (PLE-T + FiLM + dedicated [CLS] skip
+/// + Bidirectional Set Attention + TabM-mini Rademacher + Smooth Decoupled Pinball + EMA + CQR-r
+/// + hybrid Q8_0/F16 export + truly batched LOO attribution).
+namespace marrow
+
+@derive(std.Json)
+priv struct ModSetRow {
+    pub split: u8 = 0u8
+    pub y: f32 = 0.0f32
+    pub weight: f32 = 1.0f32
+    pub group: str = ""
+    pub stratum: str = ""
+    pub label: str = ""
+    pub num: Vec<f32> = []
+    pub mod_ids: Vec<u32> = []
+    pub mod_vals: Vec<f32> = []
+}
+
+@derive(std.Json)
+priv struct ModVocabFile {
+    pub names: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct ModSetPredRow {
+    pub group: str = ""
+    pub stratum: str = ""
+    pub label: str = ""
+    pub actual_y: f64 = 0.0
+    pub pred_lo: f64 = 0.0
+    pub pred_mid: f64 = 0.0
+    pub pred_hi: f64 = 0.0
+    pub q8_mid: f64 = 0.0
+    pub epistemic_std: f64 = 0.0
+    pub reliability: str = ""
+}
+
+priv struct TrainModSetConfig {
+    pub data_path: str
+    pub vocab_path: str
+    pub save_path: str
+    pub save_q8_path: str
+    pub preds_out: str
+    pub eval_exclude_substr: str
+    pub optim_name: str
+    pub epochs: u64
+    pub patience: u64
+    pub batch_size: u64
+    pub d_model: u64
+    pub n_heads: u64
+    pub n_layers: u64
+    pub d_ff: u64
+    pub k_ensemble: u64
+    pub tabm_blocks: u64
+    pub ple_bins: u64
+    pub max_lr: f32
+    pub weight_decay: f32
+    pub dropout_p: f32
+    pub mod_drop_p: f32
+    pub unk_p: f32
+    pub ema_decay: f32
+    pub use_film: bool
+    pub use_cls_skip: bool
+    pub rademacher_init: bool
+    pub smooth_delta: f32
+    pub decouple_mid: bool
+    pub mid_weight: f32
+    pub cqr_scaled: bool
+    pub seed: u64
+}
+
+@derive(Copy)
+priv struct BucketBatch {
+    pub n_mods: u64
+    pub start: u64
+    pub len: u64
+}
+
+@derive(Copy)
+priv struct EvalMetrics {
+    pub n: u64
+    pub log_mae: f64
+    pub mdape_pct: f64
+    pub w15_pct: f64
+    pub w20_pct: f64
+    pub cov_pct: f64
+    pub med_ratio: f64
+}
+
+priv fn parse_train_modset_config(args: [str]) -> TrainModSetConfig {
+    let lr_1e4 = parse_flag_u64(args, "--lr-1e4", 20u64)
+    let wd_1e4 = parse_flag_u64(args, "--wd-1e4", 200u64)
+    let drop_pct = parse_flag_u64(args, "--dropout-pct", 15u64)
+    let mod_drop_pct = parse_flag_u64(args, "--mod-drop-pct", 12u64)
+    let unk_pct = parse_flag_u64(args, "--unk-pct", 4u64)
+    let ema_pct = parse_flag_u64(args, "--ema-pct", 99u64)
+    let smooth_1e3 = parse_flag_u64(args, "--smooth-delta-1e3", 50u64)
+    let mid_w_1e2 = parse_flag_u64(args, "--mid-weight-1e2", 200u64)
+    let cqr_mode = parse_flag_str(args, "--cqr-mode", "scaled")
+    TrainModSetConfig {
+        data_path: parse_flag_str(args, "--data", ""),
+        vocab_path: parse_flag_str(args, "--vocab", ""),
+        save_path: parse_flag_str(args, "--save", ""),
+        save_q8_path: parse_flag_str(args, "--save-q8", ""),
+        preds_out: parse_flag_str(args, "--preds-out", ""),
+        eval_exclude_substr: parse_flag_str(args, "--eval-exclude-substr", ""),
+        optim_name: parse_flag_str(args, "--optim", "adamw"),
+        epochs: parse_flag_u64(args, "--epochs", 100u64),
+        patience: parse_flag_u64(args, "--patience", 25u64),
+        batch_size: parse_flag_u64(args, "--batch", 32u64),
+        d_model: parse_flag_u64(args, "--d-model", 64u64),
+        n_heads: parse_flag_u64(args, "--heads", 4u64),
+        n_layers: parse_flag_u64(args, "--layers", 2u64),
+        d_ff: parse_flag_u64(args, "--d-ff", 128u64),
+        k_ensemble: parse_flag_u64(args, "--k", 16u64),
+        tabm_blocks: parse_flag_u64(args, "--tabm-blocks", 2u64),
+        ple_bins: parse_flag_u64(args, "--ple-bins", 12u64),
+        max_lr: lr_1e4.to_f32() * 0.0001f32,
+        weight_decay: wd_1e4.to_f32() * 0.0001f32,
+        dropout_p: drop_pct.to_f32() * 0.01f32,
+        mod_drop_p: mod_drop_pct.to_f32() * 0.01f32,
+        unk_p: unk_pct.to_f32() * 0.01f32,
+        ema_decay: ema_pct.to_f32() * 0.01f32,
+        use_film: !has_flag(args, "--no-film"),
+        use_cls_skip: !has_flag(args, "--no-cls-skip"),
+        rademacher_init: !has_flag(args, "--no-rademacher"),
+        smooth_delta: smooth_1e3.to_f32() * 0.001f32,
+        decouple_mid: !has_flag(args, "--no-decouple-mid"),
+        mid_weight: mid_w_1e2.to_f32() * 0.01f32,
+        cqr_scaled: cqr_mode != "additive",
+        seed: parse_flag_u64(args, "--seed", 42u64),
+    }
+}
+
+priv fn fmt_fixed4(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = std.f64.round(av * 10000.0).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    let pad = if frac < 10u64 { "000" } else if frac < 100u64 { "00" } else if frac < 1000u64 { "0" } else { "" }
+    let sign = if neg { "-" } else { "" }
+    "${sign}${whole}.${pad}${frac}"
+}
+
+priv fn sort_f64_asc(mut xs: [f64]) {
+    let n = xs.len()
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp = xs[i]
+            let j = i
+            while j >= gap && xs[j - gap] > tmp {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = tmp
+        }
+        gap = gap / 2u64
+    }
+}
+
+priv fn median_f64(vals: [f64]) -> f64 {
+    if vals.len() == 0u64 { return 0.0 }
+    let copy: Vec<f64> = Vec.with_capacity<f64>(vals.len())
+    for i in 0u64..vals.len() { copy.push(vals[i]) }
+    sort_f64_asc(mut copy)
+    let mid = copy.len() / 2u64
+    if copy.len() % 2u64 == 1u64 { copy[mid] } else { 0.5 * (copy[mid - 1u64] + copy[mid]) }
+}
+
+priv fn shuffle_u64(mut xs: [u64], mut rng: std.rand.Rng) {
+    let i = xs.len()
+    while i > 1u64 {
+        let pick = (rng.unit_f32().to_f64() * i.to_f64()).to_u64()
+        let j = if pick >= i { i - 1u64 } else { pick }
+        i -= 1u64
+        let tmp = xs[i]
+        xs[i] = xs[j]
+        xs[j] = tmp
+    }
+}
+
+priv fn shuffle_batches(mut xs: [BucketBatch], mut rng: std.rand.Rng) {
+    let i = xs.len()
+    while i > 1u64 {
+        let pick = (rng.unit_f32().to_f64() * i.to_f64()).to_u64()
+        let j = if pick >= i { i - 1u64 } else { pick }
+        i -= 1u64
+        let tmp = xs[i]
+        xs[i] = xs[j]
+        xs[j] = tmp
+    }
+}
+
+priv fn load_modset_rows(path: str) -> Vec<ModSetRow> needs { std.sys.Fs } fails { marrow_core.Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail marrow_core.Error.InvalidShape { detail: "failed to read dataset: ${path}" },
+    }
+    let rows: Vec<ModSetRow> = []
+    let lines = text.split("\n")
+    for i in 0u64..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() { continue }
+        let row = std.json.decode<ModSetRow>(trimmed) catch {
+            _ => fail marrow_core.Error.InvalidShape { detail: "invalid JSONL row at line ${i + 1u64}" },
+        }
+        rows.push(move row)
+    }
+    if rows.len() == 0u64 { fail marrow_core.Error.InvalidShape { detail: "dataset is empty" } }
+    rows
+}
+
+priv fn load_vocab_meta(path: str) -> ModVocabFile needs { std.sys.Fs } {
+    if path.is_empty() { return ModVocabFile {} }
+    let text_opt = (try std.sys.Fs.read_text(path)).ok()
+    let .Some(text) = text_opt else { return ModVocabFile {} }
+    match try std.json.decode<ModVocabFile>(text) {
+        .Ok(vf) => vf,
+        .Err(_) => ModVocabFile {},
+    }
+}
+
+priv fn infer_dataset_shape(rows: [ModSetRow]) -> (u64, u64, u64, u64) fails { marrow_core.Error } {
+    let n_num = rows[0u64].num.len()
+    let max_mods: u64 = 0u64
+    let vocab_size: u64 = 2u64
+    let val_dim: u64 = 2u64
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if r.num.len() != n_num { fail marrow_core.Error.ShapeMismatch { expected: n_num, got: r.num.len() } }
+        let nm = r.mod_ids.len()
+        if nm > max_mods { max_mods = nm }
+        if nm > 0u64 {
+            let inferred = r.mod_vals.len() / nm
+            if r.mod_vals.len() != nm * inferred {
+                fail marrow_core.Error.ShapeMismatch { expected: nm * val_dim, got: r.mod_vals.len() }
+            }
+            val_dim = inferred
+        }
+        for j in 0u64..nm {
+            let id_u = r.mod_ids[j].to_u64()
+            if id_u + 1u64 > vocab_size { vocab_size = id_u + 1u64 }
+        }
+    }
+    (n_num, max_mods, vocab_size, val_dim)
+}
+
+priv fn compute_metrics(actual_y: [f32], pred_lo: [f32], pred_mid: [f32], pred_hi: [f32]) -> EvalMetrics {
+    let n = actual_y.len()
+    if n == 0u64 {
+        return EvalMetrics { n: 0u64, log_mae: 0.0, mdape_pct: 0.0, w15_pct: 0.0, w20_pct: 0.0, cov_pct: 0.0, med_ratio: 1.0 }
+    }
+    let log_sum: f64 = 0.0
+    let w15: u64 = 0u64
+    let w20: u64 = 0u64
+    let cov: u64 = 0u64
+    let apes: Vec<f64> = Vec.with_capacity<f64>(n)
+    let ratios: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        let ay = actual_y[i].to_f64()
+        let py = pred_mid[i].to_f64()
+        let lo = pred_lo[i].to_f64()
+        let hi = pred_hi[i].to_f64()
+        let diff = py - ay
+        log_sum = log_sum + (if diff < 0.0 { -diff } else { diff })
+        let a_exp = std.f64.exp(ay)
+        let p_exp = std.f64.exp(py)
+        let ape = if a_exp > 0.0 { let d = p_exp - a_exp; (if d < 0.0 { -d } else { d }) / a_exp } else { 0.0 }
+        apes.push(ape * 100.0)
+        let r_exp = if a_exp > 0.0 { p_exp / a_exp } else { 1.0 }
+        if r_exp >= (1.0 / 1.5) && r_exp <= 1.5 { w15 += 1u64 }
+        if r_exp >= 0.5 && r_exp <= 2.0 { w20 += 1u64 }
+        if ay >= lo && ay <= hi { cov += 1u64 }
+        ratios.push(std.f64.exp(hi - lo))
+    }
+    let nf = n.to_f64()
+    EvalMetrics {
+        n: n,
+        log_mae: log_sum / nf,
+        mdape_pct: median_f64(apes),
+        w15_pct: 100.0 * w15.to_f64() / nf,
+        w20_pct: 100.0 * w20.to_f64() / nf,
+        cov_pct: 100.0 * cov.to_f64() / nf,
+        med_ratio: median_f64(ratios),
+    }
+}
+
+priv fn fmt_metrics(label: str, m: EvalMetrics) -> str {
+    "${label}: N=${m.n} log_MAE=${fmt_fixed4(m.log_mae)} MdAPE=${fmt_fixed2(m.mdape_pct)}% <=1.5x:${fmt_fixed2(m.w15_pct)}% <=2x:${fmt_fixed2(m.w20_pct)}% cov:${fmt_fixed2(m.cov_pct)}% q80/q20:${fmt_fixed2(m.med_ratio)}x"
+}
+
+priv fn eval_fp32_split(
+    net: marrow_nn.ModSetQuantileNet,
+    rows: [ModSetRow],
+    indices: [u64],
+    mut scratch: marrow_nn.ModSetEvalScratch,
+) -> (EvalMetrics, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<marrow_nn.QuantilePrediction>) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let n = indices.len()
+    let ay: Vec<f32> = Vec.with_capacity<f32>(n)
+    let lo: Vec<f32> = Vec.with_capacity<f32>(n)
+    let md: Vec<f32> = Vec.with_capacity<f32>(n)
+    let hi: Vec<f32> = Vec.with_capacity<f32>(n)
+    let preds: Vec<marrow_nn.QuantilePrediction> = Vec.with_capacity<marrow_nn.QuantilePrediction>(n)
+    for i in 0u64..n {
+        let r = rows[indices[i]]
+        let p = net.predict_item_with_scratch(r.num, r.mod_ids, r.mod_vals, mut scratch)?
+        ay.push(r.y)
+        lo.push(p.q_lo)
+        md.push(p.q_mid)
+        hi.push(p.q_hi)
+        preds.push(p)
+    }
+    (compute_metrics(ay, lo, md, hi), ay, lo, md, hi, preds)
+}
+
+priv fn stratum_excluded(stratum: str, excl_patterns: [str]) -> bool {
+    if stratum.is_empty() || excl_patterns.len() == 0u64 { return false }
+    for i in 0u64..excl_patterns.len() {
+        let pat = excl_patterns[i]
+        if !pat.is_empty() && stratum.contains(pat) { return true }
+    }
+    false
+}
+
+priv fn print_filtered_subset(
+    rows: [ModSetRow],
+    test_idx: [u64],
+    ay: [f32],
+    lo: [f32],
+    md: [f32],
+    hi: [f32],
+    exclude_csv: str,
+) needs { std.sys.Stdio } {
+    if exclude_csv.trim().is_empty() { return }
+    let raw_parts = exclude_csv.split(",")
+    let pats: Vec<str> = []
+    for i in 0u64..raw_parts.len() {
+        let t = raw_parts[i].trim()
+        if !t.is_empty() { pats.push(t.clone()) }
+    }
+    if pats.len() == 0u64 { return }
+    let uay: Vec<f32> = []
+    let ulo: Vec<f32> = []
+    let umd: Vec<f32> = []
+    let uhi: Vec<f32> = []
+    for i in 0u64..test_idx.len() {
+        let st = rows[test_idx[i]].stratum
+        if !st.is_empty() && !stratum_excluded(st, pats) {
+            uay.push(ay[i])
+            ulo.push(lo[i])
+            umd.push(md[i])
+            uhi.push(hi[i])
+        }
+    }
+    if uay.len() > 0u64 {
+        let um = compute_metrics(uay, ulo, umd, uhi)
+        out_line("  ${fmt_metrics("Filtered(excl)", um)}")
+    }
+}
+
+priv fn print_group_breakdown(
+    rows: [ModSetRow],
+    test_idx: [u64],
+    ay: [f32],
+    lo: [f32],
+    md: [f32],
+    hi: [f32],
+) needs { std.sys.Stdio } {
+    let groups: Vec<str> = []
+    for i in 0u64..test_idx.len() {
+        let g = rows[test_idx[i]].group
+        let found = for j in 0u64..groups.len() {
+            if groups[j] == g { break true }
+        } else {
+            false
+        }
+        if !found { groups.push(g.clone()) }
+    }
+    out_line("")
+    out_line("  --- Test Breakdown by Group ---")
+    for gi in 0u64..groups.len() {
+        let g = groups[gi]
+        let gay: Vec<f32> = []
+        let glo: Vec<f32> = []
+        let gmd: Vec<f32> = []
+        let ghi: Vec<f32> = []
+        for i in 0u64..test_idx.len() {
+            if rows[test_idx[i]].group == g {
+                gay.push(ay[i]); glo.push(lo[i]); gmd.push(md[i]); ghi.push(hi[i])
+            }
+        }
+        out_line("    ${fmt_metrics(g, compute_metrics(gay, glo, gmd, ghi))}")
+    }
+}
+
+priv fn reliability_name(r: marrow_nn.Reliability) -> str {
+    match r { .High => "High", .Moderate => "Moderate", .Low => "Low" }
+}
+
+priv fn print_reliability_breakdown(
+    ay: [f32], lo: [f32], md: [f32], hi: [f32], preds: [marrow_nn.QuantilePrediction],
+) needs { std.sys.Stdio } {
+    out_line("")
+    out_line("  --- Test Breakdown by Reliability ---")
+    let tiers: [marrow_nn.Reliability; 3] = [.High, .Moderate, .Low]
+    for ti in 0u64..3u64 {
+        let tier = tiers[ti]
+        let tay: Vec<f32> = []; let tlo: Vec<f32> = []; let tmd: Vec<f32> = []; let thi: Vec<f32> = []
+        for i in 0u64..preds.len() {
+            if preds[i].reliability == tier {
+                tay.push(ay[i]); tlo.push(lo[i]); tmd.push(md[i]); thi.push(hi[i])
+            }
+        }
+        if tay.len() > 0u64 {
+            out_line("    ${fmt_metrics(reliability_name(tier), compute_metrics(tay, tlo, tmd, thi))}")
+        }
+    }
+}
+
+priv fn write_preds_jsonl(
+    path: str, rows: [ModSetRow], test_idx: [u64],
+    preds: [marrow_nn.QuantilePrediction], q8_mids: [f32],
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if path.is_empty() { return }
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..test_idx.len() {
+        let r = rows[test_idx[i]]
+        let p = preds[i]
+        let out_r = ModSetPredRow {
+            group: r.group.clone(), stratum: r.stratum.clone(), label: r.label.clone(),
+            actual_y: std.f64.exp(r.y.to_f64()),
+            pred_lo: std.f64.exp(p.q_lo.to_f64()),
+            pred_mid: std.f64.exp(p.q_mid.to_f64()),
+            pred_hi: std.f64.exp(p.q_hi.to_f64()),
+            q8_mid: std.f64.exp(q8_mids[i].to_f64()),
+            epistemic_std: p.epistemic_std.to_f64(),
+            reliability: reliability_name(p.reliability),
+        }
+        buf.push_str(std.json.encode(out_r))
+        buf.push_byte('\n')
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf)) catch {
+        std.sys.IoError { .. } => out_line("  warning: failed to write --preds-out ${path}"),
+    }
+    out_line("  wrote preds: ${path}")
+}
+
+priv fn pct_sorted(sorted_xs: [f64], p: f64) -> f32 {
+    if sorted_xs.len() == 0u64 { return 0.0f32 }
+    let idx = std.f64.round(p * (sorted_xs.len() - 1u64).to_f64()).to_u64()
+    let clamped = if idx >= sorted_xs.len() { sorted_xs.len() - 1u64 } else { idx }
+    sorted_xs[clamped].to_f32()
+}
+
+priv fn calibrate_reliability_thresholds(
+    net: marrow_nn.ModSetQuantileNet, rows: [ModSetRow], val_idx: [u64],
+    mut scratch: marrow_nn.ModSetEvalScratch,
+) -> marrow_nn.ReliabilityThresholds needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let spreads: Vec<f64> = Vec.with_capacity<f64>(val_idx.len())
+    let epis: Vec<f64> = Vec.with_capacity<f64>(val_idx.len())
+    for i in 0u64..val_idx.len() {
+        let r = rows[val_idx[i]]
+        let p = net.predict_item_with_scratch(r.num, r.mod_ids, r.mod_vals, mut scratch)?
+        spreads.push(p.aleatoric_spread.to_f64())
+        epis.push(p.epistemic_std.to_f64())
+    }
+    sort_f64_asc(mut spreads)
+    sort_f64_asc(mut epis)
+    marrow_nn.ReliabilityThresholds {
+        high_max_spread: pct_sorted(spreads, 0.30),
+        moderate_max_spread: pct_sorted(spreads, 0.75),
+        high_max_epistemic: pct_sorted(epis, 0.45),
+        moderate_max_epistemic: pct_sorted(epis, 0.85),
+    }
+}
+
+priv fn fit_ple_encoder(
+    rows: [ModSetRow], train_idx: [u64], n_num: u64, ple_bins: u64,
+) -> marrow_nn.PleEncoder fails { marrow_core.Error } {
+    let n_tr = train_idx.len()
+    let tr_x: Vec<f32> = Vec.with_capacity<f32>(n_tr * n_num)
+    let tr_y: Vec<f32> = Vec.with_capacity<f32>(n_tr)
+    for i in 0u64..n_tr {
+        let r = rows[train_idx[i]]
+        for f in 0u64..n_num { tr_x.push(r.num[f]) }
+        tr_y.push(r.y)
+    }
+    try { marrow_nn.PleEncoder.fit_guided(tr_x, tr_y, n_tr, n_num, ple_bins, 20u64)? }
+    catch { _ => marrow_nn.PleEncoder.fit(tr_x, n_tr, n_num, ple_bins)? }
+}
+
+priv fn build_optim_config(tcfg: TrainModSetConfig) -> marrow_nn.OptimConfig {
+    if tcfg.optim_name == "lion" {
+        marrow_nn.OptimConfig.lion(tcfg.max_lr, tcfg.weight_decay)
+    } else {
+        marrow_nn.OptimConfig.adamw(tcfg.max_lr, tcfg.weight_decay)
+    }
+}
+
+priv fn build_epoch_views(
+    rows: [ModSetRow],
+    train_idx: [u64],
+    val_dim: u64,
+    max_mods: u64,
+    mod_drop_p: f32,
+    unk_p: f32,
+    mut rng: std.rand.Rng,
+) -> (Vec<Vec<u32>>, Vec<Vec<f32>>, Vec<Vec<u64>>) {
+    let ep_ids: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(train_idx.len())
+    let ep_vals: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(train_idx.len())
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(max_mods + 1u64)
+    for _b in 0u64..(max_mods + 1u64) { buckets.push([]) }
+
+    for ti in 0u64..train_idx.len() {
+        let r = rows[train_idx[ti]]
+        let nm = r.mod_ids.len()
+        let keep_ids: Vec<u32> = Vec.with_capacity<u32>(nm)
+        let keep_vals: Vec<f32> = Vec.with_capacity<f32>(nm * val_dim)
+        let force_keep: u64 = if nm >= 1u64 {
+            let pk = (rng.unit_f32().to_f64() * nm.to_f64()).to_u64()
+            if pk >= nm { nm - 1u64 } else { pk }
+        } else { 0u64 }
+        for j in 0u64..nm {
+            let drop_it = nm >= 2u64 && j != force_keep && mod_drop_p > 0.0f32 && rng.unit_f32() < mod_drop_p
+            if drop_it { continue }
+            let mid = if unk_p > 0.0f32 && rng.unit_f32() < unk_p { 0u32 } else { r.mod_ids[j] }
+            keep_ids.push(mid)
+            let v_off = j * val_dim
+            for d in 0u64..val_dim { keep_vals.push(r.mod_vals[v_off + d]) }
+        }
+        buckets[keep_ids.len()].push(ti)
+        ep_ids.push(move keep_ids)
+        ep_vals.push(move keep_vals)
+    }
+    (move ep_ids, move ep_vals, move buckets)
+}
+
+priv fn validate_train_modset_config(tcfg: TrainModSetConfig) fails { marrow_core.Error } {
+    if tcfg.data_path.is_empty() {
+        fail marrow_core.Error.InvalidShape { detail: "--data PATH is required for train-modset" }
+    }
+    if tcfg.d_model == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "--d-model must be > 0" }
+    }
+    if tcfg.n_heads == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "--heads must be > 0" }
+    }
+    if tcfg.d_model % tcfg.n_heads != 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "--d-model must be evenly divisible by --heads" }
+    }
+    if tcfg.d_ff == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "--d-ff must be > 0" }
+    }
+    if tcfg.k_ensemble == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "--k must be > 0" }
+    }
+    if tcfg.ple_bins == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "--ple-bins must be > 0" }
+    }
+    if tcfg.batch_size == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "--batch must be > 0" }
+    }
+    if tcfg.dropout_p < 0.0f32 || tcfg.dropout_p >= 1.0f32 {
+        fail marrow_core.Error.InvalidShape { detail: "--dropout-pct must be in [0, 100)" }
+    }
+    if tcfg.mod_drop_p < 0.0f32 || tcfg.mod_drop_p >= 1.0f32 {
+        fail marrow_core.Error.InvalidShape { detail: "--mod-drop-pct must be in [0, 100)" }
+    }
+    if tcfg.unk_p < 0.0f32 || tcfg.unk_p >= 1.0f32 {
+        fail marrow_core.Error.InvalidShape { detail: "--unk-pct must be in [0, 100)" }
+    }
+    if !(tcfg.smooth_delta >= 0.0f32 && tcfg.smooth_delta.is_finite()) {
+        fail marrow_core.Error.InvalidShape { detail: "--smooth-delta-1e3 must be >= 0" }
+    }
+    if !(tcfg.mid_weight > 0.0f32 && tcfg.mid_weight.is_finite()) {
+        fail marrow_core.Error.InvalidShape { detail: "--mid-weight-1e2 must be > 0" }
+    }
+}
+
+priv fn run_train_modset(args: [str]) needs { std.sys.Stdio, std.sys.Fs, marrow_core.Compute } fails { marrow_core.Error } {
+    let tcfg = parse_train_modset_config(args)
+    validate_train_modset_config(tcfg)?
+    let rows = load_modset_rows(tcfg.data_path)?
+    let vocab_meta = load_vocab_meta(tcfg.vocab_path)
+    let (n_num, max_mods, vocab_size, val_dim) = infer_dataset_shape(rows)?
+
+    let train_idx: Vec<u64> = []; let val_idx: Vec<u64> = []; let cal_idx: Vec<u64> = []; let test_idx: Vec<u64> = []
+    for i in 0u64..rows.len() {
+        match rows[i].split {
+            0u8 => train_idx.push(i),
+            1u8 => val_idx.push(i),
+            2u8 => cal_idx.push(i),
+            _ => test_idx.push(i),
+        }
+    }
+    if train_idx.len() == 0u64 || val_idx.len() == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "dataset needs non-empty train (0) and val (1) splits" }
+    }
+
+    out_line("=== Marrow train-modset (PLE-T + FiLM + [CLS]-Skip + TabM-Rademacher + CQR-r) ===")
+    out_line("  data=${tcfg.data_path} vocab_names=${vocab_meta.names.len()} rows=${rows.len()} (train=${train_idx.len()} val=${val_idx.len()} cal=${cal_idx.len()} test=${test_idx.len()})")
+    out_line("  shape: n_num=${n_num} max_mods=${max_mods} vocab=${vocab_size} val_dim=${val_dim} ple_bins=${tcfg.ple_bins}")
+    out_line("  arch: d=${tcfg.d_model} h=${tcfg.n_heads} L=${tcfg.n_layers} ff=${tcfg.d_ff} K=${tcfg.k_ensemble} tb=${tcfg.tabm_blocks} film=${tcfg.use_film} cls_skip=${tcfg.use_cls_skip} rad=${tcfg.rademacher_init}")
+    out_line("  train: opt=${tcfg.optim_name} lr=${fmt_fixed4(tcfg.max_lr.to_f64())} drop=${fmt_fixed2(tcfg.dropout_p.to_f64())} mod_drop=${fmt_fixed2(tcfg.mod_drop_p.to_f64())} ema=${fmt_fixed2(tcfg.ema_decay.to_f64())} smooth=${fmt_fixed4(tcfg.smooth_delta.to_f64())} dec=${tcfg.decouple_mid} cqr_scaled=${tcfg.cqr_scaled}")
+
+    let enc = fit_ple_encoder(rows, train_idx, n_num, tcfg.ple_bins)?
+    let q_cfg = marrow_nn.QuantileConfig {
+        tau_lo: 0.2f32, tau_mid: 0.5f32, tau_hi: 0.8f32,
+        smooth_delta: tcfg.smooth_delta,
+        decouple_mid: tcfg.decouple_mid,
+        mid_weight: tcfg.mid_weight,
+    }
+    let cfg = marrow_nn.ModSetConfig {
+        n_num_features: n_num, num_ple_bins: tcfg.ple_bins,
+        mod_vocab_size: vocab_size, mod_val_dim: val_dim, max_mods: max_mods,
+        d_model: tcfg.d_model, n_heads: tcfg.n_heads, d_ff: tcfg.d_ff,
+        n_attn_layers: tcfg.n_layers, k_ensemble: tcfg.k_ensemble,
+        n_tabm_blocks: tcfg.tabm_blocks, dropout_p: tcfg.dropout_p,
+        q_cfg: q_cfg,
+        use_film: tcfg.use_film,
+        use_cls_skip: tcfg.use_cls_skip,
+        rademacher_init: tcfg.rademacher_init,
+    }
+    let net = marrow_nn.ModSetQuantileNet.new(cfg, move enc, tcfg.seed)
+    let ws = marrow_nn.ModSetBucketWorkspace.new(mut net, tcfg.batch_size)
+    let eval_sc = marrow_nn.ModSetEvalScratch.new(net.cfg, net.header_emb.encoder.total_bins)
+    let ema = marrow_nn.ModSetEma.new(net, tcfg.ema_decay)
+    out_line("  params=${net.numel()} fp32_weights=${fmt_kib(net.numel() * 4u64)}")
+
+    let opt = build_optim_config(tcfg)
+    let rng = std.rand.seeded(tcfg.seed + 1337u64)
+    let est_batches = (train_idx.len() + tcfg.batch_size - 1u64) / tcfg.batch_size + max_mods
+    let total_steps = tcfg.epochs * est_batches
+    let warmup = if total_steps / 15u64 > 5u64 { total_steps / 15u64 } else { 5u64 }
+    let min_lr = tcfg.max_lr * 0.05f32
+    let step: u64 = 0u64
+
+    let best_val_mae: f64 = 1.0e9
+    let best_epoch: u64 = 0u64
+    let best_tag: str = "raw"
+    let best_bytes = marrow_nn.encode_modset_bytes(net)
+    let no_improve: u64 = 0u64
+
+    let b_num: Vec<f32> = Vec.with_capacity<f32>(tcfg.batch_size * n_num)
+    let b_ids: Vec<u32> = Vec.with_capacity<u32>(tcfg.batch_size * max_mods)
+    let b_vals: Vec<f32> = Vec.with_capacity<f32>(tcfg.batch_size * max_mods * val_dim)
+    let b_y: Vec<f32> = Vec.with_capacity<f32>(tcfg.batch_size)
+    let b_w: Vec<f32> = Vec.with_capacity<f32>(tcfg.batch_size)
+
+    let t_train0 = std.perf.now_ns()
+    for ep in 0u64..tcfg.epochs {
+        let (ep_ids, ep_vals, buckets) = build_epoch_views(
+            rows, train_idx, val_dim, max_mods, tcfg.mod_drop_p, tcfg.unk_p, mut rng,
+        )
+        let batches: Vec<BucketBatch> = []
+        for nm in 0u64..(max_mods + 1u64) {
+            let bl = buckets[nm].len()
+            if bl == 0u64 { continue }
+            shuffle_u64(mut buckets[nm], mut rng)
+            let st: u64 = 0u64
+            while st < bl {
+                let take = if st + tcfg.batch_size < bl { tcfg.batch_size } else { bl - st }
+                batches.push(BucketBatch { n_mods: nm, start: st, len: take })
+                st += take
+            }
+        }
+        shuffle_batches(mut batches, mut rng)
+
+        let ep_loss: f64 = 0.0
+        let ep_items: u64 = 0u64
+        for bi in 0u64..batches.len() {
+            let bb = batches[bi]
+            b_num.clear(); b_ids.clear(); b_vals.clear(); b_y.clear(); b_w.clear()
+            for k in 0u64..bb.len {
+                let ti = buckets[bb.n_mods][bb.start + k]
+                let r = rows[train_idx[ti]]
+                for f in 0u64..n_num { b_num.push(r.num[f]) }
+                for j in 0u64..bb.n_mods { b_ids.push(ep_ids[ti][j]) }
+                for j in 0u64..(bb.n_mods * val_dim) { b_vals.push(ep_vals[ti][j]) }
+                b_y.push(r.y)
+                b_w.push(r.weight)
+            }
+            let lr = marrow_nn.cosine_lr(step, warmup, total_steps, tcfg.max_lr, min_lr)
+            net.zero_grad()
+            let loss = net.accum_bucket_grad(bb.len, bb.n_mods, b_num, b_ids, b_vals, b_y, b_w, mut ws, mut rng)?
+            if opt.grad_clip > 0.0f32 {
+                let gnorm = std.f64.sqrt(net.grad_sq_norm()).to_f32()
+                if gnorm > opt.grad_clip { net.scale_grad(opt.grad_clip / (gnorm + 1.0e-6f32)) }
+            }
+            net.step(opt, lr, step + 1u64)?
+            if tcfg.ema_decay > 0.0f32 { ema.update(net) }
+            ep_loss = ep_loss + loss.to_f64() * bb.len.to_f64()
+            ep_items += bb.len
+            step += 1u64
+        }
+
+        let (vm_raw, _, _, _, _, _) = eval_fp32_split(net, rows, val_idx, mut eval_sc)?
+        let chosen_mae = vm_raw.log_mae
+        let chosen_w20 = vm_raw.w20_pct
+        let chosen_tag = "raw"
+        let improved = false
+        if vm_raw.log_mae < best_val_mae {
+            best_val_mae = vm_raw.log_mae
+            best_epoch = ep + 1u64
+            best_tag = "raw"
+            best_bytes = marrow_nn.encode_modset_bytes(net)
+            improved = true
+        }
+        if tcfg.ema_decay > 0.0f32 {
+            ema.swap_with(mut net)
+            let (vm_ema, _, _, _, _, _) = eval_fp32_split(net, rows, val_idx, mut eval_sc)?
+            if vm_ema.log_mae < chosen_mae {
+                chosen_mae = vm_ema.log_mae
+                chosen_w20 = vm_ema.w20_pct
+                chosen_tag = "ema"
+            }
+            if vm_ema.log_mae < best_val_mae {
+                best_val_mae = vm_ema.log_mae
+                best_epoch = ep + 1u64
+                best_tag = "ema"
+                best_bytes = marrow_nn.encode_modset_bytes(net)
+                improved = true
+            }
+            ema.swap_with(mut net)
+        }
+        if improved { no_improve = 0u64 } else { no_improve += 1u64 }
+        if ep == 0u64 || (ep + 1u64) % 10u64 == 0u64 || ep + 1u64 == tcfg.epochs {
+            let tr_loss = ep_loss / ep_items.to_f64()
+            out_line("  ep ${ep + 1u64}/${tcfg.epochs} | loss=${fmt_fixed4(tr_loss)} | val(${chosen_tag})=${fmt_fixed4(chosen_mae)} <=2x:${fmt_fixed2(chosen_w20)}% (best=${fmt_fixed4(best_val_mae)} ${best_tag}@${best_epoch})")
+        }
+        if tcfg.patience > 0u64 && no_improve >= tcfg.patience {
+            out_line("  early stop at ep ${ep + 1u64} (no val improvement for ${tcfg.patience} epochs)")
+            break
+        }
+    }
+    let train_s = (std.perf.now_ns() - t_train0).to_f64() / 1_000_000_000.0
+    out_line("  training finished in ${fmt_fixed2(train_s)}s | best val_log_MAE=${fmt_fixed4(best_val_mae)} (${best_tag}@${best_epoch})")
+
+    let best_net = marrow_nn.decode_modset_bytes(best_bytes) catch {
+        _ => fail marrow_core.Error.InvalidShape { detail: "failed to decode best MRWT checkpoint" },
+    }
+    if cal_idx.len() > 0u64 {
+        let (_, cal_ay, cal_lo, _, cal_hi, _) = eval_fp32_split(best_net, rows, cal_idx, mut eval_sc)?
+        let cqr = if tcfg.cqr_scaled {
+            marrow_nn.CqrCalibrator.fit_scaled(cal_lo, cal_hi, cal_ay, 0.40f32, 0.05f32)?
+        } else {
+            marrow_nn.CqrCalibrator.fit(cal_lo, cal_hi, cal_ay, 0.40f32)?
+        }
+        best_net.tabm_head.calibrator = cqr
+        out_line("  CQR(${if cqr.scaled { "scaled" } else { "additive" }}) calibrated on N=${cal_idx.len()}: q_hat=${fmt_fixed4(cqr.q_hat.to_f64())}")
+    }
+    let th = calibrate_reliability_thresholds(best_net, rows, val_idx, mut eval_sc)?
+    best_net.tabm_head.thresholds = th
+    out_line("  Reliability thresholds (val): spread<=${fmt_fixed4(th.high_max_spread.to_f64())}/${fmt_fixed4(th.moderate_max_spread.to_f64())} epi<=${fmt_fixed4(th.high_max_epistemic.to_f64())}/${fmt_fixed4(th.moderate_max_epistemic.to_f64())}")
+
+    if !tcfg.save_path.is_empty() {
+        let sz = provide { std.sys.SystemFs } {
+            marrow_io.save_modset_checkpoint(tcfg.save_path, best_net) catch {
+                _ => fail marrow_core.Error.InvalidShape { detail: "failed to save checkpoint: ${tcfg.save_path}" },
+            }
+        }
+        out_line("  saved FP32 MRWT: ${tcfg.save_path} (${fmt_kib(sz)})")
+    }
+    let qnet = marrow_nn.QuantizedModSetNet.from_fp32(best_net)?
+    if !tcfg.save_q8_path.is_empty() {
+        let qsz = provide { std.sys.SystemFs } {
+            marrow_io.save_q8_modset_checkpoint(tcfg.save_q8_path, qnet) catch {
+                _ => fail marrow_core.Error.InvalidShape { detail: "failed to save Q8 checkpoint: ${tcfg.save_q8_path}" },
+            }
+        }
+        out_line("  saved Q8/F16 MRWT: ${tcfg.save_q8_path} (${fmt_kib(qsz)})")
+    }
+
+    if test_idx.len() > 0u64 {
+        let t_inf0 = std.perf.now_ns()
+        let (tm_fp32, t_ay, t_lo, t_md, t_hi, t_preds) = eval_fp32_split(best_net, rows, test_idx, mut eval_sc)?
+        let fp32_ms = ((std.perf.now_ns() - t_inf0).to_f64() / test_idx.len().to_f64()) / 1_000_000.0
+
+        let qsc = marrow_nn.Q8ModSetScratch.new(qnet)
+        let dummy = marrow_nn.ModAttribution { mod_index: 0u64, mod_id: 0u32, log_delta: 0.0f32, exp_delta: 1.0f32 }
+        let q_lo: Vec<f32> = Vec.with_capacity<f32>(test_idx.len())
+        let q_md: Vec<f32> = Vec.with_capacity<f32>(test_idx.len())
+        let q_hi: Vec<f32> = Vec.with_capacity<f32>(test_idx.len())
+        let t_q0 = std.perf.now_ns()
+        for i in 0u64..test_idx.len() {
+            let r = rows[test_idx[i]]
+            let attrs = Vec.filled<marrow_nn.ModAttribution>(r.mod_ids.len(), dummy)
+            let qp = qnet.explain_mods_loo_with_scratch(r.num, r.mod_ids, r.mod_vals, mut qsc, mut attrs)?
+            q_lo.push(qp.q_lo); q_md.push(qp.q_mid); q_hi.push(qp.q_hi)
+        }
+        let q8_loo_ms = ((std.perf.now_ns() - t_q0).to_f64() / test_idx.len().to_f64()) / 1_000_000.0
+        let tm_q8 = compute_metrics(t_ay, q_lo, q_md, q_hi)
+
+        out_line("")
+        out_line("=== HELD-OUT TEST RESULTS ===")
+        out_line("  ${fmt_metrics("FP32", tm_fp32)} | predict=${fmt_fixed2(fp32_ms)}ms/item | weights=${fmt_kib(best_net.numel() * 4u64)}")
+        out_line("  ${fmt_metrics("Q8F16", tm_q8)} | batched_LOO=${fmt_fixed2(q8_loo_ms)}ms/item | weights=${fmt_kib(qnet.weight_bytes())}")
+        print_filtered_subset(rows, test_idx, t_ay, t_lo, t_md, t_hi, tcfg.eval_exclude_substr)
+        print_reliability_breakdown(t_ay, t_lo, t_md, t_hi, t_preds)
+        print_group_breakdown(rows, test_idx, t_ay, t_lo, t_md, t_hi)
+        write_preds_jsonl(tcfg.preds_out, rows, test_idx, t_preds, q_md)
+    }
+}
