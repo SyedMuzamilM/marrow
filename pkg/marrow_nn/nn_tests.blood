@@ -649,4 +649,54 @@ test "speculative ngram decode matches standard greedy decode bit-for-bit with z
     }
 }
 
+test "qwen3 qk-norm forward paths match across serial, parallel, prefill, and batch logits" {
+    let cfg = LlmConfig {
+        vocab_size: 64u64,
+        max_seq: 32u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        d_model: 64u64,
+        head_dim: 16u64,
+        d_ff: 128u64,
+        rms_eps: 1.0e-6f32,
+        rope_theta: 1000000.0,
+        rope_neox: true,
+        tie_embeddings: true,
+    }
+    let m = LlmModel.random(cfg, .Q8, 808u64)?
+    for l in 0u64..m.blocks.len() {
+        let qg: Vec<f32> = Vec.with_capacity<f32>(cfg.head_dim)
+        let kg: Vec<f32> = Vec.with_capacity<f32>(cfg.head_dim)
+        for d in 0u64..cfg.head_dim {
+            qg.push(0.75f32 + d.to_f64().to_f32() * 0.05f32)
+            kg.push(1.25f32 - d.to_f64().to_f32() * 0.03f32)
+        }
+        m.blocks[l].has_qk_norm = true
+        m.blocks[l].q_norm_gamma = move qg
+        m.blocks[l].k_norm_gamma = move kg
+    }
+
+    let prompt: Vec<u32> = [2u32, 9u32, 14u32, 21u32, 33u32]
+    let st_ser = LlmState.new_with_kv(cfg, 8u64, .Fp32)
+    let st_pf = LlmState.new_with_kv(cfg, 8u64, .Fp32)
+    let st_bt = LlmState.new_with_kv(cfg, 8u64, .Fp32)
+    let bt_logits = Vec.filled<f32>(prompt.len() * cfg.vocab_size, 0.0f32)
+
+    for i in 0u64..prompt.len() {
+        m.forward_token(mut st_ser, prompt[i], i)?
+    }
+    provide { std.tasks.PoolTasks } {
+        m.par_prefill(mut st_pf, prompt)?
+        m.par_forward_batch_logits(mut st_bt, prompt, mut bt_logits)?
+    }
+
+    let last_off = (prompt.len() - 1u64) * cfg.vocab_size
+    for v in 0u64..cfg.vocab_size {
+        assert std.f32.abs(st_ser.logits[v] - st_pf.logits[v]) < 1.0e-3f32
+        assert std.f32.abs(st_ser.logits[v] - bt_logits[last_off + v]) < 1.0e-3f32
+    }
+}
+
+
 

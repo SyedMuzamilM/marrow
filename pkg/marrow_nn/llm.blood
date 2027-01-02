@@ -148,6 +148,24 @@ pub fn LlmConfig.qwen2_1_5b() -> LlmConfig {
     }
 }
 
+/// Qwen3-1.7B architecture (1.7B params, GQA 16/8, head_dim=128, QK-Norm, NeoX RoPE, 151,936 vocab).
+pub fn LlmConfig.qwen3_1_7b() -> LlmConfig {
+    LlmConfig {
+        vocab_size: 151936u64,
+        max_seq: 2048u64,
+        n_layers: 28u64,
+        n_heads: 16u64,
+        n_kv_heads: 8u64,
+        d_model: 2048u64,
+        head_dim: 128u64,
+        d_ff: 6144u64,
+        rms_eps: 1.0e-6f32,
+        rope_theta: 1000000.0,
+        rope_neox: true,
+        tie_embeddings: true,
+    }
+}
+
 /// Unified weight matrix `[rows, cols]` supporting FP32, F16, Q8_0, and Q4_0 storage.
 pub enum WeightMatrix {
     Fp32 { rows: u64, cols: u64, data: Vec<f32> },
@@ -420,7 +438,7 @@ priv fn par_matmul_weight(
     }
 }
 
-/// One decoder-only Transformer layer for fast inference (supports GQA, optional QKV bias, quantized weights).
+/// One decoder-only Transformer layer for fast inference (supports GQA, optional QKV bias, optional QK-Norm, quantized weights).
 pub struct LlmBlock {
     pub norm1_gamma: Vec<f32>
     pub wq: WeightMatrix
@@ -431,6 +449,9 @@ pub struct LlmBlock {
     pub bq: Vec<f32>
     pub bk: Vec<f32>
     pub bv: Vec<f32>
+    pub has_qk_norm: bool
+    pub q_norm_gamma: Vec<f32>
+    pub k_norm_gamma: Vec<f32>
     pub norm2_gamma: Vec<f32>
     pub w_gate: WeightMatrix
     pub w_up: WeightMatrix
@@ -438,9 +459,33 @@ pub struct LlmBlock {
 }
 
 pub fn LlmBlock.bytes(b: LlmBlock) -> u64 {
-    let mut_b = (b.norm1_gamma.len() + b.norm2_gamma.len() + b.bq.len() + b.bk.len() + b.bv.len()) * 4u64
+    let mut_b = (b.norm1_gamma.len() + b.norm2_gamma.len() + b.bq.len() + b.bk.len() + b.bv.len() + b.q_norm_gamma.len() + b.k_norm_gamma.len()) * 4u64
     mut_b + b.wq.bytes() + b.wk.bytes() + b.wv.bytes() + b.wo.bytes() +
         b.w_gate.bytes() + b.w_up.bytes() + b.w_down.bytes()
+}
+
+/// In-place per-head RMSNorm (Qwen3 / Gemma-2/3 QK-Norm) applied before RoPE with zero heap allocs.
+priv fn apply_qk_norm_heads(
+    mut x: [f32],
+    n_heads: u64,
+    head_dim: u64,
+    eps: f32,
+    gamma: [f32],
+) {
+    if head_dim == 0u64 || gamma.len() < head_dim { return }
+    let inv_hd = 1.0f32 / head_dim.to_f64().to_f32()
+    for h in 0u64..n_heads {
+        let off = h * head_dim
+        let ss: f32 = 0.0f32
+        for d in 0u64..head_dim {
+            let v = x[off + d]
+            ss = std.f32.fma(v, v, ss)
+        }
+        let rstd = 1.0f32 / std.f32.sqrt(ss * inv_hd + eps)
+        for d in 0u64..head_dim {
+            x[off + d] = x[off + d] * rstd * gamma[d]
+        }
+    }
 }
 
 /// Complete autoregressive LLM ready for zero-allocation KV-cache inference.
@@ -492,6 +537,9 @@ pub fn LlmModel.from_gpt(m: MarrowGPT, kind: WeightKind) -> LlmModel fails { mar
             bq: [],
             bk: [],
             bv: [],
+            has_qk_norm: false,
+            q_norm_gamma: [],
+            k_norm_gamma: [],
             norm2_gamma: m.blocks[l].norm2.gamma.data.clone(),
             w_gate: WeightMatrix.from_f32(ff, d, m.blocks[l].w_gate.w.data, kind)?,
             w_up: WeightMatrix.from_f32(ff, d, m.blocks[l].w_up.w.data, kind)?,
@@ -542,6 +590,9 @@ pub fn LlmModel.random(cfg: LlmConfig, kind: WeightKind, seed: u64) -> LlmModel 
             bq: [],
             bk: [],
             bv: [],
+            has_qk_norm: false,
+            q_norm_gamma: [],
+            k_norm_gamma: [],
             norm2_gamma: Vec.filled<f32>(d, 1.0f32),
             w_gate: WeightMatrix.from_f32(ff, d, tg.data, kind)?,
             w_up: WeightMatrix.from_f32(ff, d, tu.data, kind)?,
@@ -794,6 +845,10 @@ pub fn LlmModel.forward_token(
             marrow_core.pure_add_inplace(mut st.v, m.blocks[l].bv, kvd)
         }
 
+        if m.blocks[l].has_qk_norm {
+            apply_qk_norm_heads(mut st.q[0u64..qd], c.n_heads, c.head_dim, c.rms_eps, m.blocks[l].q_norm_gamma)
+            apply_qk_norm_heads(mut st.k[0u64..kvd], c.n_kv_heads, c.head_dim, c.rms_eps, m.blocks[l].k_norm_gamma)
+        }
         st.rope.apply_pos(mut st.q[0u64..qd], c.n_heads, pos, c.rope_neox)?
         st.rope.apply_pos(mut st.k[0u64..kvd], c.n_kv_heads, pos, c.rope_neox)?
         store_kv_pos(mut st, l, pos, st.k, st.v)
@@ -891,6 +946,10 @@ pub fn LlmModel.par_forward_token(
             marrow_core.pure_add_inplace(mut st.v, m.blocks[l].bv, kvd)
         }
 
+        if m.blocks[l].has_qk_norm {
+            apply_qk_norm_heads(mut st.q[0u64..qd], c.n_heads, c.head_dim, c.rms_eps, m.blocks[l].q_norm_gamma)
+            apply_qk_norm_heads(mut st.k[0u64..kvd], c.n_kv_heads, c.head_dim, c.rms_eps, m.blocks[l].k_norm_gamma)
+        }
         st.rope.apply_pos(mut st.q[0u64..qd], c.n_heads, pos, c.rope_neox)?
         st.rope.apply_pos(mut st.k[0u64..kvd], c.n_kv_heads, pos, c.rope_neox)?
         store_kv_pos(mut st, l, pos, st.k, st.v)
@@ -1011,6 +1070,14 @@ pub fn LlmModel.par_prefill(
                 }
             }
 
+            if m.blocks[l].has_qk_norm {
+                for t in 0u64..seq {
+                    let qoff = t * qd
+                    let koff = t * kvd
+                    apply_qk_norm_heads(mut st.q[qoff..(qoff + qd)], c.n_heads, c.head_dim, c.rms_eps, m.blocks[l].q_norm_gamma)
+                    apply_qk_norm_heads(mut st.k[koff..(koff + kvd)], c.n_kv_heads, c.head_dim, c.rms_eps, m.blocks[l].k_norm_gamma)
+                }
+            }
             st.rope.apply_seq(mut st.q, c.n_heads, start_pos, seq, c.rope_neox)?
             st.rope.apply_seq(mut st.k, c.n_kv_heads, start_pos, seq, c.rope_neox)?
 
@@ -1181,6 +1248,14 @@ pub fn LlmModel.par_forward_batch_logits(
             }
         }
 
+        if m.blocks[l].has_qk_norm {
+            for t in 0u64..seq {
+                let qoff = t * qd
+                let koff = t * kvd
+                apply_qk_norm_heads(mut st.q[qoff..(qoff + qd)], c.n_heads, c.head_dim, c.rms_eps, m.blocks[l].q_norm_gamma)
+                apply_qk_norm_heads(mut st.k[koff..(koff + kvd)], c.n_kv_heads, c.head_dim, c.rms_eps, m.blocks[l].k_norm_gamma)
+            }
+        }
         st.rope.apply_seq(mut st.q, c.n_heads, start_pos, seq, c.rope_neox)?
         st.rope.apply_seq(mut st.k, c.n_kv_heads, start_pos, seq, c.rope_neox)?
 

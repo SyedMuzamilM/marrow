@@ -254,4 +254,65 @@ test "parallel multi-core gguf decode matches serial decode on large q4/q8 tenso
     }
 }
 
+test "gguf roundtrips qwen3 qk-norm weights and decodes Q5_K and Q3_K superblocks" {
+    let cfg = marrow_nn.LlmConfig {
+        vocab_size: 32u64,
+        max_seq: 16u64,
+        n_layers: 1u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        d_model: 64u64,
+        head_dim: 16u64,
+        d_ff: 128u64,
+        rms_eps: 1.0e-6f32,
+        rope_theta: 1000000.0,
+        rope_neox: true,
+        tie_embeddings: true,
+    }
+    let m = marrow_nn.LlmModel.random(cfg, .F16, 404u64)?
+    m.blocks[0u64].has_qk_norm = true
+    m.blocks[0u64].q_norm_gamma = Vec.filled<f32>(cfg.head_dim, 1.35f32)
+    m.blocks[0u64].k_norm_gamma = Vec.filled<f32>(cfg.head_dim, 0.85f32)
+
+    let vocab: Vec<str> = Vec.with_capacity<str>(32u64)
+    let scores: Vec<f32> = Vec.with_capacity<f32>(32u64)
+    for i in 0u64..32u64 {
+        vocab.push("t${i}")
+        scores.push(-1.0f32)
+    }
+    let tok = marrow_nn.BpeTokenizer.from_sentencepiece(move vocab, move scores, 1u32, 2u32, 0u32, true, false)
+
+    let bytes = encode_gguf_llm(m, tok)
+    let (loaded, _) = provide { std.tasks.PoolTasks } { par_decode_gguf_llm(bytes)? }
+    assert loaded.blocks[0u64].has_qk_norm
+    assert loaded.blocks[0u64].q_norm_gamma.len() == cfg.head_dim
+    assert std.f32.abs(loaded.blocks[0u64].q_norm_gamma[0u64] - 1.35f32) < 1.0e-6f32
+    assert std.f32.abs(loaded.blocks[0u64].k_norm_gamma[0u64] - 0.85f32) < 1.0e-6f32
+
+    // Verify Q5_K superblock decoder: d=1.0, dmin=0.0, sc[0]=1, qh[0]=1 (high bit set), qs[0]=0x03 => 3+16 = 19.0
+    let q5 = Vec.filled<u8>(176u64, 0u8)
+    let one_f16 = marrow_quant.f32_to_f16_bits(1.0f32)
+    q5[0u64] = (one_f16 & 0xFFu16).to_u8()
+    q5[1u64] = (one_f16 >> 8u16).to_u8()
+    q5[4u64] = 1u8   // sc0 = 1
+    q5[16u64] = 1u8  // qh[0] bit 0 = 1 -> +16 for elem 0
+    q5[48u64] = 3u8  // qs[0] low nibble = 3
+    let out5 = Vec.filled<f32>(256u64, 0.0f32)
+    decode_q5k_superblock_f32(q5, 0u64, mut out5)
+    assert std.f32.abs(out5[0u64] - 19.0f32) < 1.0e-4f32
+
+    // Verify Q3_K superblock decoder: d=1.0, scale[0]=33 (=> 33-32=+1), hmask[0]=1 (=> +0), qs[0]=2 => +2.0
+    let q3 = Vec.filled<u8>(110u64, 0u8)
+    q3[0u64] = 1u8     // hmask[0] bit 0 = 1 -> no -4 offset
+    q3[32u64] = 2u8    // qs[0] low 2 bits = 2
+    q3[96u64] = 1u8    // sc[0] low nibble = 1
+    q3[104u64] = 2u8   // sc[8] low 2 bits = 2 -> (2<<4)|1 = 33 -> 33-32 = +1
+    q3[108u64] = (one_f16 & 0xFFu16).to_u8()
+    q3[109u64] = (one_f16 >> 8u16).to_u8()
+    let out3 = Vec.filled<f32>(256u64, 0.0f32)
+    decode_q3k_superblock_f32(q3, 0u64, mut out3)
+    assert std.f32.abs(out3[0u64] - 2.0f32) < 1.0e-4f32
+}
+
+
 
