@@ -34,7 +34,7 @@ priv fn fmt_kib(bytes: u64) -> str {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    out_line("Marrow v0.0.2 — Ultra-Fast, Zero-Alloc ML & LLM Inference Engine in Blood 0.0.30")
+    out_line("Marrow v0.0.3 — Ultra-Fast, Zero-Alloc ML & LLM Engine in Blood 0.0.30")
     out_line("")
     out_line("USAGE:")
     out_line("  marrow info                                    Hardware, Metal/CUDA/AMX & RSS telemetry")
@@ -42,9 +42,10 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out_line("  marrow run --model FILE.gguf [--prompt TEXT] [--max-tokens N] [--ctx N] [--temp F] [--top-k K] [--top-p P] [--min-p M] [--rep-penalty R] [--kv-f16|--kv-q8|--kv-q4] [--spec] [--spec-draft N] [--seed S]")
     out_line("  marrow serve --model FILE.gguf [--port 8080] [--host 127.0.0.1] [--ctx 2048] [--kv-f16|--kv-q8|--kv-q4] [--spec]")
     out_line("  marrow ppl --model FILE.gguf --file TEXT.txt [--ctx 512] [--kv-f16|--kv-q8|--kv-q4] [--json]")
-    out_line("  marrow bench-llm [--size 15m|42m|110m|1.1b|1.5b|1.7b] [--quant fp32|f16|q8|q4|all] [--tokens N] [--prompt-len P] [--kv-f16|--kv-q8|--kv-q4] [--spec] [--json]")
-    out_line("  marrow train-mlp [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw] [--epochs N]")
-    out_line("  marrow train-gpt [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw] [--steps N] [--save FILE]")
+    out_line("  marrow bench-llm [--size 15m|42m|110m|1.1b|1.5b|1.7b] [--quant fp32|f16|q8|q4|mxfp4|ternary|all] [--tokens N] [--prompt-len P] [--kv-f16|--kv-q8|--kv-q4] [--spec] [--json]")
+    out_line("  marrow bench-v3                                Benchmark all v0.0.3 breakthroughs (MXFP4, SpinQuant, BitNet, MLA, TurboQ2, MoE, APOLLO-Mini, SCALE, Safetensors)")
+    out_line("  marrow train-mlp [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw|apollo-mini|scale] [--epochs N]")
+    out_line("  marrow train-gpt [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw|apollo-mini|scale] [--inplace] [--steps N] [--save FILE]")
     out_line("  marrow train-modset --data FILE.jsonl [--vocab FILE.json] [--save FILE.mrwt] [--preds-out FILE.jsonl] [--epochs N] [--batch N]")
     out_line("  marrow demo-lora                               QLoRA Q8_0 + Rank-4 low-memory fine-tuning demo")
     out_line("  marrow bench                                   Full GPU/AMX/SIMD + Arena Memory + Quantization benchmarks")
@@ -138,20 +139,21 @@ priv fn run_doctor(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks, marrow_g
     if as_json {
         let m_s = if has_metal { "true" } else { "false" }
         let a_s = if has_accel { "true" } else { "false" }
-        out_line("{\"version\":\"0.0.2\",\"blood\":\"0.0.30\",\"cpu_threads\":${threads},\"metal\":${m_s},\"metal_device\":\"${metal_dev}\",\"cuda_status\":${cuda_st},\"cuda_device\":\"${cuda_dev}\",\"accelerate\":${a_s},\"active_backend\":\"${st.name}\",\"rss_bytes\":${rss},\"peak_rss_bytes\":${peak},\"gguf_types\":[\"F32\",\"F16\",\"BF16\",\"Q8_0\",\"Q4_0\",\"Q3_K\",\"Q4_K\",\"Q5_K\",\"Q6_K\"],\"kv_cache_modes\":[\"fp32\",\"f16\",\"q8\",\"q4\"]}")
+        out_line("{\"version\":\"0.0.3\",\"blood\":\"0.0.30\",\"cpu_threads\":${threads},\"metal\":${m_s},\"metal_device\":\"${metal_dev}\",\"cuda_status\":${cuda_st},\"cuda_device\":\"${cuda_dev}\",\"accelerate\":${a_s},\"active_backend\":\"${st.name}\",\"rss_bytes\":${rss},\"peak_rss_bytes\":${peak},\"formats\":[\"GGUF\",\"Safetensors\"],\"quant_formats\":[\"F32\",\"F16\",\"BF16\",\"Q8_0\",\"Q4_0\",\"Q3_K\",\"Q4_K\",\"Q5_K\",\"Q6_K\",\"MXFP4\",\"BitNet-b1.58\"],\"kv_cache_modes\":[\"fp32\",\"f16\",\"q8\",\"q4\",\"mla\",\"paged-turboq2\"],\"optimizers\":[\"adamw\",\"lion\",\"apollo-mini\",\"scale\",\"sgd\"]}")
         return
     }
 
-    out_line("=== Marrow Doctor (v0.0.2 / Blood 0.0.30) ===")
+    out_line("=== Marrow Doctor (v0.0.3 / Blood 0.0.30) ===")
     out_line("  Status          : OK (zero-GC native binary)")
     out_line("  CPU Threads     : ${threads} worker threads (PoolTasks)")
     out_line("  Active Backend  : ${st.name}")
     out_line("  Apple Metal     : ${if has_metal { metal_dev } else { "not available" }}")
     out_line("  NVIDIA CUDA     : ${if cuda_st == 1i32 { cuda_dev } else if cuda_st == -1i32 { "init failed (status=-1)" } else { "not available (dlopen ready)" }}")
     out_line("  Accelerate AMX  : ${if has_accel { "available" } else { "not available" }}")
-    out_line("  SIMD Kernels    : f32x8/f32x4 FMA + u8x32.usdot (Q4_0) + i8x32.sdot (Q8_0)")
-    out_line("  GGUF Support    : v2/v3 zero-copy mmap, parallel decode (F32, F16, BF16, Q8_0, Q4_0, Q3_K, Q4_K, Q5_K, Q6_K)")
-    out_line("  KV-Cache Modes  : FP32 (1x), --kv-f16 (2x), --kv-q8 (4x INT8), --kv-q4 (~7.5x pre-RoPE centered INT4)")
+    out_line("  SIMD & LUT      : f32x8/f32x4 FMA + u8x32.usdot (Q4/Q8) + MXFP4 E2M1 + SpinQuant FWHT + BitNet TL1 LUT")
+    out_line("  Model Loaders   : GGUF v2/v3 & 64/128B-aligned Safetensors (zero-copy mmap_ro_os, parallel decode)")
+    out_line("  Attention & KV  : GQA, QK-Norm, MLA Matrix Absorption (~93% KV savings), Paged 2-bit TurboQuant + Radix Prefix")
+    out_line("  MoE & Training  : Sparse MoE + Heterogeneous Planner | Lion, APOLLO-Mini, SCALE + O(1) In-Place Backward")
     out_line("  Process RSS     : ${fmt_mib(rss)} (peak ${fmt_mib(peak)})")
 }
 
@@ -182,6 +184,10 @@ priv fn run_mlp_inner(optim_name: str, epochs: u64) needs { std.sys.Stdio, marro
     let mlp = marrow_nn.Mlp3.new(2u64, 64u64, 64u64, 3u64, total, mut rng)
     let opt = if optim_name == "lion" {
         marrow_nn.OptimConfig.lion(0.015f32, 0.01f32)
+    } else if optim_name == "apollo-mini" || optim_name == "apollo" {
+        marrow_nn.OptimConfig.apollo_mini(0.025f32, 0.005f32)
+    } else if optim_name == "scale" {
+        marrow_nn.OptimConfig.scale(0.025f32, 0.005f32)
     } else {
         marrow_nn.OptimConfig.adamw(0.025f32, 0.005f32)
     }
@@ -208,11 +214,11 @@ priv fn run_mlp_inner(optim_name: str, epochs: u64) needs { std.sys.Stdio, marro
     out_line("  Done in ${fmt_fixed2(elapsed_ms)} ms | Optimizer state: ${fmt_kib(opt_bytes)} | Steady-state heap allocs: ${steady_allocs} | Peak RSS: ${fmt_mib(peak_rss)}")
 }
 
-priv fn run_gpt_inner(optim_name: str, steps: u64, save_path: str) needs { std.sys.Stdio, std.sys.Fs, marrow_core.Compute } fails { marrow_core.Error } {
+priv fn run_gpt_inner(optim_name: str, steps: u64, save_path: str, use_inplace: bool) needs { std.sys.Stdio, std.sys.Fs, marrow_core.Compute } fails { marrow_core.Error } {
     let st = marrow_core.Compute.backend_stats()
     out_line("=== MarrowGPT Transformer Training (RMSNorm + RoPE + Causal FlashAttention + SwiGLU) ===")
     out_line("  Backend   : ${st.name}")
-    out_line("  Optimizer : ${optim_name}")
+    out_line("  Optimizer : ${optim_name}${if use_inplace { " + O(1) layer-wise in-place backward" } else { "" }}")
 
     let corpus = "To be, or not to be, that is the question:\nWhether tis nobler in the mind to suffer\nThe slings and arrows of outrageous fortune,\nOr to take arms against a sea of troubles,\nAnd by opposing end them. To die, to sleep,\nNo more; and by a sleep to say we end\nThe heart-ache and the thousand natural shocks\nThat flesh is heir to.\n"
     let tok = marrow_nn.CharTokenizer.from_text(corpus)
@@ -238,6 +244,10 @@ priv fn run_gpt_inner(optim_name: str, steps: u64, save_path: str) needs { std.s
 
     let opt = if optim_name == "lion" {
         marrow_nn.OptimConfig.lion(0.004f32, 0.02f32)
+    } else if optim_name == "apollo-mini" || optim_name == "apollo" {
+        marrow_nn.OptimConfig.apollo_mini(0.01f32, 0.01f32)
+    } else if optim_name == "scale" {
+        marrow_nn.OptimConfig.scale(0.01f32, 0.01f32)
     } else {
         marrow_nn.OptimConfig.adamw(0.01f32, 0.01f32)
     }
@@ -246,6 +256,7 @@ priv fn run_gpt_inner(optim_name: str, steps: u64, save_path: str) needs { std.s
     let max_start = ids.len() - seq_len - 1u64
     let rng = std.rand.seeded(1337u64)
     let t0 = std.perf.now_ns()
+    let peak_grad_b: u64 = 0u64
 
     for s in 1u64..(steps + 1u64) {
         // Alternate between start-anchored windows and random windows so prompt prefix converges cleanly
@@ -253,14 +264,21 @@ priv fn run_gpt_inner(optim_name: str, steps: u64, save_path: str) needs { std.s
         let inp = ids.slice(off, off + seq_len)
         let tgt = ids.slice(off + 1u64, off + seq_len + 1u64)
         let lr = marrow_nn.cosine_lr(s - 1u64, 15u64, steps, opt.lr, opt.lr * 0.1f32)
-        let loss = gpt.train_step(inp, tgt, opt, lr, s)?
+        let loss: f32 = if use_inplace {
+            let (l_val, pg) = gpt.train_step_inplace(inp, tgt, opt, lr, s)?
+            if pg > peak_grad_b { peak_grad_b = pg }
+            l_val
+        } else {
+            gpt.train_step(inp, tgt, opt, lr, s)?
+        }
         if s == 1u64 || s == steps || (s % 50u64) == 0u64 {
             out_line("  step ${s}/${steps}  loss=${fmt_fixed2(loss.to_f64())}  lr=${fmt_fixed2(lr.to_f64() * 1000.0)}e-3")
         }
     }
     let train_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
     let tok_per_sec = (steps * seq_len).to_f64() / (train_ms / 1000.0)
-    out_line("  Trained in ${fmt_fixed2(train_ms)} ms (${fmt_fixed2(tok_per_sec)} tok/s) | Optim state: ${fmt_kib(gpt.optim_state_bytes())}")
+    let grad_note = if use_inplace { " | Peak Grad(O(1)): ${fmt_kib(peak_grad_b)}" } else { "" }
+    out_line("  Trained in ${fmt_fixed2(train_ms)} ms (${fmt_fixed2(tok_per_sec)} tok/s) | Optim state: ${fmt_kib(gpt.optim_state_bytes())}${grad_note}")
 
     // Generate sample from trained MarrowGPT
     let prompt_str = "To be, or not "
@@ -885,6 +903,12 @@ priv fn run_bench_llm(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks } fail
     if quant == "q4" || quant == "all" {
         bench_one_llm_quant("Q4_0", cfg, .Q4, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft, as_json)?
     }
+    if quant == "mxfp4" || quant == "all" {
+        bench_one_llm_quant("MXFP4", cfg, .Mxfp4, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft, as_json)?
+    }
+    if quant == "ternary" || quant == "bitnet" || quant == "all" {
+        bench_one_llm_quant("b1.58", cfg, .Ternary, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft, as_json)?
+    }
 }
 
 pub fn main() -> u8 {
@@ -907,6 +931,7 @@ pub fn main() -> u8 {
                 "serve" => provide { std.tasks.PoolTasks } { run_serve_cli(rest)? },
                 "ppl" => provide { std.tasks.PoolTasks } { run_ppl_cli(rest)? },
                 "bench-llm" => provide { std.tasks.PoolTasks } { run_bench_llm(rest)? },
+                "bench-v3" => provide { std.tasks.PoolTasks, marrow_gpu.AutoGpu } { run_bench_v3()? },
                 "train-mlp" => {
                     let epochs = parse_flag_u64(rest, "--epochs", 150u64)
                     match backend {
@@ -920,12 +945,13 @@ pub fn main() -> u8 {
                 "train-gpt" => {
                     let steps = parse_flag_u64(rest, "--steps", 250u64)
                     let save = parse_flag_str(rest, "--save", "")
+                    let use_inplace = has_flag(rest, "--inplace")
                     match backend {
-                        "pure" => provide { marrow_core.Pure } { run_gpt_inner(optim, steps, save)? },
-                        "accel" => provide { marrow_gpu.Accelerate } { run_gpt_inner(optim, steps, save)? },
-                        "metal" => provide { marrow_gpu.MetalGpu } { run_gpt_inner(optim, steps, save)? },
-                        "cuda" => provide { marrow_gpu.CudaGpu } { run_gpt_inner(optim, steps, save)? },
-                        _ => provide { marrow_gpu.AutoGpu } { run_gpt_inner(optim, steps, save)? },
+                        "pure" => provide { marrow_core.Pure } { run_gpt_inner(optim, steps, save, use_inplace)? },
+                        "accel" => provide { marrow_gpu.Accelerate } { run_gpt_inner(optim, steps, save, use_inplace)? },
+                        "metal" => provide { marrow_gpu.MetalGpu } { run_gpt_inner(optim, steps, save, use_inplace)? },
+                        "cuda" => provide { marrow_gpu.CudaGpu } { run_gpt_inner(optim, steps, save, use_inplace)? },
+                        _ => provide { marrow_gpu.AutoGpu } { run_gpt_inner(optim, steps, save, use_inplace)? },
                     }
                 },
                 "demo-lora" => {

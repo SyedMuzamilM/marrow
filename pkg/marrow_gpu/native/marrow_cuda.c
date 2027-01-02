@@ -123,7 +123,7 @@ typedef struct {
     CUfunction fn_flash_attn, fn_flash_attn_bwd;
     CUfunction fn_adamw, fn_lion;
     // Optional LLM decode kernels (compiled live via NVRTC; NULL if absent from fallback PTX)
-    CUfunction fn_q8_gemv, fn_q4_gemv;
+    CUfunction fn_q8_gemv, fn_q4_gemv, fn_mxfp4_gemv;
     CUfunction fn_swiglu, fn_rope_pos;
     // Reusable VRAM & pinned host staging pools
     CUdeviceptr pool[MARROW_CUDA_POOL_SLOTS];
@@ -304,7 +304,8 @@ static int marrow_cu_init_locked(void) {
     // Optional LLM decode kernels (available whenever NVRTC compiles marrow_kernels.cu;
     // loaded non-fatally so driver-only fallback PTX keeps cuda_status() == 1).
     if (g_cu.cuModuleGetFunction(&g_cu.fn_q8_gemv,  g_cu.mod, "marrow_cuda_q8_gemv") != CUDA_SUCCESS) g_cu.fn_q8_gemv = NULL;
-    if (g_cu.cuModuleGetFunction(&g_cu.fn_q4_gemv,  g_cu.mod, "marrow_cuda_q4_gemv") != CUDA_SUCCESS) g_cu.fn_q4_gemv = NULL;
+    if (g_cu.cuModuleGetFunction(&g_cu.fn_q4_gemv,    g_cu.mod, "marrow_cuda_q4_gemv") != CUDA_SUCCESS) g_cu.fn_q4_gemv = NULL;
+    if (g_cu.cuModuleGetFunction(&g_cu.fn_mxfp4_gemv, g_cu.mod, "marrow_cuda_mxfp4_gemv") != CUDA_SUCCESS) g_cu.fn_mxfp4_gemv = NULL;
     if (g_cu.cuModuleGetFunction(&g_cu.fn_swiglu,   g_cu.mod, "marrow_cuda_swiglu") != CUDA_SUCCESS) g_cu.fn_swiglu = NULL;
     if (g_cu.cuModuleGetFunction(&g_cu.fn_rope_pos, g_cu.mod, "marrow_cuda_rope_pos") != CUDA_SUCCESS) g_cu.fn_rope_pos = NULL;
 
@@ -1264,6 +1265,100 @@ int32_t marrow_native_gpu_q4_gemv_resident(
     unsigned int warps_per_block = 8u;
     unsigned int grid = (N + warps_per_block - 1u) / warps_per_block;
     CUresult r = g_cu.cuLaunchKernel(g_cu.fn_q4_gemv, grid, 1, 1, warps_per_block * 32u, 1, 1, 0, g_cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) { marrow_cu_sync_stream_locked(); cu_unlock(); return -5; }
+    int rc = marrow_cu_dtoh_locked(3, out, dout, bo);
+    cu_unlock();
+    return rc;
+}
+
+int32_t marrow_native_gpu_mxfp4_gemv(
+    int32_t backend,
+    uint64_t n, uint64_t k,
+    const float *x, const uint8_t *scales_e8m0, const uint8_t *packed,
+    float *out)
+{
+    if (backend != 3) return -1;
+    if (n == 0 || k == 0) return 0;
+    if ((k & 31u) != 0 || !x || !scales_e8m0 || !packed || !out) return -2;
+
+    cu_lock();
+    if (marrow_cu_init_locked() != 1 || !g_cu.fn_mxfp4_gemv) { cu_unlock(); return -1; }
+    if (g_cu.cuCtxSetCurrent(g_cu.ctx) != CUDA_SUCCESS) { cu_unlock(); return -10; }
+
+    size_t bx = (size_t)k * sizeof(float);
+    size_t bs = (size_t)(n * (k >> 5)) * sizeof(uint8_t);
+    size_t bp = (size_t)(n * (k >> 1)) * sizeof(uint8_t);
+    size_t bo = (size_t)n * sizeof(float);
+    CUdeviceptr dx = marrow_cu_buf_locked(0, bx);
+    CUdeviceptr ds = marrow_cu_buf_locked(1, bs);
+    CUdeviceptr dp = marrow_cu_buf_locked(2, bp);
+    CUdeviceptr dout = marrow_cu_buf_locked(3, bo);
+    if (!dx || !ds || !dp || !dout) { cu_unlock(); return -3; }
+
+    if (marrow_cu_htod_locked(0, dx, x, bx) != 0 ||
+        marrow_cu_htod_locked(1, ds, scales_e8m0, bs) != 0 ||
+        marrow_cu_htod_locked(2, dp, packed, bp) != 0) {
+        marrow_cu_sync_stream_locked();
+        cu_unlock();
+        return -4;
+    }
+
+    unsigned int N = (unsigned int)n;
+    unsigned int K = (unsigned int)k;
+    void *params[] = { &dx, &ds, &dp, &dout, &N, &K };
+    unsigned int warps_per_block = 8u;
+    unsigned int grid = (N + warps_per_block - 1u) / warps_per_block;
+    CUresult r = g_cu.cuLaunchKernel(g_cu.fn_mxfp4_gemv, grid, 1, 1, warps_per_block * 32u, 1, 1, 0, g_cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) { marrow_cu_sync_stream_locked(); cu_unlock(); return -5; }
+    int rc = marrow_cu_dtoh_locked(3, out, dout, bo);
+    cu_unlock();
+    return rc;
+}
+
+int32_t marrow_native_gpu_mxfp4_gemv_resident(
+    int32_t backend,
+    uint64_t n, uint64_t k,
+    const float *x, uint64_t h_scales_e8m0, uint64_t h_packed,
+    float *out)
+{
+    if (backend != 3) return -1;
+    if (n == 0 || k == 0) return 0;
+    if ((k & 31u) != 0 || !x || !out || h_scales_e8m0 == 0 || h_packed == 0) return -2;
+
+    cu_lock();
+    if (marrow_cu_init_locked() != 1 || !g_cu.fn_mxfp4_gemv) { cu_unlock(); return -1; }
+    size_t ss = (size_t)(h_scales_e8m0 - 1u);
+    size_t sp = (size_t)(h_packed - 1u);
+    size_t bs = (size_t)(n * (k >> 5)) * sizeof(uint8_t);
+    size_t bp = (size_t)(n * (k >> 1)) * sizeof(uint8_t);
+    if (ss >= g_cu.res_cap || sp >= g_cu.res_cap ||
+        g_cu.res_ptr[ss] == 0 || g_cu.res_ptr[sp] == 0 ||
+        g_cu.res_bytes[ss] < bs || g_cu.res_bytes[sp] < bp) {
+        cu_unlock();
+        return -2;
+    }
+    if (g_cu.cuCtxSetCurrent(g_cu.ctx) != CUDA_SUCCESS) { cu_unlock(); return -10; }
+
+    size_t bx = (size_t)k * sizeof(float);
+    size_t bo = (size_t)n * sizeof(float);
+    CUdeviceptr dx = marrow_cu_buf_locked(0, bx);
+    CUdeviceptr dout = marrow_cu_buf_locked(3, bo);
+    if (!dx || !dout) { cu_unlock(); return -3; }
+
+    if (marrow_cu_htod_locked(0, dx, x, bx) != 0) {
+        marrow_cu_sync_stream_locked();
+        cu_unlock();
+        return -4;
+    }
+
+    CUdeviceptr ds = g_cu.res_ptr[ss];
+    CUdeviceptr dp = g_cu.res_ptr[sp];
+    unsigned int N = (unsigned int)n;
+    unsigned int K = (unsigned int)k;
+    void *params[] = { &dx, &ds, &dp, &dout, &N, &K };
+    unsigned int warps_per_block = 8u;
+    unsigned int grid = (N + warps_per_block - 1u) / warps_per_block;
+    CUresult r = g_cu.cuLaunchKernel(g_cu.fn_mxfp4_gemv, grid, 1, 1, warps_per_block * 32u, 1, 1, 0, g_cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) { marrow_cu_sync_stream_locked(); cu_unlock(); return -5; }
     int rc = marrow_cu_dtoh_locked(3, out, dout, bo);
     cu_unlock();

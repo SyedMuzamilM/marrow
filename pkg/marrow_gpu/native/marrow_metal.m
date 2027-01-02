@@ -333,6 +333,40 @@ kernel void marrow_q4_gemv(
     if (lane == 0) out[row] = acc;
 }
 
+// Simdgroup-reduced OCP MXFP4 GEMV (E2M1 4-bit float + 1-byte E8M0 shared exponent per 32 weights).
+// Runtime-compiled MSL kernel (~22 lines) — zero precompiled fatbin bloat!
+constant float kMxfp4E2M1[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+   -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+};
+
+kernel void marrow_mxfp4_gemv(
+    device const float* X [[buffer(0)]],
+    device const uchar* scales_e8m0 [[buffer(1)]],
+    device const uchar* packed [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant QuantGemvParams& p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (row >= p.N) return;
+    uint blocks_per_row = p.K >> 5;
+    ulong s_base = (ulong)row * blocks_per_row;
+    ulong p_base = s_base << 4;
+    uint pair = lane >> 1;
+    uint is_hi = lane & 1u;
+    float acc = 0.0f;
+    for (uint bk = 0; bk < blocks_per_row; ++bk) {
+        uchar e = scales_e8m0[s_base + bk];
+        float sc = (e == 0u) ? 0.0f : as_type<float>((uint(e == 255u ? 254u : e)) << 23u);
+        uchar pb = packed[p_base + ((ulong)bk << 4) + pair];
+        uint nib = is_hi ? uint((pb >> 4) & 0x0Fu) : uint(pb & 0x0Fu);
+        acc = fma(X[(bk << 5) + lane], kMxfp4E2M1[nib] * sc, acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) out[row] = acc;
+}
+
 struct SwiGluParams {
     uint n;
 };
@@ -395,6 +429,7 @@ typedef struct {
     id<MTLComputePipelineState> pso_lion;
     id<MTLComputePipelineState> pso_q8_gemv;
     id<MTLComputePipelineState> pso_q4_gemv;
+    id<MTLComputePipelineState> pso_mxfp4_gemv;
     id<MTLComputePipelineState> pso_swiglu;
     id<MTLComputePipelineState> pso_rope_pos;
     // Reusable MTLResourceStorageModeShared pool (avoids per-op Metal allocations & fragmentation!)
@@ -434,10 +469,11 @@ static int marrow_mtl_init_locked(void) {
         id<MTLFunction> f_lion   = [lib newFunctionWithName:@"marrow_lion_step"];
         id<MTLFunction> f_q8     = [lib newFunctionWithName:@"marrow_q8_gemv"];
         id<MTLFunction> f_q4     = [lib newFunctionWithName:@"marrow_q4_gemv"];
+        id<MTLFunction> f_mxfp4  = [lib newFunctionWithName:@"marrow_mxfp4_gemv"];
         id<MTLFunction> f_swiglu = [lib newFunctionWithName:@"marrow_swiglu_inplace"];
         id<MTLFunction> f_rope   = [lib newFunctionWithName:@"marrow_rope_pos"];
         if (!f_sgemm || !f_ba || !f_rms || !f_fa || !f_adamw || !f_lion ||
-            !f_q8 || !f_q4 || !f_swiglu || !f_rope) return 0;
+            !f_q8 || !f_q4 || !f_mxfp4 || !f_swiglu || !f_rope) return 0;
 
         g_mtl.pso_sgemm      = [dev newComputePipelineStateWithFunction:f_sgemm error:&err];
         g_mtl.pso_bias_act   = [dev newComputePipelineStateWithFunction:f_ba error:&err];
@@ -447,11 +483,12 @@ static int marrow_mtl_init_locked(void) {
         g_mtl.pso_lion       = [dev newComputePipelineStateWithFunction:f_lion error:&err];
         g_mtl.pso_q8_gemv    = [dev newComputePipelineStateWithFunction:f_q8 error:&err];
         g_mtl.pso_q4_gemv    = [dev newComputePipelineStateWithFunction:f_q4 error:&err];
+        g_mtl.pso_mxfp4_gemv = [dev newComputePipelineStateWithFunction:f_mxfp4 error:&err];
         g_mtl.pso_swiglu     = [dev newComputePipelineStateWithFunction:f_swiglu error:&err];
         g_mtl.pso_rope_pos   = [dev newComputePipelineStateWithFunction:f_rope error:&err];
         if (!g_mtl.pso_sgemm || !g_mtl.pso_bias_act || !g_mtl.pso_rmsnorm ||
             !g_mtl.pso_flash_attn || !g_mtl.pso_adamw || !g_mtl.pso_lion ||
-            !g_mtl.pso_q8_gemv || !g_mtl.pso_q4_gemv || !g_mtl.pso_swiglu || !g_mtl.pso_rope_pos) {
+            !g_mtl.pso_q8_gemv || !g_mtl.pso_q4_gemv || !g_mtl.pso_mxfp4_gemv || !g_mtl.pso_swiglu || !g_mtl.pso_rope_pos) {
             return 0;
         }
 
@@ -1315,6 +1352,105 @@ int32_t marrow_native_gpu_q4_gemv_resident(
         id<MTLCommandBuffer> cb = [g_mtl.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:g_mtl.pso_q4_gemv];
+        [enc setBuffer:mx offset:0 atIndex:0];
+        [enc setBuffer:ms offset:0 atIndex:1];
+        [enc setBuffer:mp offset:0 atIndex:2];
+        [enc setBuffer:mo offset:0 atIndex:3];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        memcpy(out, [mo contents], bo);
+    }
+
+    pthread_mutex_unlock(&g_mtl_lock);
+    return 0;
+}
+
+int32_t marrow_native_gpu_mxfp4_gemv(
+    int32_t backend,
+    uint64_t n, uint64_t k,
+    const float *x, const uint8_t *scales_e8m0, const uint8_t *packed,
+    float *out)
+{
+    if (backend != 1) return -1;
+    if (n == 0 || k == 0) return 0;
+    if ((k & 31u) != 0 || !x || !scales_e8m0 || !packed || !out) return -2;
+
+    pthread_mutex_lock(&g_mtl_lock);
+    if (!marrow_mtl_init_locked()) { pthread_mutex_unlock(&g_mtl_lock); return -1; }
+
+    @autoreleasepool {
+        size_t bx = (size_t)k * sizeof(float);
+        size_t bs = (size_t)(n * (k >> 5)) * sizeof(uint8_t);
+        size_t bp = (size_t)(n * (k >> 1)) * sizeof(uint8_t);
+        size_t bo = (size_t)n * sizeof(float);
+        id<MTLBuffer> mx = marrow_mtl_buf_locked(0, bx);
+        id<MTLBuffer> ms = marrow_mtl_buf_locked(1, bs);
+        id<MTLBuffer> mp = marrow_mtl_buf_locked(2, bp);
+        id<MTLBuffer> mo = marrow_mtl_buf_locked(3, bo);
+        if (!mx || !ms || !mp || !mo) { pthread_mutex_unlock(&g_mtl_lock); return -3; }
+
+        memcpy([mx contents], x, bx);
+        memcpy([ms contents], scales_e8m0, bs);
+        memcpy([mp contents], packed, bp);
+
+        HostQuantGemvParams qp = { (uint32_t)n, (uint32_t)k };
+        id<MTLCommandBuffer> cb = [g_mtl.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:g_mtl.pso_mxfp4_gemv];
+        [enc setBuffer:mx offset:0 atIndex:0];
+        [enc setBuffer:ms offset:0 atIndex:1];
+        [enc setBuffer:mp offset:0 atIndex:2];
+        [enc setBuffer:mo offset:0 atIndex:3];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        memcpy(out, [mo contents], bo);
+    }
+
+    pthread_mutex_unlock(&g_mtl_lock);
+    return 0;
+}
+
+int32_t marrow_native_gpu_mxfp4_gemv_resident(
+    int32_t backend,
+    uint64_t n, uint64_t k,
+    const float *x, uint64_t h_scales_e8m0, uint64_t h_packed,
+    float *out)
+{
+    if (backend != 1) return -1;
+    if (n == 0 || k == 0) return 0;
+    if ((k & 31u) != 0 || !x || !out || h_scales_e8m0 == 0 || h_packed == 0) return -2;
+
+    pthread_mutex_lock(&g_mtl_lock);
+    if (!marrow_mtl_init_locked()) { pthread_mutex_unlock(&g_mtl_lock); return -1; }
+
+    size_t cs = 0, cp = 0;
+    id<MTLBuffer> ms = marrow_mtl_res_get_locked(h_scales_e8m0, &cs);
+    id<MTLBuffer> mp = marrow_mtl_res_get_locked(h_packed, &cp);
+    size_t bs = (size_t)(n * (k >> 5)) * sizeof(uint8_t);
+    size_t bp = (size_t)(n * (k >> 1)) * sizeof(uint8_t);
+    if (!ms || !mp || cs < bs || cp < bp) { pthread_mutex_unlock(&g_mtl_lock); return -2; }
+
+    @autoreleasepool {
+        size_t bx = (size_t)k * sizeof(float);
+        size_t bo = (size_t)n * sizeof(float);
+        id<MTLBuffer> mx = marrow_mtl_buf_locked(0, bx);
+        id<MTLBuffer> mo = marrow_mtl_buf_locked(3, bo);
+        if (!mx || !mo) { pthread_mutex_unlock(&g_mtl_lock); return -3; }
+
+        memcpy([mx contents], x, bx);
+
+        HostQuantGemvParams qp = { (uint32_t)n, (uint32_t)k };
+        id<MTLCommandBuffer> cb = [g_mtl.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:g_mtl.pso_mxfp4_gemv];
         [enc setBuffer:mx offset:0 atIndex:0];
         [enc setBuffer:ms offset:0 atIndex:1];
         [enc setBuffer:mp offset:0 atIndex:2];

@@ -36,6 +36,12 @@ pub shareable extern service Sys {
         @ptr x: [f32], h_scales: u64, h_packed: u64,
         @ptr mut out: [f32],
     ) -> i32 = "marrow_native_gpu_q4_gemv_resident";
+    priv fn gpu_mxfp4_gemv_resident(
+        backend: i32,
+        n: u64, k: u64,
+        @ptr x: [f32], h_scales_e8m0: u64, h_packed: u64,
+        @ptr mut out: [f32],
+    ) -> i32 = "marrow_native_gpu_mxfp4_gemv_resident";
     priv fn gpu_sync(backend: i32) -> i32 = "marrow_native_gpu_sync";
 
     priv fn accel_sgemm(
@@ -126,6 +132,13 @@ pub shareable extern service Sys {
         @ptr x: [f32], @ptr scales: [f32], @ptr packed: [u8],
         @ptr mut out: [f32],
     ) -> i32 = "marrow_native_gpu_q4_gemv";
+
+    priv fn gpu_mxfp4_gemv(
+        backend: i32,
+        n: u64, k: u64,
+        @ptr x: [f32], @ptr scales_e8m0: [u8], @ptr packed: [u8],
+        @ptr mut out: [f32],
+    ) -> i32 = "marrow_native_gpu_mxfp4_gemv";
 
     priv fn gpu_swiglu_inplace(
         backend: i32,

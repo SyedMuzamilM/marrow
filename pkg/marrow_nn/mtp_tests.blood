@@ -1,0 +1,47 @@
+/// Unit tests for Multi-Token Prediction (MTP) speculative decoding lossless parity.
+namespace marrow_nn
+
+test "mtp speculative decoding matches standard greedy decode bit-for-bit across all tokens" {
+    let cfg = LlmConfig {
+        vocab_size: 48u64,
+        max_seq: 48u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        d_model: 64u64,
+        head_dim: 16u64,
+        d_ff: 128u64,
+        rms_eps: 1.0e-5f32,
+        rope_theta: 10000.0,
+        rope_neox: false,
+        tie_embeddings: true,
+    }
+    let m = LlmModel.random(cfg, .Mxfp4, 5150u64)?
+    let mtp = MtpModule.random(3u64, cfg.d_model, cfg.rms_eps, .Mxfp4, 5151u64)?
+    assert mtp.weight_bytes() > 0u64
+
+    let prompt: Vec<u32> = [1u32, 4u32, 8u32, 12u32, 16u32]
+    let scfg = SamplerConfig.greedy()
+
+    let st_ref = LlmState.new_with_kv(cfg, 16u64, .F16)
+    let samp_ref = Sampler.new(cfg.vocab_size)
+    let rng_ref = std.rand.seeded(42u64)
+    let ref_toks = provide { std.tasks.PoolTasks } {
+        m.par_generate(mut st_ref, mut samp_ref, scfg, prompt, 12u64, 9999u32, mut rng_ref)?
+    }
+
+    let st_mtp = LlmState.new_with_kv(cfg, 16u64, .F16)
+    let samp_mtp = Sampler.new(cfg.vocab_size)
+    let rng_mtp = std.rand.seeded(42u64)
+    let (mtp_toks, mtp_stats) = provide { std.tasks.PoolTasks } {
+        m.par_generate_mtp(mtp, mut st_mtp, mut samp_mtp, scfg, prompt, 12u64, 9999u32, mut rng_mtp)?
+    }
+
+    // Lossless guarantee: exact bit-for-bit token identity with standard autoregressive decode!
+    assert mtp_toks.len() == ref_toks.len()
+    for i in 0u64..ref_toks.len() {
+        assert mtp_toks[i] == ref_toks[i]
+    }
+    assert mtp_stats.steps > 0u64
+    assert mtp_stats.total_drafted > 0u64
+}

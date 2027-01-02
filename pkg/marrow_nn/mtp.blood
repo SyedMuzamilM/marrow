@@ -1,0 +1,280 @@
+/// Multi-Token Prediction (MTP) Speculative Decoding (`caps: []`, zero FFI).
+///
+/// Implements the DeepSeek-V3 / V4 / EAGLE-style lightweight Multi-Token Prediction head:
+/// - `MtpHead` fuses the main model's hidden state `h` with the next token's embedding `e`
+///   via two lightweight linear projections (`proj_h`, `proj_e`, pre-RMSNormed) and reuses
+///   the target model's shared LM head to draft `K` future tokens (`d_0 .. d_{K-1}`) cheaply.
+/// - `LlmModel.par_generate_mtp` verifies `[cur_tok, d_0, ..., d_{K-1}]` in ONE batched
+///   column-sharded forward pass (`par_forward_batch_logits`), converting memory-bandwidth-bound
+///   GEMV into compute-bound GEMM with **100% lossless** token distribution (exact bit-for-bit
+///   greedy parity with standard autoregressive `par_generate`, plus automatic KV rollback).
+namespace marrow_nn
+
+/// One lightweight DeepSeek-V3-style Multi-Token Prediction (MTP) projection module.
+/// Combines `RMSNorm(h_prev)` and `RMSNorm(emb(tok))` -> fused hidden state -> shared LM head.
+pub struct MtpHead {
+    pub d_model: u64
+    pub rms_eps: f32
+    pub norm_h: Vec<f32>
+    pub norm_e: Vec<f32>
+    pub proj_h: WeightMatrix
+    pub proj_e: WeightMatrix
+}
+
+/// Deterministic initialization of an `MtpHead` in any `WeightKind` (`F16`/`Q8`/`Q4`/`Mxfp4`/`Ternary`).
+pub fn MtpHead.random(d_model: u64, rms_eps: f32, kind: WeightKind, seed: u64) -> MtpHead fails { marrow_core.Error } {
+    let rng = std.rand.seeded(seed)
+    let sd = (1.0 / std.f64.sqrt(d_model.to_f64())).to_f32()
+    let th = marrow_core.Tensor.randn(marrow_core.Shape.d2(d_model, d_model), 0.0f32, sd, mut rng)
+    let te = marrow_core.Tensor.randn(marrow_core.Shape.d2(d_model, d_model), 0.0f32, sd, mut rng)
+    MtpHead {
+        d_model: d_model,
+        rms_eps: rms_eps,
+        norm_h: Vec.filled<f32>(d_model, 1.0f32),
+        norm_e: Vec.filled<f32>(d_model, 1.0f32),
+        proj_h: WeightMatrix.from_f32(d_model, d_model, th.data, kind)?,
+        proj_e: WeightMatrix.from_f32(d_model, d_model, te.data, kind)?,
+    }
+}
+
+/// Multi-head MTP module predicting `heads.len()` speculative draft tokens per decode step.
+pub struct MtpModule {
+    pub heads: Vec<MtpHead>
+}
+
+pub fn MtpModule.random(
+    n_draft: u64,
+    d_model: u64,
+    rms_eps: f32,
+    kind: WeightKind,
+    seed: u64,
+) -> MtpModule fails { marrow_core.Error } {
+    let heads: Vec<MtpHead> = Vec.with_capacity<MtpHead>(n_draft)
+    for k in 0u64..n_draft {
+        heads.push(MtpHead.random(d_model, rms_eps, kind, seed + k * 997u64)?)
+    }
+    MtpModule { heads: move heads }
+}
+
+pub fn MtpModule.weight_bytes(mtp: MtpModule) -> u64 {
+    let total: u64 = 0u64
+    for k in 0u64..mtp.heads.len() {
+        total += (mtp.heads[k].norm_h.len() + mtp.heads[k].norm_e.len()) * 4u64
+        total += mtp.heads[k].proj_h.bytes() + mtp.heads[k].proj_e.bytes()
+    }
+    total
+}
+
+/// Pre-allocated zero-allocation workspace for MTP drafting & verification.
+pub struct MtpWorkspace {
+    pub max_draft: u64
+    pub h_cur: Vec<f32>
+    pub h_norm: Vec<f32>
+    pub e_cur: Vec<f32>
+    pub e_norm: Vec<f32>
+    pub p_h: Vec<f32>
+    pub p_e: Vec<f32>
+    pub draft_logits: Vec<f32>
+    pub draft_tokens: Vec<u32>
+    pub batch_tokens: Vec<u32>
+    pub batch_logits: Vec<f32>
+    pub out_tokens: Vec<u32>
+}
+
+pub fn MtpWorkspace.new(d_model: u64, vocab_size: u64, max_draft: u64) -> MtpWorkspace {
+    let md = if max_draft == 0u64 { 1u64 } else { max_draft }
+    MtpWorkspace {
+        max_draft: md,
+        h_cur: Vec.filled<f32>(d_model, 0.0f32),
+        h_norm: Vec.filled<f32>(d_model, 0.0f32),
+        e_cur: Vec.filled<f32>(d_model, 0.0f32),
+        e_norm: Vec.filled<f32>(d_model, 0.0f32),
+        p_h: Vec.filled<f32>(d_model, 0.0f32),
+        p_e: Vec.filled<f32>(d_model, 0.0f32),
+        draft_logits: Vec.filled<f32>(vocab_size, 0.0f32),
+        draft_tokens: Vec.filled<u32>(md, 0u32),
+        batch_tokens: Vec.filled<u32>(md + 1u64, 0u32),
+        batch_logits: Vec.filled<f32>((md + 1u64) * vocab_size, 0.0f32),
+        out_tokens: Vec.filled<u32>(md + 1u64, 0u32),
+    }
+}
+
+/// Telemetry counters for Multi-Token Prediction speculative decoding.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct MtpStats {
+    pub steps: u64
+    pub total_emitted: u64
+    pub total_drafted: u64
+    pub total_accepted: u64
+}
+
+/// Draft `n_draft` speculative tokens using the lightweight MTP heads + shared target LM head.
+/// Reuses `st`'s quantized scratch buffers with zero heap allocations!
+priv fn draft_mtp_tokens(
+    m: LlmModel,
+    mtp: MtpModule,
+    mut st: LlmState,
+    seed_hidden: [f32],
+    seed_tok: u32,
+    n_draft: u64,
+    mut ws: MtpWorkspace,
+) needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    let d = m.cfg.d_model
+    for i in 0u64..d { ws.h_cur[i] = seed_hidden[i] }
+    let tok = seed_tok
+
+    for k in 0u64..n_draft {
+        let head = mtp.heads[k]
+        m.tok_emb.lookup_row_into(tok.to_u64(), mut ws.e_cur[0u64..d])?
+        marrow_core.pure_rmsnorm_vec(d, head.rms_eps, ws.h_cur, head.norm_h, mut ws.h_norm)?
+        marrow_core.pure_rmsnorm_vec(d, head.rms_eps, ws.e_cur, head.norm_e, mut ws.e_norm)?
+
+        let q8a = false
+        let q4a = false
+        let ta = false
+        par_matvec_prequant(head.proj_h, ws.h_norm, mut st.q8_scratch, mut st.q4_scratch, mut st.ternary_scratch, mut q8a, mut q4a, mut ta, mut ws.p_h)?
+        let q8b = false
+        let q4b = false
+        let tb = false
+        par_matvec_prequant(head.proj_e, ws.e_norm, mut st.q8_scratch, mut st.q4_scratch, mut st.ternary_scratch, mut q8b, mut q4b, mut tb, mut ws.p_e)?
+        for i in 0u64..d { ws.h_cur[i] = ws.p_h[i] + ws.p_e[i] }
+
+        // Project through target model's shared final norm + LM head
+        marrow_core.pure_rmsnorm_vec(d, m.cfg.rms_eps, ws.h_cur, m.final_norm, mut ws.h_norm)?
+        let lq8 = false
+        let lq4 = false
+        let lt = false
+        if m.has_lm_head {
+            par_matvec_prequant(m.lm_head, ws.h_norm, mut st.q8_scratch, mut st.q4_scratch, mut st.ternary_scratch, mut lq8, mut lq4, mut lt, mut ws.draft_logits)?
+        } else {
+            par_matvec_prequant(m.tok_emb, ws.h_norm, mut st.q8_scratch, mut st.q4_scratch, mut st.ternary_scratch, mut lq8, mut lq4, mut lt, mut ws.draft_logits)?
+        }
+        let next_d = marrow_core.argmax_slice(ws.draft_logits).to_u32()
+        ws.draft_tokens[k] = next_d
+        tok = next_d
+    }
+}
+
+/// Lossless Multi-Token Prediction (MTP) autoregressive generation:
+/// Drafts up to `mtp.heads.len()` tokens per step and verifies them in ONE batched target forward
+/// pass (`par_forward_batch_logits`), guaranteeing **exact token parity** with standard decode!
+pub fn LlmModel.par_generate_mtp(
+    m: LlmModel,
+    mtp: MtpModule,
+    mut st: LlmState,
+    mut sampler: Sampler,
+    scfg: SamplerConfig,
+    prompt: [u32],
+    max_new_tokens: u64,
+    eos_token: u32,
+    mut rng: std.rand.Rng,
+) -> (Vec<u32>, MtpStats) needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    st.reset()
+    let stats = MtpStats { steps: 0u64, total_emitted: 0u64, total_drafted: 0u64, total_accepted: 0u64 }
+    let max_d = mtp.heads.len()
+    let generated: Vec<u32> = Vec.with_capacity<u32>(prompt.len() + max_new_tokens + max_d + 2u64)
+    for i in 0u64..prompt.len() { generated.push(prompt[i]) }
+    if prompt.len() == 0u64 || max_new_tokens == 0u64 {
+        return (move generated, stats)
+    }
+
+    let ws = MtpWorkspace.new(m.cfg.d_model, m.cfg.vocab_size, max_d)
+    m.par_prefill(mut st, prompt)?
+    let first_tok = sampler.sample(scfg, st.logits, generated, mut rng)?
+    generated.push(first_tok)
+    let produced: u64 = 1u64
+    if first_tok == eos_token || produced >= max_new_tokens {
+        return (move generated, stats)
+    }
+
+    let cur_tok = first_tok
+    let v = m.cfg.vocab_size
+    let d = m.cfg.d_model
+
+    while produced < max_new_tokens && st.pos < m.cfg.max_seq {
+        let rem = max_new_tokens - produced
+        let kv_room = m.cfg.max_seq - st.pos
+        let max_room = if rem < kv_room { rem } else { kv_room }
+        let draft_lim = if max_room > 1u64 { max_room - 1u64 } else { 0u64 }
+        let cap_lim = if st.max_prefill > 1u64 { st.max_prefill - 1u64 } else { 0u64 }
+        if cap_lim < draft_lim { draft_lim = cap_lim }
+        if max_d < draft_lim { draft_lim = max_d }
+
+        stats.steps += 1u64
+
+        if draft_lim == 0u64 {
+            m.par_forward_token(mut st, cur_tok, st.pos)?
+            let next_tok = sampler.sample(scfg, st.logits, generated, mut rng)?
+            generated.push(next_tok)
+            stats.total_emitted += 1u64
+            produced += 1u64
+            if next_tok == eos_token { break }
+            cur_tok = next_tok
+            continue
+        }
+
+        // 1. Draft `draft_lim` tokens cheaply from the last hidden state (`st.xb[0..d]`)
+        draft_mtp_tokens(m, mtp, mut st, st.xb[0u64..d], cur_tok, draft_lim, mut ws)?
+        stats.total_drafted += draft_lim
+
+        // 2. Verify `[cur_tok, draft[0..draft_lim-1]]` in ONE batched GEMM forward pass!
+        let base_pos = st.pos
+        ws.batch_tokens[0u64] = cur_tok
+        for k in 0u64..draft_lim { ws.batch_tokens[1u64 + k] = ws.draft_tokens[k] }
+        let seq = 1u64 + draft_lim
+        m.par_forward_batch_logits(mut st, ws.batch_tokens[0u64..seq], mut ws.batch_logits[0u64..(seq * v)])?
+
+        // 3. Lossless verification + KV rollback on first mismatch
+        let accepted: u64 = 0u64
+        let emitted: u64 = 0u64
+        let all_ok = for k in 0u64..draft_lim {
+            let row_off = k * v
+            let (ok, tok_k) = sampler.verify_draft_token(
+                scfg,
+                ws.batch_logits[row_off..(row_off + v)],
+                generated,
+                ws.draft_tokens[k],
+                mut rng,
+            )?
+            ws.out_tokens[emitted] = tok_k
+            generated.push(tok_k)
+            emitted += 1u64
+            if ok {
+                accepted += 1u64
+            } else {
+                st.truncate_kv(base_pos + k + 1u64)
+                break false
+            }
+        } else {
+            true
+        }
+        if all_ok && emitted < max_room {
+            let last_off = draft_lim * v
+            let bonus = sampler.sample(scfg, ws.batch_logits[last_off..(last_off + v)], generated, mut rng)?
+            ws.out_tokens[emitted] = bonus
+            generated.push(bonus)
+            emitted += 1u64
+        } else if all_ok {
+            st.truncate_kv(base_pos + draft_lim)
+        }
+
+        stats.total_accepted += accepted
+        stats.total_emitted += emitted
+
+        let hit_eos = for i in 0u64..emitted {
+            produced += 1u64
+            if ws.out_tokens[i] == eos_token {
+                let extra = emitted - 1u64 - i
+                for _e in 0u64..extra {
+                    let _ = generated.pop() catch { std.NotFound => 0u32 }
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if hit_eos { break }
+        cur_tok = ws.out_tokens[emitted - 1u64]
+    }
+    (move generated, stats)
+}

@@ -148,6 +148,26 @@ pub fn try_gpu_q4_gemv(
     Sys.gpu_q4_gemv(backend, n, k, x, scales, packed, mut out) == 0i32
 }
 
+/// GPU warp/simdgroup-reduced OCP MXFP4 GEMV (`out[n] = x[k] @ W_mxfp4[n, k]^T`, E2M1 + E8M0).
+/// Returns `true` if executed on GPU (Metal MSL or CUDA NVRTC), `false` if unavailable.
+pub fn try_gpu_mxfp4_gemv(
+    backend: i32,
+    n: u64,
+    k: u64,
+    x: [f32],
+    scales_e8m0: [u8],
+    packed: [u8],
+    mut out: [f32],
+) -> bool needs { Sys } fails { marrow_core.Error } {
+    if (k % 32u64) != 0u64 {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "gpu_mxfp4_gemv requires k % 32 == 0" }
+    }
+    if x.len() < k || out.len() < n || scales_e8m0.len() < n * (k / 32u64) || packed.len() < n * (k / 2u64) {
+        fail marrow_core.Error.BufferTooSmall { expected: n * (k / 2u64), actual: packed.len() }
+    }
+    Sys.gpu_mxfp4_gemv(backend, n, k, x, scales_e8m0, packed, mut out) == 0i32
+}
+
 /// Persistent GPU-resident raw byte buffer (for quantized INT8/INT4 weights in VRAM / Unified Memory).
 pub struct GpuByteBuffer {
     pub backend: i32
@@ -230,6 +250,27 @@ pub fn try_gpu_q4_gemv_resident(
         fail marrow_core.Error.BufferTooSmall { expected: need_packed, actual: packed_buf.len_bytes }
     }
     Sys.gpu_q4_gemv_resident(backend, n, k, x, scales_buf.handle, packed_buf.handle, mut out) == 0i32
+}
+
+/// Zero-copy resident weight OCP MXFP4 GEMV: E8M0 scales + packed E2M1 stay in GPU memory across tokens!
+pub fn try_gpu_mxfp4_gemv_resident(
+    backend: i32,
+    n: u64,
+    k: u64,
+    x: [f32],
+    scales_e8m0_buf: GpuByteBuffer,
+    packed_buf: GpuByteBuffer,
+    mut out: [f32],
+) -> bool needs { Sys } fails { marrow_core.Error } {
+    if (k % 32u64) != 0u64 {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "gpu_mxfp4_gemv_resident requires k % 32 == 0" }
+    }
+    let need_scales = n * (k / 32u64)
+    let need_packed = n * (k / 2u64)
+    if x.len() < k || out.len() < n || scales_e8m0_buf.len_bytes < need_scales || packed_buf.len_bytes < need_packed {
+        fail marrow_core.Error.BufferTooSmall { expected: need_packed, actual: packed_buf.len_bytes }
+    }
+    Sys.gpu_mxfp4_gemv_resident(backend, n, k, x, scales_e8m0_buf.handle, packed_buf.handle, mut out) == 0i32
 }
 
 /// GPU fused SwiGLU in-place (`gate[i] = silu(gate[i]) * up[i]`). Returns `true` if run on GPU.

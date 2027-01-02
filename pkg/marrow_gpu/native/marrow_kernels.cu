@@ -466,6 +466,40 @@ __global__ void marrow_cuda_q4_gemv(
     if (lane == 0u) out[row] = acc;
 }
 
+// Warp-reduced OCP MXFP4 GEMV (E2M1 4-bit float + 1-byte E8M0 shared exponent per 32 weights).
+__global__ void marrow_cuda_mxfp4_gemv(
+    const float* __restrict__ X,
+    const unsigned char* __restrict__ scales_e8m0,
+    const unsigned char* __restrict__ packed,
+    float* __restrict__ out,
+    unsigned int N, unsigned int K)
+{
+    static const float kE2M1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+    };
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int warp_in_block = threadIdx.x >> 5;
+    unsigned int row = blockIdx.x * (blockDim.x >> 5) + warp_in_block;
+    if (row >= N) return;
+
+    unsigned int blocks_per_row = K >> 5;
+    unsigned long long s_base = (unsigned long long)row * blocks_per_row;
+    unsigned long long p_base = s_base << 4;
+    unsigned int pair = lane >> 1;
+    unsigned int is_hi = lane & 1u;
+    float acc = 0.0f;
+    for (unsigned int bk = 0u; bk < blocks_per_row; ++bk) {
+        unsigned char e = scales_e8m0[s_base + bk];
+        float sc = (e == 0u) ? 0.0f : __uint_as_float(((unsigned int)(e == 255u ? 254u : e)) << 23u);
+        unsigned char pb = packed[p_base + ((unsigned long long)bk << 4) + pair];
+        unsigned int nib = is_hi ? (unsigned int)((pb >> 4) & 0x0Fu) : (unsigned int)(pb & 0x0Fu);
+        acc = fmaf(X[(bk << 5) + lane], kE2M1[nib] * sc, acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0u) out[row] = acc;
+}
+
 // Fused SwiGLU in-place: gate[i] = silu(gate[i]) * up[i]
 __global__ void marrow_cuda_swiglu(
     float* __restrict__ gate,
