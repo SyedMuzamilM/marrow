@@ -624,12 +624,14 @@ pub fn LlmModel.random(cfg: LlmConfig, kind: WeightKind, seed: u64) -> LlmModel 
     }
 }
 
-/// KV-cache storage precision: FP32 (baseline), F16 (2x smaller), or symmetric Q8 (4x smaller!).
+/// KV-cache storage precision: FP32 (baseline), F16 (2x smaller), symmetric Q8 (4x smaller),
+/// or pre-RoPE mean-centered Q4 (~7.5x smaller than FP32!).
 @derive(std.Eq, std.Hash, std.Show, Copy)
 pub enum KvDtype {
     Fp32,
     F16,
     Q8,
+    Q4,
 }
 
 /// Batched multi-core projection reusing pre-quantized Q8/Q4 scratch across shared inputs (`Q/K/V`, `Gate/Up`).
@@ -667,7 +669,7 @@ priv fn par_matmul_prequant(
     }
 }
 
-/// Pre-allocated inference workspace + head-major F32/F16/Q8 KV cache (zero heap allocs per token!).
+/// Pre-allocated inference workspace + head-major F32/F16/Q8/Q4 KV cache (zero heap allocs per token!).
 pub struct LlmState {
     pub cfg: LlmConfig
     pub max_prefill: u64
@@ -675,7 +677,7 @@ pub struct LlmState {
     pub kv_dtype: KvDtype
     pub pos: u64
     pub rope: marrow_core.RopeCache
-    // Head-major KV cache: [n_layers, n_kv_heads, max_seq, head_dim]
+    // Head-major KV cache: [n_layers, n_kv_heads, max_seq, head_dim] (or head_dim/2 bytes for Q4)
     pub k_f32: Vec<f32>
     pub v_f32: Vec<f32>
     pub k_f16: Vec<u16>
@@ -684,6 +686,12 @@ pub struct LlmState {
     pub v_q8: Vec<i8>
     pub k_q8_scales: Vec<f32>
     pub v_q8_scales: Vec<f32>
+    pub k_q4: Vec<u8>
+    pub v_q4: Vec<u8>
+    pub k_q4_scales: Vec<f32>
+    pub v_q4_scales: Vec<f32>
+    pub k_q4_mean: Vec<f32>
+    pub k_q4_mean_set: Vec<bool>
     // Reusable activation buffers (sized for `max_prefill` tokens)
     pub x: Vec<f32>
     pub xb: Vec<f32>
@@ -703,7 +711,9 @@ pub struct LlmState {
 pub fn LlmState.new_with_kv(cfg: LlmConfig, max_prefill: u64, kv_dtype: KvDtype) -> LlmState {
     let mp = if max_prefill == 0u64 { 1u64 } else { max_prefill }
     let kv_total = cfg.n_layers * cfg.n_kv_heads * cfg.max_seq * cfg.head_dim
+    let kv_q4_total = cfg.n_layers * cfg.n_kv_heads * cfg.max_seq * (cfg.head_dim / 2u64)
     let sc_total = cfg.n_layers * cfg.n_kv_heads * cfg.max_seq
+    let mean_total = cfg.n_layers * cfg.n_kv_heads * cfg.head_dim
     let qd = cfg.q_dim()
     let kvd = cfg.kv_dim()
     let max_k = if cfg.d_model > cfg.d_ff {
@@ -714,6 +724,7 @@ pub fn LlmState.new_with_kv(cfg: LlmConfig, max_prefill: u64, kv_dtype: KvDtype)
     let is_f32 = kv_dtype == .Fp32
     let is_f16 = kv_dtype == .F16
     let is_q8 = kv_dtype == .Q8
+    let is_q4 = kv_dtype == .Q4
     LlmState {
         cfg: cfg,
         max_prefill: mp,
@@ -729,6 +740,12 @@ pub fn LlmState.new_with_kv(cfg: LlmConfig, max_prefill: u64, kv_dtype: KvDtype)
         v_q8: if is_q8 { Vec.filled<i8>(kv_total, 0i8) } else { [] },
         k_q8_scales: if is_q8 { Vec.filled<f32>(sc_total, 0.0f32) } else { [] },
         v_q8_scales: if is_q8 { Vec.filled<f32>(sc_total, 0.0f32) } else { [] },
+        k_q4: if is_q4 { Vec.filled<u8>(kv_q4_total, 0u8) } else { [] },
+        v_q4: if is_q4 { Vec.filled<u8>(kv_q4_total, 0u8) } else { [] },
+        k_q4_scales: if is_q4 { Vec.filled<f32>(sc_total, 0.0f32) } else { [] },
+        v_q4_scales: if is_q4 { Vec.filled<f32>(sc_total, 0.0f32) } else { [] },
+        k_q4_mean: if is_q4 { Vec.filled<f32>(mean_total, 0.0f32) } else { [] },
+        k_q4_mean_set: if is_q4 { Vec.filled<bool>(cfg.n_layers, false) } else { [] },
         x: Vec.filled<f32>(mp * cfg.d_model, 0.0f32),
         xb: Vec.filled<f32>(mp * cfg.d_model, 0.0f32),
         xb2: Vec.filled<f32>(mp * cfg.d_model, 0.0f32),
@@ -751,6 +768,9 @@ pub fn LlmState.new(cfg: LlmConfig, max_prefill: u64, kv_f16: bool) -> LlmState 
 
 pub fn LlmState.reset(mut st: LlmState) {
     st.pos = 0u64
+    for l in 0u64..st.k_q4_mean_set.len() {
+        st.k_q4_mean_set[l] = false
+    }
 }
 
 pub fn LlmState.kv_cache_bytes(st: LlmState) -> u64 {
@@ -758,6 +778,52 @@ pub fn LlmState.kv_cache_bytes(st: LlmState) -> u64 {
         .Fp32 => (st.k_f32.len() + st.v_f32.len()) * 4u64,
         .F16 => (st.k_f16.len() + st.v_f16.len()) * 2u64,
         .Q8 => st.k_q8.len() + st.v_q8.len() + (st.k_q8_scales.len() + st.v_q8_scales.len()) * 4u64,
+        .Q4 => st.k_q4.len() + st.v_q4.len() + (st.k_q4_scales.len() + st.v_q4_scales.len() + st.k_q4_mean.len()) * 4u64,
+    }
+}
+
+/// Center keys before RoPE for Q4 KV-cache (single position `pos`).
+priv fn center_k_before_rope_pos(mut st: LlmState, layer: u64, pos: u64) {
+    if st.kv_dtype != .Q4 { return }
+    let kvd = st.cfg.kv_dim()
+    let mbase = layer * kvd
+    if pos == 0u64 {
+        for i in 0u64..kvd {
+            st.k_q4_mean[mbase + i] = st.k[i]
+        }
+        st.k_q4_mean_set[layer] = true
+    }
+    if st.k_q4_mean_set[layer] {
+        for i in 0u64..kvd {
+            st.k[i] = st.k[i] - st.k_q4_mean[mbase + i]
+        }
+    }
+}
+
+/// Center keys before RoPE for Q4 KV-cache (batched sequence `start_pos..start_pos+seq`).
+priv fn center_k_before_rope_seq(mut st: LlmState, layer: u64, start_pos: u64, seq: u64) {
+    if st.kv_dtype != .Q4 { return }
+    let kvd = st.cfg.kv_dim()
+    let mbase = layer * kvd
+    if start_pos == 0u64 && seq > 0u64 {
+        let n_cal = if seq < 16u64 { seq } else { 16u64 }
+        let inv_n = 1.0f32 / n_cal.to_f64().to_f32()
+        for i in 0u64..kvd {
+            let sum: f32 = 0.0f32
+            for t in 0u64..n_cal {
+                sum = sum + st.k[t * kvd + i]
+            }
+            st.k_q4_mean[mbase + i] = sum * inv_n
+        }
+        st.k_q4_mean_set[layer] = true
+    }
+    if st.k_q4_mean_set[layer] {
+        for t in 0u64..seq {
+            let koff = t * kvd
+            for i in 0u64..kvd {
+                st.k[koff + i] = st.k[koff + i] - st.k_q4_mean[mbase + i]
+            }
+        }
     }
 }
 
@@ -795,6 +861,18 @@ priv fn store_kv_pos(
                 let sc_idx = sc_layer_base + kh * ms + pos
                 st.k_q8_scales[sc_idx] = marrow_core.quantize_kv_vec_q8(k_src, s_off, hd, mut st.k_q8, d_off)
                 st.v_q8_scales[sc_idx] = marrow_core.quantize_kv_vec_q8(v_src, s_off, hd, mut st.v_q8, d_off)
+            }
+        },
+        .Q4 => {
+            let half = hd / 2u64
+            let q4_layer_base = layer * n_kv * ms * half
+            let sc_layer_base = layer * n_kv * ms
+            for kh in 0u64..n_kv {
+                let s_off = kh * hd
+                let d_off = q4_layer_base + (kh * ms + pos) * half
+                let sc_idx = sc_layer_base + kh * ms + pos
+                st.k_q4_scales[sc_idx] = marrow_core.quantize_kv_vec_q4(k_src, s_off, hd, mut st.k_q4, d_off)
+                st.v_q4_scales[sc_idx] = marrow_core.quantize_kv_vec_q4(v_src, s_off, hd, mut st.v_q4, d_off)
             }
         },
         .Fp32 => {
@@ -849,6 +927,7 @@ pub fn LlmModel.forward_token(
             apply_qk_norm_heads(mut st.q[0u64..qd], c.n_heads, c.head_dim, c.rms_eps, m.blocks[l].q_norm_gamma)
             apply_qk_norm_heads(mut st.k[0u64..kvd], c.n_kv_heads, c.head_dim, c.rms_eps, m.blocks[l].k_norm_gamma)
         }
+        center_k_before_rope_pos(mut st, l, pos)
         st.rope.apply_pos(mut st.q[0u64..qd], c.n_heads, pos, c.rope_neox)?
         st.rope.apply_pos(mut st.k[0u64..kvd], c.n_kv_heads, pos, c.rope_neox)?
         store_kv_pos(mut st, l, pos, st.k, st.v)
@@ -869,6 +948,23 @@ pub fn LlmModel.forward_token(
                 marrow_core.decode_gqa_q8(
                     st.q[0u64..qd], st.k_q8[lbase..lend], st.k_q8_scales[sbase..send],
                     st.v_q8[lbase..lend], st.v_q8_scales[sbase..send],
+                    c.n_heads, c.n_kv_heads, c.max_seq, pos + 1u64, c.head_dim,
+                    mut st.att_out[0u64..qd],
+                )?
+            },
+            .Q4 => {
+                let q4_stride = c.n_kv_heads * c.max_seq * (c.head_dim / 2u64)
+                let q4base = l * q4_stride
+                let q4end = q4base + q4_stride
+                let sbase = l * layer_sc_stride
+                let send = sbase + layer_sc_stride
+                let mbase = l * kvd
+                let mend = mbase + kvd
+                marrow_core.decode_gqa_q4(
+                    st.q[0u64..qd], st.k_q4[q4base..q4end], st.k_q4_scales[sbase..send],
+                    st.k_q4_mean[mbase..mend], st.k_q4_mean_set[l],
+                    st.v_q4[q4base..q4end], st.v_q4_scales[sbase..send],
+                    st.rope, c.rope_neox,
                     c.n_heads, c.n_kv_heads, c.max_seq, pos + 1u64, c.head_dim,
                     mut st.att_out[0u64..qd],
                 )?
@@ -950,6 +1046,7 @@ pub fn LlmModel.par_forward_token(
             apply_qk_norm_heads(mut st.q[0u64..qd], c.n_heads, c.head_dim, c.rms_eps, m.blocks[l].q_norm_gamma)
             apply_qk_norm_heads(mut st.k[0u64..kvd], c.n_kv_heads, c.head_dim, c.rms_eps, m.blocks[l].k_norm_gamma)
         }
+        center_k_before_rope_pos(mut st, l, pos)
         st.rope.apply_pos(mut st.q[0u64..qd], c.n_heads, pos, c.rope_neox)?
         st.rope.apply_pos(mut st.k[0u64..kvd], c.n_kv_heads, pos, c.rope_neox)?
         store_kv_pos(mut st, l, pos, st.k, st.v)
@@ -970,6 +1067,23 @@ pub fn LlmModel.par_forward_token(
                 marrow_core.par_decode_gqa_q8(
                     st.q[0u64..qd], st.k_q8[lbase..lend], st.k_q8_scales[sbase..send],
                     st.v_q8[lbase..lend], st.v_q8_scales[sbase..send],
+                    c.n_heads, c.n_kv_heads, c.max_seq, pos + 1u64, c.head_dim,
+                    mut st.att_out[0u64..qd],
+                )?
+            },
+            .Q4 => {
+                let q4_stride = c.n_kv_heads * c.max_seq * (c.head_dim / 2u64)
+                let q4base = l * q4_stride
+                let q4end = q4base + q4_stride
+                let sbase = l * layer_sc_stride
+                let send = sbase + layer_sc_stride
+                let mbase = l * kvd
+                let mend = mbase + kvd
+                marrow_core.par_decode_gqa_q4(
+                    st.q[0u64..qd], st.k_q4[q4base..q4end], st.k_q4_scales[sbase..send],
+                    st.k_q4_mean[mbase..mend], st.k_q4_mean_set[l],
+                    st.v_q4[q4base..q4end], st.v_q4_scales[sbase..send],
+                    st.rope, c.rope_neox,
                     c.n_heads, c.n_kv_heads, c.max_seq, pos + 1u64, c.head_dim,
                     mut st.att_out[0u64..qd],
                 )?
@@ -1078,6 +1192,7 @@ pub fn LlmModel.par_prefill(
                     apply_qk_norm_heads(mut st.k[koff..(koff + kvd)], c.n_kv_heads, c.head_dim, c.rms_eps, m.blocks[l].k_norm_gamma)
                 }
             }
+            center_k_before_rope_seq(mut st, l, start_pos, seq)
             st.rope.apply_seq(mut st.q, c.n_heads, start_pos, seq, c.rope_neox)?
             st.rope.apply_seq(mut st.k, c.n_kv_heads, start_pos, seq, c.rope_neox)?
 
@@ -1090,6 +1205,11 @@ pub fn LlmModel.par_prefill(
             let lend = lbase + layer_kv_stride
             let sbase = l * layer_sc_stride
             let send = sbase + layer_sc_stride
+            let q4_stride = c.n_kv_heads * c.max_seq * (c.head_dim / 2u64)
+            let q4base = l * q4_stride
+            let q4end = q4base + q4_stride
+            let mbase = l * kvd
+            let mend = mbase + kvd
             for t in 0u64..seq {
                 let qoff = t * qd
                 let kv_len = start_pos + t + 1u64
@@ -1105,6 +1225,16 @@ pub fn LlmModel.par_prefill(
                         marrow_core.par_decode_gqa_q8(
                             st.q[qoff..(qoff + qd)], st.k_q8[lbase..lend], st.k_q8_scales[sbase..send],
                             st.v_q8[lbase..lend], st.v_q8_scales[sbase..send],
+                            c.n_heads, c.n_kv_heads, c.max_seq, kv_len, c.head_dim,
+                            mut st.att_out[qoff..(qoff + qd)],
+                        )?
+                    },
+                    .Q4 => {
+                        marrow_core.par_decode_gqa_q4(
+                            st.q[qoff..(qoff + qd)], st.k_q4[q4base..q4end], st.k_q4_scales[sbase..send],
+                            st.k_q4_mean[mbase..mend], st.k_q4_mean_set[l],
+                            st.v_q4[q4base..q4end], st.v_q4_scales[sbase..send],
+                            st.rope, c.rope_neox,
                             c.n_heads, c.n_kv_heads, c.max_seq, kv_len, c.head_dim,
                             mut st.att_out[qoff..(qoff + qd)],
                         )?
@@ -1256,6 +1386,7 @@ pub fn LlmModel.par_forward_batch_logits(
                 apply_qk_norm_heads(mut st.k[koff..(koff + kvd)], c.n_kv_heads, c.head_dim, c.rms_eps, m.blocks[l].k_norm_gamma)
             }
         }
+        center_k_before_rope_seq(mut st, l, start_pos, seq)
         st.rope.apply_seq(mut st.q, c.n_heads, start_pos, seq, c.rope_neox)?
         st.rope.apply_seq(mut st.k, c.n_kv_heads, start_pos, seq, c.rope_neox)?
 
@@ -1268,6 +1399,11 @@ pub fn LlmModel.par_forward_batch_logits(
         let lend = lbase + layer_kv_stride
         let sbase = l * layer_sc_stride
         let send = sbase + layer_sc_stride
+        let q4_stride = c.n_kv_heads * c.max_seq * (c.head_dim / 2u64)
+        let q4base = l * q4_stride
+        let q4end = q4base + q4_stride
+        let mbase = l * kvd
+        let mend = mbase + kvd
         for t in 0u64..seq {
             let qoff = t * qd
             let kv_len = start_pos + t + 1u64
@@ -1283,6 +1419,16 @@ pub fn LlmModel.par_forward_batch_logits(
                     marrow_core.par_decode_gqa_q8(
                         st.q[qoff..(qoff + qd)], st.k_q8[lbase..lend], st.k_q8_scales[sbase..send],
                         st.v_q8[lbase..lend], st.v_q8_scales[sbase..send],
+                        c.n_heads, c.n_kv_heads, c.max_seq, kv_len, c.head_dim,
+                        mut st.att_out[qoff..(qoff + qd)],
+                    )?
+                },
+                .Q4 => {
+                    marrow_core.par_decode_gqa_q4(
+                        st.q[qoff..(qoff + qd)], st.k_q4[q4base..q4end], st.k_q4_scales[sbase..send],
+                        st.k_q4_mean[mbase..mend], st.k_q4_mean_set[l],
+                        st.v_q4[q4base..q4end], st.v_q4_scales[sbase..send],
+                        st.rope, c.rope_neox,
                         c.n_heads, c.n_kv_heads, c.max_seq, kv_len, c.head_dim,
                         mut st.att_out[qoff..(qoff + qd)],
                     )?

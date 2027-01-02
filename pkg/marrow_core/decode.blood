@@ -621,6 +621,24 @@ priv fn dot_f32_i8(a: [f32], a_off: u64, b: [i8], b_off: u64, n: u64) -> f32 {
     sum
 }
 
+@inline
+priv fn dot_i8_i8_simd(a: [i8], b: [i8], b_off: u64, n: u64) -> i32 {
+    let acc = std.simd.i32x4.splat(0i32)
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let va = std.simd.i8x16.load_slice(a, i)
+        let vb = std.simd.i8x16.load_slice(b, b_off + i)
+        acc = std.simd.i8x16.sdot(acc, va, vb)
+        i += 16u64
+    }
+    let sum = std.simd.i32x4.reduce_add(acc)
+    while i < n {
+        sum += a[i].to_i32() * b[b_off + i].to_i32()
+        i += 1u64
+    }
+    sum
+}
+
 priv fn decode_gqa_head_q8(
     q: [f32],
     q_off: u64,
@@ -639,11 +657,32 @@ priv fn decode_gqa_head_q8(
     for d in 0u64..head_dim {
         out[out_off + d] = 0.0f32
     }
+    let use_q_i8 = head_dim <= 256u64
+    let q_i8: [i8; 256] = [0i8; 256]
+    let q_scale: f32 = 0.0f32
+    if use_q_i8 {
+        let q_amax: f32 = 0.0f32
+        for d in 0u64..head_dim {
+            let a = std.f32.abs(q[q_off + d])
+            if a > q_amax { q_amax = a }
+        }
+        q_scale = if q_amax > 0.0f32 { q_amax / 127.0f32 } else { 0.0f32 }
+        let q_inv = if q_scale > 0.0f32 { 127.0f32 / q_amax } else { 0.0f32 }
+        for d in 0u64..head_dim {
+            q_i8[d] = std.f32.clamp(std.f32.round(q[q_off + d] * q_inv), -127.0f32, 127.0f32).to_i32().to_i8()
+        }
+    }
+    let q_factor = q_scale * scale
+
     let m_i: f32 = -1.0e30f32
     let l_i: f32 = 0.0f32
     for t in 0u64..kv_len {
         let kv_off = kv_head_base + t * head_dim
-        let score = dot_f32_i8(q, q_off, k_q8, kv_off, head_dim) * (k_scales[sc_head_base + t] * scale)
+        let score = if use_q_i8 {
+            dot_i8_i8_simd(q_i8, k_q8, kv_off, head_dim).to_f32() * (k_scales[sc_head_base + t] * q_factor)
+        } else {
+            dot_f32_i8(q, q_off, k_q8, kv_off, head_dim) * (k_scales[sc_head_base + t] * scale)
+        }
         let m_new = if score > m_i { score } else { m_i }
         let alpha = std.f32.exp(m_i - m_new)
         let prob = std.f32.exp(score - m_new)
@@ -787,4 +826,344 @@ pub fn par_decode_gqa_q8(
         }
     })
 }
+
+// ---------------------------------------------------------------------------
+// Pre-RoPE Mean-Centered 4-Bit KV-Cache (`--kv-q4`, ~7.5x smaller than FP32!)
+// ---------------------------------------------------------------------------
+
+/// Quantize an even-length vector `src[src_off..src_off+len]` into packed interleaved 4-bit nibbles
+/// (`byte[p] = (q_even + 8) | ((q_odd + 8) << 4)`, `q in [-7..7]`) and return `f32` scale (`amax / 7.0`).
+pub fn quantize_kv_vec_q4(
+    src: [f32],
+    src_off: u64,
+    len: u64,
+    mut dst: [u8],
+    dst_off: u64,
+) -> f32 {
+    let amax = 0.0f32
+    for i in 0u64..len {
+        let a = std.f32.abs(src[src_off + i])
+        if a > amax { amax = a }
+    }
+    let sc = if amax > 0.0f32 { amax / 7.0f32 } else { 0.0f32 }
+    let inv = if sc > 0.0f32 { 7.0f32 / amax } else { 0.0f32 }
+    let half = len / 2u64
+    for p in 0u64..half {
+        let q0 = std.f32.clamp(std.f32.round(src[src_off + p * 2u64] * inv), -7.0f32, 7.0f32).to_i32() + 8i32
+        let q1 = std.f32.clamp(std.f32.round(src[src_off + p * 2u64 + 1u64] * inv), -7.0f32, 7.0f32).to_i32() + 8i32
+        dst[dst_off + p] = q0.to_u8() | (q1.to_u8() << 4u8)
+    }
+    sc
+}
+
+@inline
+priv fn dot_q4_packed_i8(
+    q_even: [i8],
+    q_odd: [i8],
+    q_sum_8: i32,
+    k_packed: [u8],
+    k_off: u64,
+    half: u64,
+) -> i32 {
+    let mask0f = std.simd.u8x16.splat(0x0Fu8)
+    let sh4 = std.simd.u8x16.splat(4u8)
+    let acc = std.simd.i32x4.splat(0i32)
+    let p: u64 = 0u64
+    while p + 16u64 <= half {
+        let pk = std.simd.u8x16.load_slice(k_packed, k_off + p)
+        let lo = pk & mask0f
+        let hi = (pk >> sh4) & mask0f
+        let qe = std.simd.i8x16.load_slice(q_even, p)
+        let qo = std.simd.i8x16.load_slice(q_odd, p)
+        acc = std.simd.u8x16.usdot(std.simd.u8x16.usdot(acc, lo, qe), hi, qo)
+        p += 16u64
+    }
+    let total = std.simd.i32x4.reduce_add(acc)
+    while p < half {
+        let b = k_packed[k_off + p]
+        let lo = (b & 0x0Fu8).to_i32()
+        let hi = ((b >> 4u8) & 0x0Fu8).to_i32()
+        total += lo * q_even[p].to_i32() + hi * q_odd[p].to_i32()
+        p += 1u64
+    }
+    total - q_sum_8
+}
+
+@inline
+priv fn dot_mean_probe(
+    probe_c: [f32],
+    probe_s: [f32],
+    rope_cos: [f32],
+    rope_sin: [f32],
+    c_off: u64,
+    half: u64,
+) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= half {
+        let pc = std.simd.f32x8.load_slice(probe_c, i)
+        let ps = std.simd.f32x8.load_slice(probe_s, i)
+        let rc = std.simd.f32x8.load_slice(rope_cos, c_off + i)
+        let rs = std.simd.f32x8.load_slice(rope_sin, c_off + i)
+        acc = std.simd.f32x8.fma(pc, rc, std.simd.f32x8.fma(ps, rs, acc))
+        i += 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(acc)
+    while i < half {
+        sum = std.f32.fma(probe_c[i], rope_cos[c_off + i], std.f32.fma(probe_s[i], rope_sin[c_off + i], sum))
+        i += 1u64
+    }
+    sum
+}
+
+priv fn decode_gqa_head_q4(
+    q: [f32],
+    q_off: u64,
+    k_q4: [u8],
+    k_scales: [f32],
+    k_mean: [f32],
+    k_mean_off: u64,
+    has_mean: bool,
+    v_q4: [u8],
+    v_scales: [f32],
+    rope_cos: [f32],
+    rope_sin: [f32],
+    neox: bool,
+    kv_head_base: u64,
+    sc_head_base: u64,
+    kv_len: u64,
+    head_dim: u64,
+    scale: f32,
+    mut out: [f32],
+    out_off: u64,
+) {
+    let half = head_dim / 2u64
+    for d in 0u64..head_dim {
+        out[out_off + d] = 0.0f32
+    }
+
+    let use_simd_q = head_dim <= 256u64
+    let q_even: [i8; 128] = [0i8; 128]
+    let q_odd: [i8; 128] = [0i8; 128]
+    let q_scale: f32 = 0.0f32
+    let q_sum_8: i32 = 0i32
+    if use_simd_q {
+        let q_amax: f32 = 0.0f32
+        for d in 0u64..head_dim {
+            let a = std.f32.abs(q[q_off + d])
+            if a > q_amax { q_amax = a }
+        }
+        q_scale = if q_amax > 0.0f32 { q_amax / 127.0f32 } else { 0.0f32 }
+        let q_inv = if q_scale > 0.0f32 { 127.0f32 / q_amax } else { 0.0f32 }
+        let qsum: i32 = 0i32
+        for p in 0u64..half {
+            let e = std.f32.clamp(std.f32.round(q[q_off + p * 2u64] * q_inv), -127.0f32, 127.0f32).to_i32()
+            let o = std.f32.clamp(std.f32.round(q[q_off + p * 2u64 + 1u64] * q_inv), -127.0f32, 127.0f32).to_i32()
+            q_even[p] = e.to_i8()
+            q_odd[p] = o.to_i8()
+            qsum += e + o
+        }
+        q_sum_8 = 8i32 * qsum
+    }
+
+    let probe_c: [f32; 128] = [0.0f32; 128]
+    let probe_s: [f32; 128] = [0.0f32; 128]
+    let use_mean = has_mean && half <= 128u64
+    if use_mean {
+        if !neox {
+            for j in 0u64..half {
+                let q0 = q[q_off + j * 2u64]
+                let q1 = q[q_off + j * 2u64 + 1u64]
+                let m0 = k_mean[k_mean_off + j * 2u64]
+                let m1 = k_mean[k_mean_off + j * 2u64 + 1u64]
+                probe_c[j] = q0 * m0 + q1 * m1
+                probe_s[j] = q1 * m0 - q0 * m1
+            }
+        } else {
+            for j in 0u64..half {
+                let q0 = q[q_off + j]
+                let q1 = q[q_off + j + half]
+                let m0 = k_mean[k_mean_off + j]
+                let m1 = k_mean[k_mean_off + j + half]
+                probe_c[j] = q0 * m0 + q1 * m1
+                probe_s[j] = q1 * m0 - q0 * m1
+            }
+        }
+    }
+
+    let m_i: f32 = -1.0e30f32
+    let l_i: f32 = 0.0f32
+    for t in 0u64..kv_len {
+        let kv_off = kv_head_base + t * half
+        let k_sc = k_scales[sc_head_base + t]
+        let dot_res = if use_simd_q {
+            dot_q4_packed_i8(q_even, q_odd, q_sum_8, k_q4, kv_off, half).to_f32() * (q_scale * k_sc)
+        } else {
+            let s_acc: f32 = 0.0f32
+            for p in 0u64..half {
+                let b = k_q4[kv_off + p]
+                let lo = ((b & 0x0Fu8).to_i32() - 8i32).to_f32()
+                let hi = (((b >> 4u8) & 0x0Fu8).to_i32() - 8i32).to_f32()
+                s_acc = std.f32.fma(q[q_off + p * 2u64], lo, std.f32.fma(q[q_off + p * 2u64 + 1u64], hi, s_acc))
+            }
+            s_acc * k_sc
+        }
+        let mean_corr = if use_mean {
+            dot_mean_probe(probe_c, probe_s, rope_cos, rope_sin, t * half, half)
+        } else {
+            0.0f32
+        }
+        let score = (dot_res + mean_corr) * scale
+
+        let m_new = if score > m_i { score } else { m_i }
+        let alpha = std.f32.exp(m_i - m_new)
+        let prob = std.f32.exp(score - m_new)
+        let pv = prob * v_scales[sc_head_base + t]
+        for p in 0u64..half {
+            let b = v_q4[kv_off + p]
+            let lo = ((b & 0x0Fu8).to_i32() - 8i32).to_f32()
+            let hi = (((b >> 4u8) & 0x0Fu8).to_i32() - 8i32).to_f32()
+            let o_idx = out_off + p * 2u64
+            out[o_idx] = std.f32.fma(pv, lo, out[o_idx] * alpha)
+            out[o_idx + 1u64] = std.f32.fma(pv, hi, out[o_idx + 1u64] * alpha)
+        }
+        l_i = l_i * alpha + prob
+        m_i = m_new
+    }
+
+    let inv_l = if l_i > 0.0f32 { 1.0f32 / l_i } else { 0.0f32 }
+    let v_inv = std.simd.f32x8.splat(inv_l)
+    let d: u64 = 0u64
+    while d + 8u64 <= head_dim {
+        let vo = std.simd.f32x8.load_slice(out, out_off + d) * v_inv
+        std.simd.f32x8.store_slice(vo, mut out, out_off + d)
+        d += 8u64
+    }
+    while d < head_dim {
+        out[out_off + d] = out[out_off + d] * inv_l
+        d += 1u64
+    }
+}
+
+/// Single-token GQA against a pre-RoPE mean-centered Q4 head-major KV cache (~7.5x smaller than FP32!).
+pub fn decode_gqa_q4(
+    q: [f32],
+    k_q4: [u8],
+    k_scales: [f32],
+    k_mean: [f32],
+    has_mean: bool,
+    v_q4: [u8],
+    v_scales: [f32],
+    rope: RopeCache,
+    neox: bool,
+    n_heads: u64,
+    n_kv_heads: u64,
+    max_seq: u64,
+    kv_len: u64,
+    head_dim: u64,
+    mut out: [f32],
+) fails { Error } {
+    if n_kv_heads == 0u64 || n_heads % n_kv_heads != 0u64 || (head_dim % 2u64) != 0u64 {
+        fail Error.InvalidShape { detail: "decode_gqa_q4 requires even head_dim and n_heads % n_kv_heads == 0" }
+    }
+    if kv_len > max_seq {
+        fail Error.IndexOutOfBounds { index: kv_len, len: max_seq }
+    }
+    let half = head_dim / 2u64
+    let q_need = n_heads * head_dim
+    let kv_need = n_kv_heads * max_seq * half
+    let sc_need = n_kv_heads * max_seq
+    if q.len() < q_need || out.len() < q_need {
+        fail Error.BufferTooSmall { expected: q_need, actual: out.len() }
+    }
+    if k_q4.len() < kv_need || v_q4.len() < kv_need || k_scales.len() < sc_need || v_scales.len() < sc_need {
+        fail Error.BufferTooSmall { expected: kv_need, actual: k_q4.len() }
+    }
+    if has_mean && k_mean.len() < n_kv_heads * head_dim {
+        fail Error.BufferTooSmall { expected: n_kv_heads * head_dim, actual: k_mean.len() }
+    }
+    if kv_len == 0u64 || head_dim == 0u64 { return }
+    let kv_mul = n_heads / n_kv_heads
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f64().to_f32())
+    let kv_head_stride = max_seq * half
+    for h in 0u64..n_heads {
+        let kv_h = h / kv_mul
+        decode_gqa_head_q4(
+            q, h * head_dim,
+            k_q4, k_scales, k_mean, kv_h * head_dim, has_mean,
+            v_q4, v_scales,
+            rope.cos, rope.sin, neox,
+            kv_h * kv_head_stride, kv_h * max_seq,
+            kv_len, head_dim, scale,
+            mut out, h * head_dim,
+        )
+    }
+}
+
+/// Multi-core single-token GQA decode against a pre-RoPE mean-centered Q4 KV cache, sharded across query heads.
+pub fn par_decode_gqa_q4(
+    q: [f32],
+    k_q4: [u8],
+    k_scales: [f32],
+    k_mean: [f32],
+    has_mean: bool,
+    v_q4: [u8],
+    v_scales: [f32],
+    rope: RopeCache,
+    neox: bool,
+    n_heads: u64,
+    n_kv_heads: u64,
+    max_seq: u64,
+    kv_len: u64,
+    head_dim: u64,
+    mut out: [f32],
+) needs { std.tasks.Tasks } fails { Error } {
+    if n_kv_heads == 0u64 || n_heads % n_kv_heads != 0u64 || (head_dim % 2u64) != 0u64 {
+        fail Error.InvalidShape { detail: "par_decode_gqa_q4 requires even head_dim and n_heads % n_kv_heads == 0" }
+    }
+    if kv_len > max_seq {
+        fail Error.IndexOutOfBounds { index: kv_len, len: max_seq }
+    }
+    let half = head_dim / 2u64
+    let q_need = n_heads * head_dim
+    let kv_need = n_kv_heads * max_seq * half
+    let sc_need = n_kv_heads * max_seq
+    if q.len() < q_need || out.len() < q_need {
+        fail Error.BufferTooSmall { expected: q_need, actual: out.len() }
+    }
+    if k_q4.len() < kv_need || v_q4.len() < kv_need || k_scales.len() < sc_need || v_scales.len() < sc_need {
+        fail Error.BufferTooSmall { expected: kv_need, actual: k_q4.len() }
+    }
+    if has_mean && k_mean.len() < n_kv_heads * head_dim {
+        fail Error.BufferTooSmall { expected: n_kv_heads * head_dim, actual: k_mean.len() }
+    }
+    if kv_len == 0u64 || head_dim == 0u64 { return }
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || n_heads <= 1u64 || n_heads * kv_len * head_dim < 16384u64 {
+        decode_gqa_q4(q, k_q4, k_scales, k_mean, has_mean, v_q4, v_scales, rope, neox, n_heads, n_kv_heads, max_seq, kv_len, head_dim, mut out)?
+        return
+    }
+    let kv_mul = n_heads / n_kv_heads
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f64().to_f32())
+    let kv_head_stride = max_seq * half
+    let heads_per_chunk = (n_heads + w - 1u64) / w
+    std.tasks.par_for_chunks_mut(mut out[0u64..q_need], heads_per_chunk * head_dim, |chunk_idx: u64, mut out_chunk: [f32]| -> () {
+        let h0 = chunk_idx * heads_per_chunk
+        let nh_chunk = out_chunk.len() / head_dim
+        for local_h in 0u64..nh_chunk {
+            let h = h0 + local_h
+            let kv_h = h / kv_mul
+            decode_gqa_head_q4(
+                q, h * head_dim,
+                k_q4, k_scales, k_mean, kv_h * head_dim, has_mean,
+                v_q4, v_scales,
+                rope.cos, rope.sin, neox,
+                kv_h * kv_head_stride, kv_h * max_seq,
+                kv_len, head_dim, scale,
+                mut out_chunk, local_h * head_dim,
+            )
+        }
+    })
+}
+
 

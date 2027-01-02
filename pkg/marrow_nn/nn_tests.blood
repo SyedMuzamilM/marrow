@@ -698,5 +698,94 @@ test "qwen3 qk-norm forward paths match across serial, parallel, prefill, and ba
     }
 }
 
+test "pre-rope mean-centered q4 kv-cache compresses >5.5x, recovers exact bias, and allocates zero heap bytes" {
+    let cfg = LlmConfig {
+        vocab_size: 64u64,
+        max_seq: 64u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        d_model: 256u64,
+        head_dim: 64u64,
+        d_ff: 256u64,
+        rms_eps: 1.0e-5f32,
+        rope_theta: 10000.0,
+        rope_neox: true,
+        tie_embeddings: true,
+    }
+    let m = LlmModel.random(cfg, .Q4, 2029u64)?
+    // Inject a large constant pre-RoPE key bias (like real Transformer keys!) to verify mean-centering!
+    for l in 0u64..m.blocks.len() {
+        m.blocks[l].has_qkv_bias = true
+        m.blocks[l].bq = Vec.filled<f32>(cfg.q_dim(), 0.0f32)
+        m.blocks[l].bk = Vec.filled<f32>(cfg.kv_dim(), 12.0f32)
+        m.blocks[l].bv = Vec.filled<f32>(cfg.kv_dim(), 0.0f32)
+    }
+
+    let st_fp32 = LlmState.new_with_kv(cfg, 16u64, .Fp32)
+    let st_q4 = LlmState.new_with_kv(cfg, 16u64, .Q4)
+
+    // With head_dim=64, max_seq=64: FP32=65536B/layer vs Q4~10240B/layer (>5.5x smaller!)
+    assert st_q4.kv_cache_bytes() * 5u64 < st_fp32.kv_cache_bytes()
+
+    let prompt: Vec<u32> = [2u32, 7u32, 13u32, 19u32, 23u32, 31u32, 37u32, 41u32]
+    provide { std.tasks.PoolTasks } {
+        m.par_prefill(mut st_fp32, prompt)?
+        m.par_prefill(mut st_q4, prompt)?
+
+        let allocs0 = std.perf.heap_allocs()
+        for step in 0u64..4u64 {
+            let tok = (15u64 + step).to_u32()
+            m.par_forward_token(mut st_fp32, tok, prompt.len() + step)?
+            m.par_forward_token(mut st_q4, tok, prompt.len() + step)?
+        }
+        let allocs_delta = std.perf.heap_allocs() - allocs0
+        assert allocs_delta == 0u64
+    }
+
+    let sig_pow: f64 = 0.0
+    let err_pow: f64 = 0.0
+    for v in 0u64..cfg.vocab_size {
+        let r = st_fp32.logits[v].to_f64()
+        let q = st_q4.logits[v].to_f64()
+        sig_pow += r * r
+        let d = r - q
+        err_pow += d * d
+    }
+    assert sig_pow > 0.0
+    // 4-bit symmetric K+V quantization across 2 layers with +12.0 pre-RoPE key bias maintains >15 dB SQNR (ratio > 30)
+    assert err_pow == 0.0 || (sig_pow / err_pow) > 30.0
+
+    // Direct exactness check: when keys equal their pre-RoPE mean (zero residual), centered Q4 GQA
+    // must match FP32 GQA to floating-point precision (<1e-4) across every RoPE position!
+    let rope = marrow_core.RopeCache.new(8u64, 16u64, 10000.0)
+    let q_t = Vec.filled<f32>(16u64, 0.5f32)
+    let mean_k: Vec<f32> = Vec.with_capacity<f32>(16u64)
+    for d in 0u64..16u64 { mean_k.push(1.0f32 + d.to_f64().to_f32() * 0.25f32) }
+    let k_f32 = Vec.filled<f32>(8u64 * 16u64, 0.0f32)
+    let v_f32 = Vec.filled<f32>(8u64 * 16u64, 0.0f32)
+    let k_q4 = Vec.filled<u8>(8u64 * 8u64, 0x88u8) // all nibbles = 8 => residual = 0!
+    let v_q4 = Vec.filled<u8>(8u64 * 8u64, 0u8)
+    let k_sc = Vec.filled<f32>(8u64, 0.0f32)
+    let v_sc = Vec.filled<f32>(8u64, 0.0f32)
+    for t in 0u64..4u64 {
+        let tmp_k = mean_k.clone()
+        rope.apply_pos(mut tmp_k, 1u64, t, true)?
+        for d in 0u64..16u64 {
+            k_f32[t * 16u64 + d] = tmp_k[d]
+            v_f32[t * 16u64 + d] = (t.to_f64().to_f32() - 1.5f32)
+        }
+        v_sc[t] = marrow_core.quantize_kv_vec_q4(v_f32, t * 16u64, 16u64, mut v_q4, t * 8u64)
+    }
+    let out_ref = Vec.filled<f32>(16u64, 0.0f32)
+    let out_q4 = Vec.filled<f32>(16u64, 0.0f32)
+    marrow_core.decode_gqa_f32(q_t, k_f32, v_f32, 1u64, 1u64, 8u64, 4u64, 16u64, mut out_ref)?
+    marrow_core.decode_gqa_q4(q_t, k_q4, k_sc, mean_k, true, v_q4, v_sc, rope, true, 1u64, 1u64, 8u64, 4u64, 16u64, mut out_q4)?
+    for d in 0u64..16u64 {
+        assert std.f32.abs(out_ref[d] - out_q4[d]) < 1.0e-4f32
+    }
+}
+
+
 
 

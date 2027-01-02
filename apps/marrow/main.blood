@@ -39,8 +39,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out_line("USAGE:")
     out_line("  marrow info                                    Hardware, Metal/CUDA/AMX & RSS telemetry")
     out_line("  marrow doctor [--json]                         System & runtime diagnostic check")
-    out_line("  marrow run --model FILE.gguf [--prompt TEXT] [--max-tokens N] [--ctx N] [--temp F] [--top-k K] [--top-p P] [--min-p M] [--rep-penalty R] [--kv-f16|--kv-q8] [--spec] [--spec-draft N] [--seed S]")
-    out_line("  marrow bench-llm [--size 15m|42m|110m|1.1b|1.5b] [--quant fp32|f16|q8|q4|all] [--tokens N] [--prompt-len P] [--kv-f16|--kv-q8] [--spec] [--spec-draft N]")
+    out_line("  marrow run --model FILE.gguf [--prompt TEXT] [--max-tokens N] [--ctx N] [--temp F] [--top-k K] [--top-p P] [--min-p M] [--rep-penalty R] [--kv-f16|--kv-q8|--kv-q4] [--spec] [--spec-draft N] [--seed S]")
+    out_line("  marrow bench-llm [--size 15m|42m|110m|1.1b|1.5b|1.7b] [--quant fp32|f16|q8|q4|all] [--tokens N] [--prompt-len P] [--kv-f16|--kv-q8|--kv-q4] [--spec] [--spec-draft N]")
     out_line("  marrow train-mlp [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw] [--epochs N]")
     out_line("  marrow train-gpt [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw] [--steps N] [--save FILE]")
     out_line("  marrow demo-lora                               QLoRA Q8_0 + Rank-4 low-memory fine-tuning demo")
@@ -116,6 +116,7 @@ priv fn kv_dtype_label(kv: marrow_nn.KvDtype) -> str {
         .Fp32 => "FP32",
         .F16 => "F16",
         .Q8 => "Q8",
+        .Q4 => "Q4-Centered",
     }
 }
 
@@ -134,7 +135,7 @@ priv fn run_doctor(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks, marrow_g
     if as_json {
         let m_s = if has_metal { "true" } else { "false" }
         let a_s = if has_accel { "true" } else { "false" }
-        out_line("{\"version\":\"0.0.2\",\"blood\":\"0.0.30\",\"cpu_threads\":${threads},\"metal\":${m_s},\"metal_device\":\"${metal_dev}\",\"cuda_status\":${cuda_st},\"cuda_device\":\"${cuda_dev}\",\"accelerate\":${a_s},\"active_backend\":\"${st.name}\",\"rss_bytes\":${rss},\"peak_rss_bytes\":${peak},\"gguf_types\":[\"F32\",\"F16\",\"BF16\",\"Q8_0\",\"Q4_0\",\"Q3_K\",\"Q4_K\",\"Q5_K\",\"Q6_K\"],\"kv_cache_modes\":[\"fp32\",\"f16\",\"q8\"]}")
+        out_line("{\"version\":\"0.0.2\",\"blood\":\"0.0.30\",\"cpu_threads\":${threads},\"metal\":${m_s},\"metal_device\":\"${metal_dev}\",\"cuda_status\":${cuda_st},\"cuda_device\":\"${cuda_dev}\",\"accelerate\":${a_s},\"active_backend\":\"${st.name}\",\"rss_bytes\":${rss},\"peak_rss_bytes\":${peak},\"gguf_types\":[\"F32\",\"F16\",\"BF16\",\"Q8_0\",\"Q4_0\",\"Q3_K\",\"Q4_K\",\"Q5_K\",\"Q6_K\"],\"kv_cache_modes\":[\"fp32\",\"f16\",\"q8\",\"q4\"]}")
         return
     }
 
@@ -147,7 +148,7 @@ priv fn run_doctor(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks, marrow_g
     out_line("  Accelerate AMX  : ${if has_accel { "available" } else { "not available" }}")
     out_line("  SIMD Kernels    : f32x8/f32x4 FMA + u8x32.usdot (Q4_0) + i8x32.sdot (Q8_0)")
     out_line("  GGUF Support    : v2/v3 zero-copy mmap, parallel decode (F32, F16, BF16, Q8_0, Q4_0, Q3_K, Q4_K, Q5_K, Q6_K)")
-    out_line("  KV-Cache Modes  : FP32 (1x), --kv-f16 (2x), --kv-q8 (4x symmetric INT8)")
+    out_line("  KV-Cache Modes  : FP32 (1x), --kv-f16 (2x), --kv-q8 (4x INT8), --kv-q4 (~7.5x pre-RoPE centered INT4)")
     out_line("  Process RSS     : ${fmt_mib(rss)} (peak ${fmt_mib(peak)})")
 }
 
@@ -474,9 +475,10 @@ priv fn run_llm_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Ta
     let top_p = parse_flag_f32(rest, "--top-p", 0.9f32)
     let min_p = parse_flag_f32(rest, "--min-p", 0.05f32)
     let rep_pen = parse_flag_f32(rest, "--rep-penalty", 1.1f32)
+    let kv_q4 = has_flag(rest, "--kv-q4")
     let kv_q8 = has_flag(rest, "--kv-q8")
     let kv_f16 = has_flag(rest, "--kv-f16")
-    let kv_dtype: marrow_nn.KvDtype = if kv_q8 { .Q8 } else if kv_f16 { .F16 } else { .Fp32 }
+    let kv_dtype: marrow_nn.KvDtype = if kv_q4 { .Q4 } else if kv_q8 { .Q8 } else if kv_f16 { .F16 } else { .Fp32 }
     let use_spec = has_flag(rest, "--spec")
     let spec_draft = parse_flag_u64(rest, "--spec-draft", 5u64)
     let seed = parse_flag_u64(rest, "--seed", 42u64)
@@ -713,9 +715,10 @@ priv fn run_bench_llm(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks } fail
     let quant = parse_flag_str(rest, "--quant", "all")
     let prompt_len = parse_flag_u64(rest, "--prompt-len", 32u64)
     let decode_tokens = parse_flag_u64(rest, "--tokens", 64u64)
+    let kv_q4 = has_flag(rest, "--kv-q4")
     let kv_q8 = has_flag(rest, "--kv-q8")
     let kv_f16 = has_flag(rest, "--kv-f16")
-    let kv_dtype: marrow_nn.KvDtype = if kv_q8 { .Q8 } else if kv_f16 { .F16 } else { .Fp32 }
+    let kv_dtype: marrow_nn.KvDtype = if kv_q4 { .Q4 } else if kv_q8 { .Q8 } else if kv_f16 { .F16 } else { .Fp32 }
     let use_spec = has_flag(rest, "--spec")
     let spec_draft = parse_flag_u64(rest, "--spec-draft", 5u64)
 
