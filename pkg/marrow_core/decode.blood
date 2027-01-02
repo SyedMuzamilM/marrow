@@ -570,3 +570,221 @@ pub fn par_decode_gqa_f16(
         }
     })
 }
+
+/// Quantize a single vector `src[src_off..src_off+len]` symmetrically into `dst[dst_off..dst_off+len]`
+/// and return the per-vector f32 scale (`amax / 127.0`). Used for 4x-compressed Q8 KV-cache!
+pub fn quantize_kv_vec_q8(
+    src: [f32],
+    src_off: u64,
+    len: u64,
+    mut dst: [i8],
+    dst_off: u64,
+) -> f32 {
+    let amax = 0.0f32
+    for i in 0u64..len {
+        let a = std.f32.abs(src[src_off + i])
+        if a > amax { amax = a }
+    }
+    let sc = if amax > 0.0f32 { amax / 127.0f32 } else { 0.0f32 }
+    let inv = if sc > 0.0f32 { 127.0f32 / amax } else { 0.0f32 }
+    for i in 0u64..len {
+        let qv = std.f32.clamp(std.f32.round(src[src_off + i] * inv), -127.0f32, 127.0f32).to_i32()
+        dst[dst_off + i] = qv.to_i8()
+    }
+    sc
+}
+
+@inline
+priv fn dot_f32_i8(a: [f32], a_off: u64, b: [i8], b_off: u64, n: u64) -> f32 {
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let va = std.simd.f32x8.load_slice(a, a_off + i)
+        let vb = std.simd.f32x8.from_array([
+            b[b_off + i].to_i32().to_f32(),
+            b[b_off + i + 1u64].to_i32().to_f32(),
+            b[b_off + i + 2u64].to_i32().to_f32(),
+            b[b_off + i + 3u64].to_i32().to_f32(),
+            b[b_off + i + 4u64].to_i32().to_f32(),
+            b[b_off + i + 5u64].to_i32().to_f32(),
+            b[b_off + i + 6u64].to_i32().to_f32(),
+            b[b_off + i + 7u64].to_i32().to_f32(),
+        ])
+        acc0 = std.simd.f32x8.fma(va, vb, acc0)
+        i += 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(acc0)
+    while i < n {
+        sum = std.f32.fma(a[a_off + i], b[b_off + i].to_i32().to_f32(), sum)
+        i += 1u64
+    }
+    sum
+}
+
+priv fn decode_gqa_head_q8(
+    q: [f32],
+    q_off: u64,
+    k_q8: [i8],
+    k_scales: [f32],
+    v_q8: [i8],
+    v_scales: [f32],
+    kv_head_base: u64,
+    sc_head_base: u64,
+    kv_len: u64,
+    head_dim: u64,
+    scale: f32,
+    mut out: [f32],
+    out_off: u64,
+) {
+    for d in 0u64..head_dim {
+        out[out_off + d] = 0.0f32
+    }
+    let m_i: f32 = -1.0e30f32
+    let l_i: f32 = 0.0f32
+    for t in 0u64..kv_len {
+        let kv_off = kv_head_base + t * head_dim
+        let score = dot_f32_i8(q, q_off, k_q8, kv_off, head_dim) * (k_scales[sc_head_base + t] * scale)
+        let m_new = if score > m_i { score } else { m_i }
+        let alpha = std.f32.exp(m_i - m_new)
+        let prob = std.f32.exp(score - m_new)
+        let pv = prob * v_scales[sc_head_base + t]
+        let v_alpha = std.simd.f32x8.splat(alpha)
+        let v_pv = std.simd.f32x8.splat(pv)
+        let d: u64 = 0u64
+        while d + 8u64 <= head_dim {
+            let vo = std.simd.f32x8.load_slice(out, out_off + d) * v_alpha
+            let vv = std.simd.f32x8.from_array([
+                v_q8[kv_off + d].to_i32().to_f32(),
+                v_q8[kv_off + d + 1u64].to_i32().to_f32(),
+                v_q8[kv_off + d + 2u64].to_i32().to_f32(),
+                v_q8[kv_off + d + 3u64].to_i32().to_f32(),
+                v_q8[kv_off + d + 4u64].to_i32().to_f32(),
+                v_q8[kv_off + d + 5u64].to_i32().to_f32(),
+                v_q8[kv_off + d + 6u64].to_i32().to_f32(),
+                v_q8[kv_off + d + 7u64].to_i32().to_f32(),
+            ])
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(v_pv, vv, vo), mut out, out_off + d)
+            d += 8u64
+        }
+        while d < head_dim {
+            out[out_off + d] = std.f32.fma(pv, v_q8[kv_off + d].to_i32().to_f32(), out[out_off + d] * alpha)
+            d += 1u64
+        }
+        l_i = l_i * alpha + prob
+        m_i = m_new
+    }
+    let inv_l = if l_i > 0.0f32 { 1.0f32 / l_i } else { 0.0f32 }
+    let v_inv = std.simd.f32x8.splat(inv_l)
+    let d: u64 = 0u64
+    while d + 8u64 <= head_dim {
+        let vo = std.simd.f32x8.load_slice(out, out_off + d) * v_inv
+        std.simd.f32x8.store_slice(vo, mut out, out_off + d)
+        d += 8u64
+    }
+    while d < head_dim {
+        out[out_off + d] = out[out_off + d] * inv_l
+        d += 1u64
+    }
+}
+
+/// Single-token GQA against a symmetric Q8 head-major KV cache (4x smaller than FP32, 2x smaller than F16!).
+pub fn decode_gqa_q8(
+    q: [f32],
+    k_q8: [i8],
+    k_scales: [f32],
+    v_q8: [i8],
+    v_scales: [f32],
+    n_heads: u64,
+    n_kv_heads: u64,
+    max_seq: u64,
+    kv_len: u64,
+    head_dim: u64,
+    mut out: [f32],
+) fails { Error } {
+    if n_kv_heads == 0u64 || n_heads % n_kv_heads != 0u64 {
+        fail Error.InvalidShape { detail: "n_heads must be divisible by n_kv_heads" }
+    }
+    if kv_len > max_seq {
+        fail Error.IndexOutOfBounds { index: kv_len, len: max_seq }
+    }
+    let q_need = n_heads * head_dim
+    let kv_need = n_kv_heads * max_seq * head_dim
+    let sc_need = n_kv_heads * max_seq
+    if q.len() < q_need || out.len() < q_need {
+        fail Error.BufferTooSmall { expected: q_need, actual: out.len() }
+    }
+    if k_q8.len() < kv_need || v_q8.len() < kv_need || k_scales.len() < sc_need || v_scales.len() < sc_need {
+        fail Error.BufferTooSmall { expected: kv_need, actual: k_q8.len() }
+    }
+    if kv_len == 0u64 || head_dim == 0u64 { return }
+    let kv_mul = n_heads / n_kv_heads
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f64().to_f32())
+    let kv_head_stride = max_seq * head_dim
+    for h in 0u64..n_heads {
+        let kv_h = h / kv_mul
+        decode_gqa_head_q8(
+            q, h * head_dim,
+            k_q8, k_scales, v_q8, v_scales,
+            kv_h * kv_head_stride, kv_h * max_seq,
+            kv_len, head_dim, scale,
+            mut out, h * head_dim,
+        )
+    }
+}
+
+/// Multi-core single-token GQA decode against a symmetric Q8 KV cache, sharded across query heads.
+pub fn par_decode_gqa_q8(
+    q: [f32],
+    k_q8: [i8],
+    k_scales: [f32],
+    v_q8: [i8],
+    v_scales: [f32],
+    n_heads: u64,
+    n_kv_heads: u64,
+    max_seq: u64,
+    kv_len: u64,
+    head_dim: u64,
+    mut out: [f32],
+) needs { std.tasks.Tasks } fails { Error } {
+    if n_kv_heads == 0u64 || n_heads % n_kv_heads != 0u64 {
+        fail Error.InvalidShape { detail: "n_heads must be divisible by n_kv_heads" }
+    }
+    if kv_len > max_seq {
+        fail Error.IndexOutOfBounds { index: kv_len, len: max_seq }
+    }
+    let q_need = n_heads * head_dim
+    let kv_need = n_kv_heads * max_seq * head_dim
+    let sc_need = n_kv_heads * max_seq
+    if q.len() < q_need || out.len() < q_need {
+        fail Error.BufferTooSmall { expected: q_need, actual: out.len() }
+    }
+    if k_q8.len() < kv_need || v_q8.len() < kv_need || k_scales.len() < sc_need || v_scales.len() < sc_need {
+        fail Error.BufferTooSmall { expected: kv_need, actual: k_q8.len() }
+    }
+    if kv_len == 0u64 || head_dim == 0u64 { return }
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || n_heads <= 1u64 || n_heads * kv_len * head_dim < 16384u64 {
+        decode_gqa_q8(q, k_q8, k_scales, v_q8, v_scales, n_heads, n_kv_heads, max_seq, kv_len, head_dim, mut out)?
+        return
+    }
+    let kv_mul = n_heads / n_kv_heads
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f64().to_f32())
+    let kv_head_stride = max_seq * head_dim
+    let heads_per_chunk = (n_heads + w - 1u64) / w
+    std.tasks.par_for_chunks_mut(mut out[0u64..q_need], heads_per_chunk * head_dim, |chunk_idx: u64, mut out_chunk: [f32]| -> () {
+        let h0 = chunk_idx * heads_per_chunk
+        let nh_chunk = out_chunk.len() / head_dim
+        for local_h in 0u64..nh_chunk {
+            let h = h0 + local_h
+            let kv_h = h / kv_mul
+            decode_gqa_head_q8(
+                q, h * head_dim,
+                k_q8, k_scales, v_q8, v_scales,
+                kv_h * kv_head_stride, kv_h * max_seq,
+                kv_len, head_dim, scale,
+                mut out_chunk, local_h * head_dim,
+            )
+        }
+    })
+}
+

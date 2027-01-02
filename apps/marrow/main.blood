@@ -34,12 +34,13 @@ priv fn fmt_kib(bytes: u64) -> str {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    out_line("Marrow v0.2.0 — Ultra-Fast, Zero-Alloc ML & LLM Inference Engine in Blood 0.0.30")
+    out_line("Marrow v0.0.2 — Ultra-Fast, Zero-Alloc ML & LLM Inference Engine in Blood 0.0.30")
     out_line("")
     out_line("USAGE:")
     out_line("  marrow info                                    Hardware, Metal/CUDA/AMX & RSS telemetry")
-    out_line("  marrow run --model FILE.gguf [--prompt TEXT] [--max-tokens N] [--temp F] [--top-k K] [--top-p P] [--min-p M] [--rep-penalty R] [--kv-f16] [--seed S]")
-    out_line("  marrow bench-llm [--size 15m|42m|110m] [--quant fp32|f16|q8|q4|all] [--tokens N] [--prompt-len P] [--kv-f16]")
+    out_line("  marrow doctor [--json]                         System & runtime diagnostic check")
+    out_line("  marrow run --model FILE.gguf [--prompt TEXT] [--max-tokens N] [--ctx N] [--temp F] [--top-k K] [--top-p P] [--min-p M] [--rep-penalty R] [--kv-f16|--kv-q8] [--seed S]")
+    out_line("  marrow bench-llm [--size 15m|42m|110m|1.1b|1.5b] [--quant fp32|f16|q8|q4|all] [--tokens N] [--prompt-len P] [--kv-f16|--kv-q8]")
     out_line("  marrow train-mlp [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw] [--epochs N]")
     out_line("  marrow train-gpt [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw] [--steps N] [--save FILE]")
     out_line("  marrow demo-lora                               QLoRA Q8_0 + Rank-4 low-memory fine-tuning demo")
@@ -108,6 +109,46 @@ priv fn run_info() needs { std.sys.Stdio, marrow_gpu.Sys, marrow_core.Compute } 
     let peak = std.perf.peak_rss_bytes() ?? 0u64
     out_line("  Process Current RSS  : ${fmt_mib(rss)}")
     out_line("  Process Peak RSS     : ${fmt_mib(peak)}")
+}
+
+priv fn kv_dtype_label(kv: marrow_nn.KvDtype) -> str {
+    match kv {
+        .Fp32 => "FP32",
+        .F16 => "F16",
+        .Q8 => "Q8",
+    }
+}
+
+priv fn run_doctor(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks, marrow_gpu.Sys, marrow_core.Compute } {
+    let as_json = has_flag(rest, "--json")
+    let threads = std.tasks.Tasks.width()
+    let has_metal = marrow_gpu.metal_available()
+    let cuda_st = marrow_gpu.cuda_status()
+    let has_accel = marrow_gpu.accelerate_available()
+    let st = marrow_core.Compute.backend_stats()
+    let rss = std.perf.rss_bytes() ?? 0u64
+    let peak = std.perf.peak_rss_bytes() ?? 0u64
+    let metal_dev = if has_metal { marrow_gpu.query_device_name(1i32) } else { "none" }
+    let cuda_dev = if cuda_st == 1i32 { marrow_gpu.query_device_name(3i32) } else { "none" }
+
+    if as_json {
+        let m_s = if has_metal { "true" } else { "false" }
+        let a_s = if has_accel { "true" } else { "false" }
+        out_line("{\"version\":\"0.0.2\",\"blood\":\"0.0.30\",\"cpu_threads\":${threads},\"metal\":${m_s},\"metal_device\":\"${metal_dev}\",\"cuda_status\":${cuda_st},\"cuda_device\":\"${cuda_dev}\",\"accelerate\":${a_s},\"active_backend\":\"${st.name}\",\"rss_bytes\":${rss},\"peak_rss_bytes\":${peak},\"gguf_types\":[\"F32\",\"F16\",\"BF16\",\"Q8_0\",\"Q4_0\",\"Q4_K\",\"Q6_K\"],\"kv_cache_modes\":[\"fp32\",\"f16\",\"q8\"]}")
+        return
+    }
+
+    out_line("=== Marrow Doctor (v0.0.2 / Blood 0.0.30) ===")
+    out_line("  Status          : OK (zero-GC native binary)")
+    out_line("  CPU Threads     : ${threads} worker threads (PoolTasks)")
+    out_line("  Active Backend  : ${st.name}")
+    out_line("  Apple Metal     : ${if has_metal { metal_dev } else { "not available" }}")
+    out_line("  NVIDIA CUDA     : ${if cuda_st == 1i32 { cuda_dev } else if cuda_st == -1i32 { "init failed (status=-1)" } else { "not available (dlopen ready)" }}")
+    out_line("  Accelerate AMX  : ${if has_accel { "available" } else { "not available" }}")
+    out_line("  SIMD Kernels    : f32x8/f32x4 FMA + u8x32.usdot (Q4_0) + i8x32.sdot (Q8_0)")
+    out_line("  GGUF Support    : v2/v3 zero-copy mmap, parallel decode (F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q6_K)")
+    out_line("  KV-Cache Modes  : FP32 (1x), --kv-f16 (2x), --kv-q8 (4x symmetric INT8)")
+    out_line("  Process RSS     : ${fmt_mib(rss)} (peak ${fmt_mib(peak)})")
 }
 
 priv fn run_mlp_inner(optim_name: str, epochs: u64) needs { std.sys.Stdio, marrow_core.Compute } fails { marrow_core.Error } {
@@ -433,12 +474,14 @@ priv fn run_llm_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Ta
     let top_p = parse_flag_f32(rest, "--top-p", 0.9f32)
     let min_p = parse_flag_f32(rest, "--min-p", 0.05f32)
     let rep_pen = parse_flag_f32(rest, "--rep-penalty", 1.1f32)
+    let kv_q8 = has_flag(rest, "--kv-q8")
     let kv_f16 = has_flag(rest, "--kv-f16")
+    let kv_dtype: marrow_nn.KvDtype = if kv_q8 { .Q8 } else if kv_f16 { .F16 } else { .Fp32 }
     let seed = parse_flag_u64(rest, "--seed", 42u64)
     let ctx_override = parse_flag_u64(rest, "--ctx", 0u64)
 
     let t_load0 = std.perf.now_ns()
-    let (model, tok) = marrow_io.load_gguf_llm(model_path) catch {
+    let (model, tok) = marrow_io.par_load_gguf_llm(model_path) catch {
         marrow_io.GgufError.BadMagic => { out_line("error: ${model_path} is not a valid GGUF file"); return },
         marrow_io.GgufError.UnsupportedVersion { version } => { out_line("error: unsupported GGUF version ${version}"); return },
         marrow_io.GgufError.Truncated => { out_line("error: truncated GGUF file"); return },
@@ -464,7 +507,7 @@ priv fn run_llm_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Ta
         prompt_ids.push(if tok.bos_id != marrow_nn.NO_TOKEN { tok.bos_id } else { 0u32 })
     }
     let chunk_cap = if prompt_ids.len() < 64u64 { prompt_ids.len() } else { 64u64 }
-    let st = marrow_nn.LlmState.new(cfg, chunk_cap, kv_f16)
+    let st = marrow_nn.LlmState.new_with_kv(cfg, chunk_cap, kv_dtype)
     let sampler = marrow_nn.Sampler.new(cfg.vocab_size)
     let scfg = marrow_nn.SamplerConfig {
         temperature: temp,
@@ -477,10 +520,10 @@ priv fn run_llm_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Ta
     let rng = std.rand.seeded(seed)
     let threads = std.tasks.Tasks.width()
 
-    out_line("=== Marrow LLM Inference (GGUF Zero-Copy mmap) ===")
+    out_line("=== Marrow LLM Inference (GGUF Zero-Copy mmap, Parallel Decode) ===")
     out_line("  Model       : ${model_path} (loaded in ${fmt_fixed2(load_ms)} ms)")
     out_line("  Arch        : ${cfg.n_layers}L | D=${cfg.d_model} | FF=${cfg.d_ff} | H=${cfg.n_heads} (KV=${cfg.n_kv_heads}) | V=${cfg.vocab_size} | Ctx=${cfg.max_seq}")
-    out_line("  Memory      : Weights ${fmt_mib(model.weight_bytes())} | KV-Cache ${fmt_mib(st.kv_cache_bytes())} (${if kv_f16 { "F16" } else { "FP32" }}) | Threads: ${threads}")
+    out_line("  Memory      : Weights ${fmt_mib(model.weight_bytes())} | KV-Cache ${fmt_mib(st.kv_cache_bytes())} (${kv_dtype_label(kv_dtype)}) | Threads: ${threads}")
     out_line("")
 
     let t_pf0 = std.perf.now_ns()
@@ -534,10 +577,10 @@ priv fn bench_one_llm_quant(
     kind: marrow_nn.WeightKind,
     prompt_len: u64,
     decode_tokens: u64,
-    kv_f16: bool,
+    kv_dtype: marrow_nn.KvDtype,
 ) needs { std.sys.Stdio, std.tasks.Tasks } fails { marrow_core.Error } {
     let model = marrow_nn.LlmModel.random(cfg, kind, 1337u64)?
-    let st = marrow_nn.LlmState.new(cfg, prompt_len, kv_f16)
+    let st = marrow_nn.LlmState.new_with_kv(cfg, prompt_len, kv_dtype)
     let sampler = marrow_nn.Sampler.new(cfg.vocab_size)
     let scfg = marrow_nn.SamplerConfig.greedy()
     let rng = std.rand.seeded(7u64)
@@ -575,7 +618,7 @@ priv fn bench_one_llm_quant(
     let ms_tok = (t_dec_ns.to_f64() / decode_tokens.to_f64()) / 1_000_000.0
     let peak = std.perf.peak_rss_bytes() ?? 0u64
 
-    out_line("  [${label}] Weights: ${fmt_mib(model.weight_bytes())} | KV(${if kv_f16 { "F16" } else { "F32" }}): ${fmt_mib(st.kv_cache_bytes())} | Peak RSS: ${fmt_mib(peak)}")
+    out_line("  [${label}] Weights: ${fmt_mib(model.weight_bytes())} | KV(${kv_dtype_label(kv_dtype)}): ${fmt_mib(st.kv_cache_bytes())} | Peak RSS: ${fmt_mib(peak)}")
     out_line("         Prefill (${prompt_len} tok): ${fmt_fixed2(pf_tps)} tok/s (${fmt_fixed2(pf_ms)} ms TTFT) | Decode (${decode_tokens} tok): ${fmt_fixed2(dec_tps)} tok/s (${fmt_fixed2(ms_tok)} ms/tok) | Heap Allocs: ${allocs_delta}")
 }
 
@@ -584,7 +627,9 @@ priv fn run_bench_llm(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks } fail
     let quant = parse_flag_str(rest, "--quant", "all")
     let prompt_len = parse_flag_u64(rest, "--prompt-len", 32u64)
     let decode_tokens = parse_flag_u64(rest, "--tokens", 64u64)
+    let kv_q8 = has_flag(rest, "--kv-q8")
     let kv_f16 = has_flag(rest, "--kv-f16")
+    let kv_dtype: marrow_nn.KvDtype = if kv_q8 { .Q8 } else if kv_f16 { .F16 } else { .Fp32 }
 
     let cfg = if size == "1.5b" {
         marrow_nn.LlmConfig.qwen2_1_5b()
@@ -603,20 +648,20 @@ priv fn run_bench_llm(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks } fail
     out_line("  MARROW LLM INFERENCE BENCHMARK — Blood 0.0.30 (${threads} CPU threads)")
     out_line("=======================================================================")
     out_line("  Model Preset : Llama-${size} (${cfg.n_layers}L, D=${cfg.d_model}, FF=${cfg.d_ff}, H=${cfg.n_heads}/${cfg.n_kv_heads}, V=${cfg.vocab_size})")
-    out_line("  Workload     : Prefill ${prompt_len} tokens -> Decode ${decode_tokens} tokens | KV-Cache: ${if kv_f16 { "F16" } else { "FP32" }}")
+    out_line("  Workload     : Prefill ${prompt_len} tokens -> Decode ${decode_tokens} tokens | KV-Cache: ${kv_dtype_label(kv_dtype)}")
     out_line("")
 
     if quant == "fp32" || quant == "all" {
-        bench_one_llm_quant("FP32", cfg, .Fp32, prompt_len, decode_tokens, kv_f16)?
+        bench_one_llm_quant("FP32", cfg, .Fp32, prompt_len, decode_tokens, kv_dtype)?
     }
     if quant == "f16" || quant == "all" {
-        bench_one_llm_quant("F16 ", cfg, .F16, prompt_len, decode_tokens, kv_f16)?
+        bench_one_llm_quant("F16 ", cfg, .F16, prompt_len, decode_tokens, kv_dtype)?
     }
     if quant == "q8" || quant == "all" {
-        bench_one_llm_quant("Q8_0", cfg, .Q8, prompt_len, decode_tokens, kv_f16)?
+        bench_one_llm_quant("Q8_0", cfg, .Q8, prompt_len, decode_tokens, kv_dtype)?
     }
     if quant == "q4" || quant == "all" {
-        bench_one_llm_quant("Q4_0", cfg, .Q4, prompt_len, decode_tokens, kv_f16)?
+        bench_one_llm_quant("Q4_0", cfg, .Q4, prompt_len, decode_tokens, kv_dtype)?
     }
 }
 
@@ -635,6 +680,7 @@ pub fn main() -> u8 {
         let ok = try {
             match cmd {
                 "info" => provide { marrow_gpu.AutoGpu } { run_info() },
+                "doctor" => provide { std.tasks.PoolTasks, marrow_gpu.AutoGpu } { run_doctor(rest) },
                 "run" => provide { std.tasks.PoolTasks } { run_llm_cli(rest)? },
                 "bench-llm" => provide { std.tasks.PoolTasks } { run_bench_llm(rest)? },
                 "train-mlp" => {

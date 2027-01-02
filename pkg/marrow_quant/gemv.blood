@@ -656,19 +656,16 @@ priv fn q4_matmul_prequant_rows(
     }
 }
 
-/// Multi-core Q8_0 quantized MatMul (`out[m, n] = x[m, k] @ w_q8[n, k]^T`), zero heap allocs.
-/// Shards columns on `m == 1` (decode) and rows on `m >= 4` (prefill).
-pub fn par_q8_matmul_t_into(
+/// Multi-core Q8_0 quantized MatMul reusing pre-quantized `scratch` (`m` rows), zero heap allocs.
+pub fn par_q8_matmul_prequant_into(
     m: u64,
     n: u64,
     k: u64,
-    x: [f32],
     w_q8: Q8Tensor,
-    mut scratch: Q8ActScratch,
+    scratch: Q8ActScratch,
     mut out: [f32],
 ) needs { std.tasks.Tasks } fails { marrow_core.Error } {
     if m == 0u64 || n == 0u64 { return }
-    q8_quantize_acts(m, k, x, mut scratch)?
     let blocks_per_row = k / BLOCK_SIZE
     if out.len() < m * n {
         fail marrow_core.Error.BufferTooSmall { expected: m * n, actual: out.len() }
@@ -694,19 +691,32 @@ pub fn par_q8_matmul_t_into(
     })
 }
 
-/// Multi-core Q4_0 quantized MatMul (`out[m, n] = x[m, k] @ w_q4[n, k]^T`), zero heap allocs.
+/// Multi-core Q8_0 quantized MatMul (`out[m, n] = x[m, k] @ w_q8[n, k]^T`), zero heap allocs.
 /// Shards columns on `m == 1` (decode) and rows on `m >= 4` (prefill).
-pub fn par_q4_matmul_t_into(
+pub fn par_q8_matmul_t_into(
     m: u64,
     n: u64,
     k: u64,
     x: [f32],
-    w_q4: Q4Tensor,
-    mut scratch: Q4ActScratch,
+    w_q8: Q8Tensor,
+    mut scratch: Q8ActScratch,
     mut out: [f32],
 ) needs { std.tasks.Tasks } fails { marrow_core.Error } {
     if m == 0u64 || n == 0u64 { return }
-    q4_quantize_acts(m, k, x, mut scratch)?
+    q8_quantize_acts(m, k, x, mut scratch)?
+    par_q8_matmul_prequant_into(m, n, k, w_q8, scratch, mut out)?
+}
+
+/// Multi-core Q4_0 quantized MatMul reusing pre-quantized `scratch` (`m` rows), zero heap allocs.
+pub fn par_q4_matmul_prequant_into(
+    m: u64,
+    n: u64,
+    k: u64,
+    w_q4: Q4Tensor,
+    scratch: Q4ActScratch,
+    mut out: [f32],
+) needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    if m == 0u64 || n == 0u64 { return }
     let blocks_per_row = k / BLOCK_SIZE
     let half_k = blocks_per_row * 16u64
     if out.len() < m * n {
@@ -731,6 +741,22 @@ pub fn par_q4_matmul_t_into(
         let rows = out_chunk.len() / n
         q4_matmul_prequant_rows(r0, r0 + rows, n, k, w_q4, scratch, mut out_chunk)
     })
+}
+
+/// Multi-core Q4_0 quantized MatMul (`out[m, n] = x[m, k] @ w_q4[n, k]^T`), zero heap allocs.
+/// Shards columns on `m == 1` (decode) and rows on `m >= 4` (prefill).
+pub fn par_q4_matmul_t_into(
+    m: u64,
+    n: u64,
+    k: u64,
+    x: [f32],
+    w_q4: Q4Tensor,
+    mut scratch: Q4ActScratch,
+    mut out: [f32],
+) needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    if m == 0u64 || n == 0u64 { return }
+    q4_quantize_acts(m, k, x, mut scratch)?
+    par_q4_matmul_prequant_into(m, n, k, w_q4, scratch, mut out)?
 }
 
 @inline

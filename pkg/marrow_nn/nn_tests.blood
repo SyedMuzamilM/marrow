@@ -490,3 +490,101 @@ test "bpe tokenizer supports gpt2 byte-level merges and newline/space bijection"
     assert ids[2u64] == 6u32
     assert tok.decode(ids) == "hi hi\n"
 }
+
+test "llm q8 kv-cache achieves ~4x compression, >25dB SQNR, and zero decode allocs" {
+    let cfg = LlmConfig {
+        vocab_size: 64u64,
+        max_seq: 64u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        d_model: 64u64,
+        head_dim: 16u64,
+        d_ff: 128u64,
+        rms_eps: 1.0e-5f32,
+        rope_theta: 10000.0,
+        rope_neox: false,
+        tie_embeddings: true,
+    }
+    let m = LlmModel.random(cfg, .Q4, 777u64)?
+    let st_fp32 = LlmState.new_with_kv(cfg, 16u64, .Fp32)
+    let st_q8 = LlmState.new_with_kv(cfg, 16u64, .Q8)
+
+    // Q8 KV-cache should be >3x smaller than FP32 (1 byte/elem + 4B scale/head vs 4 bytes/elem)
+    assert st_q8.kv_cache_bytes() * 3u64 < st_fp32.kv_cache_bytes()
+
+    let prompt: Vec<u32> = [3u32, 7u32, 11u32, 19u32, 23u32, 29u32]
+    provide { std.tasks.PoolTasks } {
+        m.par_prefill(mut st_fp32, prompt)?
+        m.par_prefill(mut st_q8, prompt)?
+
+        // Decode 4 steps and measure heap allocations + SQNR on Q8 KV path
+        let allocs0 = std.perf.heap_allocs()
+        for step in 0u64..4u64 {
+            let tok = (10u64 + step).to_u32()
+            m.par_forward_token(mut st_fp32, tok, prompt.len() + step)?
+            m.par_forward_token(mut st_q8, tok, prompt.len() + step)?
+        }
+        let allocs_delta = std.perf.heap_allocs() - allocs0
+        assert allocs_delta == 0u64
+    }
+
+    let sig_pow: f64 = 0.0
+    let err_pow: f64 = 0.0
+    for v in 0u64..cfg.vocab_size {
+        let r = st_fp32.logits[v].to_f64()
+        let q = st_q8.logits[v].to_f64()
+        sig_pow += r * r
+        let d = r - q
+        err_pow += d * d
+    }
+    assert sig_pow > 0.0
+    // SQNR > 25 dB => sig_pow / err_pow > 316
+    assert err_pow == 0.0 || (sig_pow / err_pow) > 316.0
+}
+
+test "llm parallel prefill with shared activation prequant matches serial prefill" {
+    let cfg = LlmConfig {
+        vocab_size: 64u64,
+        max_seq: 32u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        d_model: 64u64,
+        head_dim: 16u64,
+        d_ff: 128u64,
+        rms_eps: 1.0e-5f32,
+        rope_theta: 10000.0,
+        rope_neox: true,
+        tie_embeddings: false,
+    }
+    let prompt: Vec<u32> = [1u32, 5u32, 9u32, 13u32, 17u32, 21u32, 25u32, 29u32]
+
+    // Verify both Q4_0 and Q8_0 shared-prequant parallel prefill match token-by-token forward_token
+    let m_q4 = LlmModel.random(cfg, .Q4, 901u64)?
+    let st_s4 = LlmState.new_with_kv(cfg, 8u64, .F16)
+    let st_p4 = LlmState.new_with_kv(cfg, 8u64, .F16)
+    for p in 0u64..prompt.len() {
+        m_q4.forward_token(mut st_s4, prompt[p], p)?
+    }
+    provide { std.tasks.PoolTasks } {
+        m_q4.par_prefill(mut st_p4, prompt)?
+    }
+    for v in 0u64..cfg.vocab_size {
+        assert std.f32.abs(st_s4.logits[v] - st_p4.logits[v]) < 1.0e-3f32
+    }
+
+    let m_q8 = LlmModel.random(cfg, .Q8, 902u64)?
+    let st_s8 = LlmState.new_with_kv(cfg, 8u64, .Q8)
+    let st_p8 = LlmState.new_with_kv(cfg, 8u64, .Q8)
+    for p in 0u64..prompt.len() {
+        m_q8.forward_token(mut st_s8, prompt[p], p)?
+    }
+    provide { std.tasks.PoolTasks } {
+        m_q8.par_prefill(mut st_p8, prompt)?
+    }
+    for v in 0u64..cfg.vocab_size {
+        assert std.f32.abs(st_s8.logits[v] - st_p8.logits[v]) < 1.0e-3f32
+    }
+}
+

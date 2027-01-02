@@ -646,12 +646,12 @@ static id<MTLBuffer> marrow_mtl_res_get_locked(uint64_t handle, size_t *out_byte
     return (id<MTLBuffer>)obj;
 }
 
-uint64_t marrow_native_gpu_buf_alloc(int32_t backend, uint64_t num_floats) {
-    if (backend != 1 || num_floats == 0) return 0;
+uint64_t marrow_native_gpu_buf_alloc_bytes(int32_t backend, uint64_t num_bytes) {
+    if (backend != 1 || num_bytes == 0) return 0;
     pthread_mutex_lock(&g_mtl_lock);
     if (!marrow_mtl_init_locked()) { pthread_mutex_unlock(&g_mtl_lock); return 0; }
 
-    size_t bytes = (size_t)num_floats * sizeof(float);
+    size_t bytes = (size_t)num_bytes;
     size_t aligned = (bytes + 4095u) & ~((size_t)4095u);
     uint64_t handle = 0;
 
@@ -684,16 +684,31 @@ uint64_t marrow_native_gpu_buf_alloc(int32_t backend, uint64_t num_floats) {
     return handle;
 }
 
-int32_t marrow_native_gpu_buf_upload(int32_t backend, uint64_t handle, const float *src, uint64_t num_floats) {
+uint64_t marrow_native_gpu_buf_alloc(int32_t backend, uint64_t num_floats) {
+    if (num_floats == 0 || num_floats > (UINT64_MAX / sizeof(float))) return 0;
+    return marrow_native_gpu_buf_alloc_bytes(backend, num_floats * sizeof(float));
+}
+
+int32_t marrow_native_gpu_buf_upload_bytes(int32_t backend, uint64_t handle, const uint8_t *src, uint64_t num_bytes) {
     if (backend != 1 || handle == 0 || !src) return -1;
+    if (num_bytes == 0) return 0;
     pthread_mutex_lock(&g_mtl_lock);
     size_t cap_bytes = 0;
     id<MTLBuffer> b = marrow_mtl_res_get_locked(handle, &cap_bytes);
-    size_t bytes = (size_t)num_floats * sizeof(float);
+    size_t bytes = (size_t)num_bytes;
     if (!b || bytes > cap_bytes) { pthread_mutex_unlock(&g_mtl_lock); return -2; }
     memcpy([b contents], src, bytes);
     pthread_mutex_unlock(&g_mtl_lock);
     return 0;
+}
+
+int32_t marrow_native_gpu_buf_upload_i8(int32_t backend, uint64_t handle, const int8_t *src, uint64_t num_bytes) {
+    return marrow_native_gpu_buf_upload_bytes(backend, handle, (const uint8_t *)src, num_bytes);
+}
+
+int32_t marrow_native_gpu_buf_upload(int32_t backend, uint64_t handle, const float *src, uint64_t num_floats) {
+    if (num_floats > (UINT64_MAX / sizeof(float))) return -2;
+    return marrow_native_gpu_buf_upload_bytes(backend, handle, (const uint8_t *)src, num_floats * sizeof(float));
 }
 
 int32_t marrow_native_gpu_buf_download(int32_t backend, uint64_t handle, float *dst, uint64_t num_floats) {
@@ -1195,6 +1210,106 @@ int32_t marrow_native_gpu_q4_gemv(
         memcpy([mx contents], x, bx);
         memcpy([ms contents], scales, bs);
         memcpy([mp contents], packed, bp);
+
+        HostQuantGemvParams qp = { (uint32_t)n, (uint32_t)k };
+        id<MTLCommandBuffer> cb = [g_mtl.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:g_mtl.pso_q4_gemv];
+        [enc setBuffer:mx offset:0 atIndex:0];
+        [enc setBuffer:ms offset:0 atIndex:1];
+        [enc setBuffer:mp offset:0 atIndex:2];
+        [enc setBuffer:mo offset:0 atIndex:3];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        memcpy(out, [mo contents], bo);
+    }
+
+    pthread_mutex_unlock(&g_mtl_lock);
+    return 0;
+}
+
+int32_t marrow_native_gpu_q8_gemv_resident(
+    int32_t backend,
+    uint64_t n, uint64_t k,
+    const float *x, uint64_t h_scales, uint64_t h_quants,
+    float *out)
+{
+    if (backend != 1) return -1;
+    if (n == 0 || k == 0) return 0;
+    if ((k & 31u) != 0 || !x || !out || h_scales == 0 || h_quants == 0) return -2;
+
+    pthread_mutex_lock(&g_mtl_lock);
+    if (!marrow_mtl_init_locked()) { pthread_mutex_unlock(&g_mtl_lock); return -1; }
+
+    size_t cs = 0, cq = 0;
+    id<MTLBuffer> ms = marrow_mtl_res_get_locked(h_scales, &cs);
+    id<MTLBuffer> mq = marrow_mtl_res_get_locked(h_quants, &cq);
+    size_t bs = (size_t)(n * (k >> 5)) * sizeof(float);
+    size_t bq = (size_t)(n * k) * sizeof(int8_t);
+    if (!ms || !mq || cs < bs || cq < bq) { pthread_mutex_unlock(&g_mtl_lock); return -2; }
+
+    @autoreleasepool {
+        size_t bx = (size_t)k * sizeof(float);
+        size_t bo = (size_t)n * sizeof(float);
+        id<MTLBuffer> mx = marrow_mtl_buf_locked(0, bx);
+        id<MTLBuffer> mo = marrow_mtl_buf_locked(3, bo);
+        if (!mx || !mo) { pthread_mutex_unlock(&g_mtl_lock); return -3; }
+
+        memcpy([mx contents], x, bx);
+
+        HostQuantGemvParams qp = { (uint32_t)n, (uint32_t)k };
+        id<MTLCommandBuffer> cb = [g_mtl.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:g_mtl.pso_q8_gemv];
+        [enc setBuffer:mx offset:0 atIndex:0];
+        [enc setBuffer:ms offset:0 atIndex:1];
+        [enc setBuffer:mq offset:0 atIndex:2];
+        [enc setBuffer:mo offset:0 atIndex:3];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        memcpy(out, [mo contents], bo);
+    }
+
+    pthread_mutex_unlock(&g_mtl_lock);
+    return 0;
+}
+
+int32_t marrow_native_gpu_q4_gemv_resident(
+    int32_t backend,
+    uint64_t n, uint64_t k,
+    const float *x, uint64_t h_scales, uint64_t h_packed,
+    float *out)
+{
+    if (backend != 1) return -1;
+    if (n == 0 || k == 0) return 0;
+    if ((k & 31u) != 0 || !x || !out || h_scales == 0 || h_packed == 0) return -2;
+
+    pthread_mutex_lock(&g_mtl_lock);
+    if (!marrow_mtl_init_locked()) { pthread_mutex_unlock(&g_mtl_lock); return -1; }
+
+    size_t cs = 0, cp = 0;
+    id<MTLBuffer> ms = marrow_mtl_res_get_locked(h_scales, &cs);
+    id<MTLBuffer> mp = marrow_mtl_res_get_locked(h_packed, &cp);
+    size_t bs = (size_t)(n * (k >> 5)) * sizeof(float);
+    size_t bp = (size_t)(n * (k >> 1)) * sizeof(uint8_t);
+    if (!ms || !mp || cs < bs || cp < bp) { pthread_mutex_unlock(&g_mtl_lock); return -2; }
+
+    @autoreleasepool {
+        size_t bx = (size_t)k * sizeof(float);
+        size_t bo = (size_t)n * sizeof(float);
+        id<MTLBuffer> mx = marrow_mtl_buf_locked(0, bx);
+        id<MTLBuffer> mo = marrow_mtl_buf_locked(3, bo);
+        if (!mx || !mo) { pthread_mutex_unlock(&g_mtl_lock); return -3; }
+
+        memcpy([mx contents], x, bx);
 
         HostQuantGemvParams qp = { (uint32_t)n, (uint32_t)k };
         id<MTLCommandBuffer> cb = [g_mtl.queue commandBuffer];
