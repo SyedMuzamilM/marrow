@@ -55,3 +55,48 @@ test "q4_0 nibble matmul matches fp32 reference with 6.4x less memory" {
         assert w_q4.bytes() * 6u64 < w.bytes()
     }
 }
+
+test "f16 conversion uses exact ieee-754 round-to-nearest-even including subnormals" {
+    let cases: [f32; 10] = [
+        0.0f32,
+        -0.0f32,
+        1.0f32,
+        1.00048828125f32, // exact halfway between 1.0 (even) and 1 + 2^-10 (odd) -> stays 1.0
+        1.00146484375f32, // exact halfway between 1 + 2^-10 (odd) and 1 + 2*2^-10 (even) -> rounds up
+        65504.0f32,       // max finite f16
+        65520.0f32,       // exact halfway to Inf -> rounds to Inf (even mantissa 0)
+        0.000030517578f32,// 2^-15 (largest subnormal boundary)
+        0.000000059604645f32, // smallest positive subnormal 2^-24
+        0.000000029802322f32, // exact halfway between 0 and 2^-24 -> rounds to 0 (even)
+    ]
+    for i in 0u64..cases.len() {
+        let got = f32_to_f16_bits(cases[i])
+        let want = cases[i].to_f16().to_bits()
+        assert got == want
+    }
+}
+
+test "q8 and q4 zero-alloc scratch matmul match allocating wrappers" {
+    let rng = std.rand.seeded(44u64)
+    let m: u64 = 9u64
+    let n: u64 = 17u64
+    let k: u64 = 64u64
+    let x = marrow_core.Tensor.randn(marrow_core.Shape.d2(m, k), 0.0f32, 0.5f32, mut rng)
+    let w = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, k), 0.0f32, 0.5f32, mut rng)
+    let w_q8 = Q8Tensor.quantize(w.shape, w.data)?
+    let w_q4 = Q4Tensor.quantize(w.shape, w.data)?
+
+    let s8 = Q8ActScratch.new(m, k)
+    let o8a = Vec.filled<f32>(m * n, 0.0f32)
+    let o8b = Vec.filled<f32>(m * n, 0.0f32)
+    q8_matmul_t(m, n, k, x.data, w_q8, mut o8a)?
+    q8_matmul_t_into(m, n, k, x.data, w_q8, mut s8, mut o8b)?
+    for i in 0u64..(m * n) { assert o8a[i] == o8b[i] }
+
+    let s4 = Q4ActScratch.new(m, k)
+    let o4a = Vec.filled<f32>(m * n, 0.0f32)
+    let o4b = Vec.filled<f32>(m * n, 0.0f32)
+    q4_matmul_t(m, n, k, x.data, w_q4, mut o4a)?
+    q4_matmul_t_into(m, n, k, x.data, w_q4, mut s4, mut o4b)?
+    for i in 0u64..(m * n) { assert o4a[i] == o4b[i] }
+}

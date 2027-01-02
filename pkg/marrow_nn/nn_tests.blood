@@ -159,3 +159,25 @@ test "conv2d and maxpool2d forward+backward match numerical finite differences" 
         }
     }
 }
+
+test "lora forward_into and backward_into allocate zero bytes on steady state" {
+    provide { marrow_core.Pure } {
+        let rng = std.rand.seeded(456u64)
+        let base = Linear.new(64u64, 64u64, true, mut rng)
+        let lora = LoraLinear.from_linear(base, 4u64, 8.0f32, mut rng)?
+        let x = marrow_core.Tensor.randn(marrow_core.Shape.d2(4u64, 64u64), 0.0f32, 0.5f32, mut rng)
+        let dout = marrow_core.Tensor.randn(marrow_core.Shape.d2(4u64, 64u64), 0.0f32, 0.5f32, mut rng)
+        let hidden = Vec.filled<f32>(4u64 * 4u64, 0.0f32)
+        let out = Vec.filled<f32>(4u64 * 64u64, 0.0f32)
+        let scratch = LoraScratch.new(4u64, 64u64, 64u64, 4u64)
+
+        // Warmup
+        lora.forward_into(x.data, 4u64, mut hidden, mut scratch, mut out)?
+        lora.backward_into(x.data, hidden, dout.data, 4u64, mut scratch)?
+        let before = std.perf.heap_allocs()
+        lora.forward_into(x.data, 4u64, mut hidden, mut scratch, mut out)?
+        lora.backward_into(x.data, hidden, dout.data, 4u64, mut scratch)?
+        let after = std.perf.heap_allocs()
+        assert after == before
+    }
+}

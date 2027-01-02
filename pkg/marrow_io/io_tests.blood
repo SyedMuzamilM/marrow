@@ -32,4 +32,21 @@ test "mrw checkpoint roundtrip preserves weights and detects bit-flips" {
         IoError.FsError { .. } => false,
     }
     assert !ok
+
+    // Append trailing garbage and recompute checksum -> must fail length check
+    let extra = encoded[0u64..(encoded.len() - 8u64)].to_vec()
+    extra.push(0u8)
+    let csum = fnv1a_64(extra)
+    let tmp = std.bytes.Bytes.with_capacity(8u64)
+    tmp.push_u64_le(csum)
+    let csum_bytes = std.bytes.Bytes.into_vec(move tmp)
+    for i in 0u64..8u64 { extra.push(csum_bytes[i]) }
+    let extra_ok = try {
+        let _ = decode_gpt_checkpoint(extra)?
+        true
+    } catch {
+        IoError.Truncated => false,
+        _ => true,
+    }
+    assert !extra_ok
 }

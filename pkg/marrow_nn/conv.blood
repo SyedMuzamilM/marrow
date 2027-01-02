@@ -144,6 +144,53 @@ pub fn col2im_nchw(
     }
 }
 
+/// Reusable scratch buffers for zero-alloc `Conv2d.forward_into` / `backward_into`.
+pub struct Conv2dScratch {
+    pub y_flat: Vec<f32>
+    pub dy_flat: Vec<f32>
+    pub dcols: Vec<f32>
+}
+
+pub fn Conv2dScratch.new(c: Conv2d, batch: u64, h: u64, w: u64) -> Conv2dScratch {
+    let (oh, ow) = c.out_hw(h, w)
+    let spatial = batch * oh * ow
+    let col_dim = c.in_ch * c.kh * c.kw
+    Conv2dScratch {
+        y_flat: Vec.filled<f32>(spatial * c.out_ch, 0.0f32),
+        dy_flat: Vec.filled<f32>(spatial * c.out_ch, 0.0f32),
+        dcols: Vec.filled<f32>(spatial * col_dim, 0.0f32),
+    }
+}
+
+/// Zero-alloc forward pass using caller-owned `Conv2dScratch`.
+pub fn Conv2d.forward_into(
+    c: Conv2d,
+    x: [f32],
+    batch: u64,
+    h: u64,
+    w: u64,
+    mut cols: [f32],
+    mut scratch: Conv2dScratch,
+    mut out: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let (oh, ow) = c.out_hw(h, w)
+    let spatial = batch * oh * ow
+    let col_dim = c.in_ch * c.kh * c.kw
+
+    im2col_nchw(x, batch, c.in_ch, h, w, c.kh, c.kw, c.stride, c.pad, mut cols)
+    marrow_core.Compute.matmul(spatial, c.out_ch, col_dim, cols, c.w.data, mut scratch.y_flat, false, true, 0.0f32)?
+
+    let hw = oh * ow
+    for b in 0u64..batch {
+        for pos in 0u64..hw {
+            let src = (b * hw + pos) * c.out_ch
+            for oc in 0u64..c.out_ch {
+                out[(b * c.out_ch + oc) * hw + pos] = scratch.y_flat[src + oc] + c.b.data[oc]
+            }
+        }
+    }
+}
+
 /// Forward pass: computes `out[batch, out_ch, oh, ow]` and saves `cols[batch*oh*ow, in_ch*kh*kw]` for backward.
 pub fn Conv2d.forward(
     c: Conv2d,
@@ -154,25 +201,43 @@ pub fn Conv2d.forward(
     mut cols: [f32],
     mut out: [f32],
 ) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let scratch = Conv2dScratch.new(c, batch, h, w)
+    c.forward_into(x, batch, h, w, mut cols, mut scratch, mut out)?
+}
+
+/// Zero-alloc backward pass using caller-owned `Conv2dScratch`.
+pub fn Conv2d.backward_into(
+    mut c: Conv2d,
+    cols: [f32],
+    dout: [f32],
+    batch: u64,
+    h: u64,
+    w: u64,
+    mut scratch: Conv2dScratch,
+    mut dx: [f32],
+    compute_dx: bool,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
     let (oh, ow) = c.out_hw(h, w)
-    let spatial = batch * oh * ow
+    let hw = oh * ow
+    let spatial = batch * hw
     let col_dim = c.in_ch * c.kh * c.kw
 
-    im2col_nchw(x, batch, c.in_ch, h, w, c.kh, c.kw, c.stride, c.pad, mut cols)
-
-    // GEMM: y_flat[spatial, out_ch] = cols[spatial, col_dim] @ W[out_ch, col_dim]^T
-    let y_flat = Vec.filled<f32>(spatial * c.out_ch, 0.0f32)
-    marrow_core.Compute.matmul(spatial, c.out_ch, col_dim, cols, c.w.data, mut y_flat, false, true, 0.0f32)?
-
-    // Scatter `[B, oh, ow, out_ch]` -> NCHW `[B, out_ch, oh, ow]` + bias
-    let hw = oh * ow
     for b in 0u64..batch {
         for pos in 0u64..hw {
-            let src = (b * hw + pos) * c.out_ch
+            let dst = (b * hw + pos) * c.out_ch
             for oc in 0u64..c.out_ch {
-                out[(b * c.out_ch + oc) * hw + pos] = y_flat[src + oc] + c.b.data[oc]
+                let g = dout[(b * c.out_ch + oc) * hw + pos]
+                scratch.dy_flat[dst + oc] = g
+                c.b.grad[oc] = c.b.grad[oc] + g
             }
         }
+    }
+
+    marrow_core.Compute.matmul(c.out_ch, col_dim, spatial, scratch.dy_flat, cols, mut c.w.grad, true, false, 1.0f32)?
+
+    if compute_dx {
+        marrow_core.Compute.matmul(spatial, col_dim, c.out_ch, scratch.dy_flat, c.w.data, mut scratch.dcols, false, false, 0.0f32)?
+        col2im_nchw(scratch.dcols, batch, c.in_ch, h, w, c.kh, c.kw, c.stride, c.pad, mut dx)
     }
 }
 
@@ -187,32 +252,8 @@ pub fn Conv2d.backward(
     mut dx: [f32],
     compute_dx: bool,
 ) needs { marrow_core.Compute } fails { marrow_core.Error } {
-    let (oh, ow) = c.out_hw(h, w)
-    let hw = oh * ow
-    let spatial = batch * hw
-    let col_dim = c.in_ch * c.kh * c.kw
-
-    // Pack NCHW `dout[B, out_ch, oh, ow]` -> `dy_flat[spatial, out_ch]` & accumulate db
-    let dy_flat = Vec.filled<f32>(spatial * c.out_ch, 0.0f32)
-    for b in 0u64..batch {
-        for pos in 0u64..hw {
-            let dst = (b * hw + pos) * c.out_ch
-            for oc in 0u64..c.out_ch {
-                let g = dout[(b * c.out_ch + oc) * hw + pos]
-                dy_flat[dst + oc] = g
-                c.b.grad[oc] = c.b.grad[oc] + g
-            }
-        }
-    }
-
-    // dW[out_ch, col_dim] += dy_flat^T @ cols
-    marrow_core.Compute.matmul(c.out_ch, col_dim, spatial, dy_flat, cols, mut c.w.grad, true, false, 1.0f32)?
-
-    if compute_dx {
-        let dcols = Vec.filled<f32>(spatial * col_dim, 0.0f32)
-        marrow_core.Compute.matmul(spatial, col_dim, c.out_ch, dy_flat, c.w.data, mut dcols, false, false, 0.0f32)?
-        col2im_nchw(dcols, batch, c.in_ch, h, w, c.kh, c.kw, c.stride, c.pad, mut dx)
-    }
+    let scratch = Conv2dScratch.new(c, batch, h, w)
+    c.backward_into(cols, dout, batch, h, w, mut scratch, mut dx, compute_dx)?
 }
 
 pub fn Conv2d.zero_grad(mut c: Conv2d) {

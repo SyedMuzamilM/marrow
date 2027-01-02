@@ -52,10 +52,20 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
             return sign.to_u16()
         }
         let shift = (14i32 - new_exp).to_u32()
-        let m = (mant | 0x800000u32) >> shift
-        return (sign | m).to_u16()
+        let m_full = mant | 0x800000u32
+        let half = 1u32 << (shift - 1u32)
+        let rem_mask = (1u32 << shift) - 1u32
+        let rem = m_full & rem_mask
+        let q = m_full >> shift
+        let q_rounded = if rem > half || (rem == half && (q & 1u32) != 0u32) {
+            q + 1u32
+        } else {
+            q
+        }
+        return (sign | q_rounded).to_u16()
     }
-    let round_bit = (mant + 0x1000u32)
+    let round_bias = 0x0FFFu32 + ((mant >> 13u32) & 1u32)
+    let round_bit = mant + round_bias
     if (round_bit & 0x800000u32) != 0u32 {
         let e2 = new_exp + 1i32
         if e2 >= 31i32 {
@@ -174,7 +184,37 @@ pub fn Q8Tensor.bytes(q: Q8Tensor) -> u64 {
     q.scales.len() * 4u64 + q.quants.len()
 }
 
-/// SIMD `i8x16.sdot` dot product over two 32-element i8 blocks (ARM64 NEON SDOT!).
+/// Reusable activation quantization scratch buffer for zero-alloc `q8_matmul_t_into`.
+pub struct Q8ActScratch {
+    pub max_m: u64
+    pub k: u64
+    pub scales: Vec<f32>
+    pub quants: Vec<i8>
+    pub block_sums: Vec<i32>
+}
+
+pub fn Q8ActScratch.new(max_m: u64, k: u64) -> Q8ActScratch {
+    let blocks_per_row = (k + BLOCK_SIZE - 1u64) / BLOCK_SIZE
+    Q8ActScratch {
+        max_m: max_m,
+        k: k,
+        scales: Vec.filled<f32>(max_m * blocks_per_row, 0.0f32),
+        quants: Vec.filled<i8>(max_m * k, 0i8),
+        block_sums: Vec.filled<i32>(max_m * blocks_per_row, 0i32),
+    }
+}
+
+/// SIMD `u8x32.usdot` dot product over two 32-element blocks (`w_i8 ^ 0x80` maps `[-128,127] -> [0,255]`).
+@inline
+priv fn usdot_q8_block32(qx: [i8], qx_off: u64, qw: [i8], qw_off: u64, x_sum: i32) -> i32 {
+    let bias = std.simd.u8x32.splat(0x80u8)
+    let vw_u = std.simd.i8x32.to_u8_bits(std.simd.i8x32.load_slice(qw, qw_off)) ^ bias
+    let vx = std.simd.i8x32.load_slice(qx, qx_off)
+    let acc = std.simd.u8x32.usdot(std.simd.i32x8.splat(0i32), vw_u, vx)
+    std.simd.i32x8.reduce_add(acc) - 128i32 * x_sum
+}
+
+/// SIMD `i8x16.sdot` dot product over two 32-element i8 blocks.
 @inline
 priv fn sdot_block32(a: [i8], a_off: u64, b: [i8], b_off: u64) -> i32 {
     let acc0 = std.simd.i32x4.splat(0i32)
@@ -187,15 +227,45 @@ priv fn sdot_block32(a: [i8], a_off: u64, b: [i8], b_off: u64) -> i32 {
     std.simd.i32x4.reduce_add(acc2)
 }
 
-/// Direct quantized MatMul: `out[m, n] = x[m, k] @ w_q8[n, k]^T`
-/// Quantizes each activation row on-the-fly into Q8_0 and uses hardware `i8x16.sdot`
-/// — ZERO full-matrix FP32 weight dequantization!
-pub fn q8_matmul_t(
+/// Quantize `m` activation rows of width `k` into caller-owned `Q8ActScratch` (zero allocs).
+priv fn quantize_q8_activations(m: u64, k: u64, x: [f32], mut scratch: Q8ActScratch) {
+    let blocks_per_row = k / BLOCK_SIZE
+    for r in 0u64..m {
+        let x_row = r * k
+        let s_row = r * blocks_per_row
+        for bk in 0u64..blocks_per_row {
+            let off = bk * BLOCK_SIZE
+            let amax_v = std.simd.f32x8.splat(0.0f32)
+            for j in 0u64..4u64 {
+                let v = std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, x_row + off + j * 8u64))
+                amax_v = std.simd.f32x8.max(amax_v, v)
+            }
+            let amax = std.simd.f32x8.reduce_max(amax_v)
+            let sc = if amax > 0.0f32 { amax / 127.0f32 } else { 0.0f32 }
+            let inv = if sc > 0.0f32 { 127.0f32 / amax } else { 0.0f32 }
+            scratch.scales[s_row + bk] = sc
+            let bsum: i32 = 0i32
+            for j in 0u64..BLOCK_SIZE {
+                let qv = std.f32.clamp(std.f32.round(x[x_row + off + j] * inv), -127.0f32, 127.0f32).to_i32()
+                scratch.quants[x_row + off + j] = qv.to_i8()
+                bsum += qv
+            }
+            scratch.block_sums[s_row + bk] = bsum
+        }
+    }
+}
+
+/// Zero-alloc, 4-row M-blocked direct quantized MatMul: `out[m, n] = x[m, k] @ w_q8[n, k]^T`.
+/// Uses `u8x32.usdot` (lowers to AVX-512 VNNI `vpdpbusd` on Zen 5 / Sapphire Rapids) and reuses
+/// each loaded `w_q8` row across 4 activation rows at once.
+@overflow(wrap)
+pub fn q8_matmul_t_into(
     m: u64,
     n: u64,
     k: u64,
     x: [f32],
     w_q8: Q8Tensor,
+    mut scratch: Q8ActScratch,
     mut out: [f32],
 ) fails { marrow_core.Error } {
     if k % BLOCK_SIZE != 0u64 {
@@ -208,43 +278,87 @@ pub fn q8_matmul_t(
     if w_q8.scales.len() < n * blocks_per_row {
         fail marrow_core.Error.BufferTooSmall { expected: n * blocks_per_row, actual: w_q8.scales.len() }
     }
+    if scratch.max_m < m || scratch.k < k {
+        fail marrow_core.Error.BufferTooSmall { expected: m * k, actual: scratch.quants.len() }
+    }
+    quantize_q8_activations(m, k, x, mut scratch)
 
-    // Reusable per-row activation quant scratch (tiny: k bytes + k/32 floats!)
-    let x_scales: Vec<f32> = Vec.filled<f32>(blocks_per_row, 0.0f32)
-    let x_quants: Vec<i8> = Vec.filled<i8>(k, 0i8)
+    let bias = std.simd.u8x32.splat(0x80u8)
+    let z8 = std.simd.i32x8.splat(0i32)
 
-    for r in 0u64..m {
-        let x_row = r * k
-        // Quantize activation row r into Q8_0
-        for bk in 0u64..blocks_per_row {
-            let off = bk * BLOCK_SIZE
-            let amax: f32 = 0.0f32
-            for j in 0u64..BLOCK_SIZE {
-                let a = std.f32.abs(x[x_row + off + j])
-                if a > amax { amax = a }
+    let r: u64 = 0u64
+    while r + 4u64 <= m {
+        let q0 = r * k
+        let q1 = (r + 1u64) * k
+        let q2 = (r + 2u64) * k
+        let q3 = (r + 3u64) * k
+        let s0 = r * blocks_per_row
+        let s1 = (r + 1u64) * blocks_per_row
+        let s2 = (r + 2u64) * blocks_per_row
+        let s3 = (r + 3u64) * blocks_per_row
+        let o0 = r * n
+        let o1 = (r + 1u64) * n
+        let o2 = (r + 2u64) * n
+        let o3 = (r + 3u64) * n
+
+        let col: u64 = 0u64
+        while col < n {
+            let w_bbase = col * blocks_per_row
+            let w_qbase = col * k
+            let acc0: f32 = 0.0f32
+            let acc1: f32 = 0.0f32
+            let acc2: f32 = 0.0f32
+            let acc3: f32 = 0.0f32
+            for bk in 0u64..blocks_per_row {
+                let boff = bk * BLOCK_SIZE
+                let ws = w_q8.scales[w_bbase + bk]
+                let vw_u = std.simd.i8x32.to_u8_bits(std.simd.i8x32.load_slice(w_q8.quants, w_qbase + boff)) ^ bias
+                let d0 = std.simd.i32x8.reduce_add(std.simd.u8x32.usdot(z8, vw_u, std.simd.i8x32.load_slice(scratch.quants, q0 + boff))) - 128i32 * scratch.block_sums[s0 + bk]
+                let d1 = std.simd.i32x8.reduce_add(std.simd.u8x32.usdot(z8, vw_u, std.simd.i8x32.load_slice(scratch.quants, q1 + boff))) - 128i32 * scratch.block_sums[s1 + bk]
+                let d2 = std.simd.i32x8.reduce_add(std.simd.u8x32.usdot(z8, vw_u, std.simd.i8x32.load_slice(scratch.quants, q2 + boff))) - 128i32 * scratch.block_sums[s2 + bk]
+                let d3 = std.simd.i32x8.reduce_add(std.simd.u8x32.usdot(z8, vw_u, std.simd.i8x32.load_slice(scratch.quants, q3 + boff))) - 128i32 * scratch.block_sums[s3 + bk]
+                acc0 = std.f32.fma(scratch.scales[s0 + bk] * ws, d0.to_f32(), acc0)
+                acc1 = std.f32.fma(scratch.scales[s1 + bk] * ws, d1.to_f32(), acc1)
+                acc2 = std.f32.fma(scratch.scales[s2 + bk] * ws, d2.to_f32(), acc2)
+                acc3 = std.f32.fma(scratch.scales[s3 + bk] * ws, d3.to_f32(), acc3)
             }
-            let sc = if amax > 0.0f32 { amax / 127.0f32 } else { 0.0f32 }
-            let inv = if sc > 0.0f32 { 127.0f32 / amax } else { 0.0f32 }
-            x_scales[bk] = sc
-            for j in 0u64..BLOCK_SIZE {
-                let qv = std.f32.clamp(std.f32.round(x[x_row + off + j] * inv), -127.0f32, 127.0f32)
-                x_quants[off + j] = qv.to_i32().to_i8()
-            }
+            out[o0 + col] = acc0
+            out[o1 + col] = acc1
+            out[o2 + col] = acc2
+            out[o3 + col] = acc3
+            col += 1u64
         }
-
-        // Compute row r against all n weight rows using hardware SDOT
-        let out_row = r * n
+        r += 4u64
+    }
+    while r < m {
+        let q0 = r * k
+        let s0 = r * blocks_per_row
+        let o0 = r * n
         for col in 0u64..n {
             let w_bbase = col * blocks_per_row
             let w_qbase = col * k
             let sum: f32 = 0.0f32
             for bk in 0u64..blocks_per_row {
-                let idot = sdot_block32(x_quants, bk * BLOCK_SIZE, w_q8.quants, w_qbase + bk * BLOCK_SIZE)
-                sum = std.f32.fma(x_scales[bk] * w_q8.scales[w_bbase + bk], idot.to_f64().to_f32(), sum)
+                let idot = usdot_q8_block32(scratch.quants, q0 + bk * BLOCK_SIZE, w_q8.quants, w_qbase + bk * BLOCK_SIZE, scratch.block_sums[s0 + bk])
+                sum = std.f32.fma(scratch.scales[s0 + bk] * w_q8.scales[w_bbase + bk], idot.to_f32(), sum)
             }
-            out[out_row + col] = sum
+            out[o0 + col] = sum
         }
+        r += 1u64
     }
+}
+
+/// Direct quantized MatMul: `out[m, n] = x[m, k] @ w_q8[n, k]^T` (allocating scratch wrapper).
+pub fn q8_matmul_t(
+    m: u64,
+    n: u64,
+    k: u64,
+    x: [f32],
+    w_q8: Q8Tensor,
+    mut out: [f32],
+) fails { marrow_core.Error } {
+    let scratch = Q8ActScratch.new(m, k)
+    q8_matmul_t_into(m, n, k, x, w_q8, mut scratch, mut out)?
 }
 
 /// Q4_0 symmetric block-32 4-bit nibble-packed tensor (20 bytes per 32 elements — 6.40x smaller!).
@@ -316,14 +430,72 @@ pub fn Q4Tensor.bytes(q: Q4Tensor) -> u64 {
     q.scales.len() * 4u64 + q.packed.len()
 }
 
-/// Direct Q4_0 MatMul: `out[m, n] = x[m, k] @ w_q4[n, k]^T` unpacking nibbles in registers!
-/// ZERO full-matrix FP32 weight dequantization!
-pub fn q4_matmul_t(
+/// Reusable activation quantization scratch buffer for zero-alloc `q4_matmul_t_into`.
+/// Deinterleaves even/odd quantized activations to match Q4_0 low/high nibble order directly.
+pub struct Q4ActScratch {
+    pub max_m: u64
+    pub k: u64
+    pub scales: Vec<f32>
+    pub quants_even: Vec<i8>
+    pub quants_odd: Vec<i8>
+    pub block_sums: Vec<i32>
+}
+
+pub fn Q4ActScratch.new(max_m: u64, k: u64) -> Q4ActScratch {
+    let blocks_per_row = (k + BLOCK_SIZE - 1u64) / BLOCK_SIZE
+    let half_k = blocks_per_row * 16u64
+    Q4ActScratch {
+        max_m: max_m,
+        k: k,
+        scales: Vec.filled<f32>(max_m * blocks_per_row, 0.0f32),
+        quants_even: Vec.filled<i8>(max_m * half_k, 0i8),
+        quants_odd: Vec.filled<i8>(max_m * half_k, 0i8),
+        block_sums: Vec.filled<i32>(max_m * blocks_per_row, 0i32),
+    }
+}
+
+priv fn quantize_q4_activations(m: u64, k: u64, x: [f32], mut scratch: Q4ActScratch) {
+    let blocks_per_row = k / BLOCK_SIZE
+    let half_k = blocks_per_row * 16u64
+    for r in 0u64..m {
+        let x_row = r * k
+        let h_row = r * half_k
+        let s_row = r * blocks_per_row
+        for bk in 0u64..blocks_per_row {
+            let off = bk * BLOCK_SIZE
+            let amax_v = std.simd.f32x8.splat(0.0f32)
+            for j in 0u64..4u64 {
+                let v = std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, x_row + off + j * 8u64))
+                amax_v = std.simd.f32x8.max(amax_v, v)
+            }
+            let amax = std.simd.f32x8.reduce_max(amax_v)
+            let sc = if amax > 0.0f32 { amax / 127.0f32 } else { 0.0f32 }
+            let inv = if sc > 0.0f32 { 127.0f32 / amax } else { 0.0f32 }
+            scratch.scales[s_row + bk] = sc
+            let bsum: i32 = 0i32
+            let h_off = h_row + bk * 16u64
+            for pair in 0u64..16u64 {
+                let q0 = std.f32.clamp(std.f32.round(x[x_row + off + pair * 2u64] * inv), -127.0f32, 127.0f32).to_i32()
+                let q1 = std.f32.clamp(std.f32.round(x[x_row + off + pair * 2u64 + 1u64] * inv), -127.0f32, 127.0f32).to_i32()
+                scratch.quants_even[h_off + pair] = q0.to_i8()
+                scratch.quants_odd[h_off + pair] = q1.to_i8()
+                bsum += q0 + q1
+            }
+            scratch.block_sums[s_row + bk] = bsum
+        }
+    }
+}
+
+/// Zero-alloc, 4-row M-blocked SIMD Q4_0 MatMul: `out[m, n] = x[m, k] @ w_q4[n, k]^T`.
+/// Unpacks 16 packed bytes into two `u8x16` nibble vectors and feeds `u8x16.usdot` directly.
+@overflow(wrap)
+pub fn q4_matmul_t_into(
     m: u64,
     n: u64,
     k: u64,
     x: [f32],
     w_q4: Q4Tensor,
+    mut scratch: Q4ActScratch,
     mut out: [f32],
 ) fails { marrow_core.Error } {
     if k % BLOCK_SIZE != 0u64 {
@@ -333,31 +505,112 @@ pub fn q4_matmul_t(
         fail marrow_core.Error.BufferTooSmall { expected: m * n, actual: out.len() }
     }
     let blocks_per_row = k / BLOCK_SIZE
-    for r in 0u64..m {
-        let x_row = r * k
-        let out_row = r * n
+    let half_k = blocks_per_row * 16u64
+    if w_q4.scales.len() < n * blocks_per_row || w_q4.packed.len() < n * half_k {
+        fail marrow_core.Error.BufferTooSmall { expected: n * half_k, actual: w_q4.packed.len() }
+    }
+    if scratch.max_m < m || scratch.k < k {
+        fail marrow_core.Error.BufferTooSmall { expected: m * half_k, actual: scratch.quants_even.len() }
+    }
+    quantize_q4_activations(m, k, x, mut scratch)
+
+    let mask0f = std.simd.u8x16.splat(0x0Fu8)
+    let sh4 = std.simd.u8x16.splat(4u8)
+    let z4 = std.simd.i32x4.splat(0i32)
+
+    let r: u64 = 0u64
+    while r + 4u64 <= m {
+        let h0 = r * half_k
+        let h1 = (r + 1u64) * half_k
+        let h2 = (r + 2u64) * half_k
+        let h3 = (r + 3u64) * half_k
+        let s0 = r * blocks_per_row
+        let s1 = (r + 1u64) * blocks_per_row
+        let s2 = (r + 2u64) * blocks_per_row
+        let s3 = (r + 3u64) * blocks_per_row
+        let o0 = r * n
+        let o1 = (r + 1u64) * n
+        let o2 = (r + 2u64) * n
+        let o3 = (r + 3u64) * n
+
         for col in 0u64..n {
             let w_bbase = col * blocks_per_row
-            let w_pbase = col * blocks_per_row * 16u64
+            let w_pbase = col * half_k
+            let acc0: f32 = 0.0f32
+            let acc1: f32 = 0.0f32
+            let acc2: f32 = 0.0f32
+            let acc3: f32 = 0.0f32
+            for bk in 0u64..blocks_per_row {
+                let p_off = bk * 16u64
+                let ws = w_q4.scales[w_bbase + bk]
+                let packed = std.simd.u8x16.load_slice(w_q4.packed, w_pbase + p_off)
+                let lo = packed & mask0f
+                let hi = (packed >> sh4) & mask0f
+
+                let e0 = std.simd.i8x16.load_slice(scratch.quants_even, h0 + p_off)
+                let od0 = std.simd.i8x16.load_slice(scratch.quants_odd, h0 + p_off)
+                let d0 = std.simd.i32x4.reduce_add(std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, lo, e0), hi, od0)) - 8i32 * scratch.block_sums[s0 + bk]
+
+                let e1 = std.simd.i8x16.load_slice(scratch.quants_even, h1 + p_off)
+                let od1 = std.simd.i8x16.load_slice(scratch.quants_odd, h1 + p_off)
+                let d1 = std.simd.i32x4.reduce_add(std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, lo, e1), hi, od1)) - 8i32 * scratch.block_sums[s1 + bk]
+
+                let e2 = std.simd.i8x16.load_slice(scratch.quants_even, h2 + p_off)
+                let od2 = std.simd.i8x16.load_slice(scratch.quants_odd, h2 + p_off)
+                let d2 = std.simd.i32x4.reduce_add(std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, lo, e2), hi, od2)) - 8i32 * scratch.block_sums[s2 + bk]
+
+                let e3 = std.simd.i8x16.load_slice(scratch.quants_even, h3 + p_off)
+                let od3 = std.simd.i8x16.load_slice(scratch.quants_odd, h3 + p_off)
+                let d3 = std.simd.i32x4.reduce_add(std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, lo, e3), hi, od3)) - 8i32 * scratch.block_sums[s3 + bk]
+
+                acc0 = std.f32.fma(scratch.scales[s0 + bk] * ws, d0.to_f32(), acc0)
+                acc1 = std.f32.fma(scratch.scales[s1 + bk] * ws, d1.to_f32(), acc1)
+                acc2 = std.f32.fma(scratch.scales[s2 + bk] * ws, d2.to_f32(), acc2)
+                acc3 = std.f32.fma(scratch.scales[s3 + bk] * ws, d3.to_f32(), acc3)
+            }
+            out[o0 + col] = acc0
+            out[o1 + col] = acc1
+            out[o2 + col] = acc2
+            out[o3 + col] = acc3
+        }
+        r += 4u64
+    }
+    while r < m {
+        let h0 = r * half_k
+        let s0 = r * blocks_per_row
+        let o0 = r * n
+        for col in 0u64..n {
+            let w_bbase = col * blocks_per_row
+            let w_pbase = col * half_k
             let sum: f32 = 0.0f32
             for bk in 0u64..blocks_per_row {
-                let sc = w_q4.scales[w_bbase + bk]
-                let p_off = w_pbase + bk * 16u64
-                let x_off = x_row + bk * BLOCK_SIZE
-                let bsum: f32 = 0.0f32
-                for pair in 0u64..16u64 {
-                    let byte = w_q4.packed[p_off + pair]
-                    let q0 = (byte & 0x0Fu8).to_i32() - 8i32
-                    let q1 = ((byte >> 4u8) & 0x0Fu8).to_i32() - 8i32
-                    let j = pair * 2u64
-                    bsum = std.f32.fma(x[x_off + j], q0.to_f64().to_f32(), bsum)
-                    bsum = std.f32.fma(x[x_off + j + 1u64], q1.to_f64().to_f32(), bsum)
-                }
-                sum = std.f32.fma(sc, bsum, sum)
+                let p_off = bk * 16u64
+                let ws = w_q4.scales[w_bbase + bk]
+                let packed = std.simd.u8x16.load_slice(w_q4.packed, w_pbase + p_off)
+                let lo = packed & mask0f
+                let hi = (packed >> sh4) & mask0f
+                let e0 = std.simd.i8x16.load_slice(scratch.quants_even, h0 + p_off)
+                let od0 = std.simd.i8x16.load_slice(scratch.quants_odd, h0 + p_off)
+                let idot = std.simd.i32x4.reduce_add(std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, lo, e0), hi, od0)) - 8i32 * scratch.block_sums[s0 + bk]
+                sum = std.f32.fma(scratch.scales[s0 + bk] * ws, idot.to_f32(), sum)
             }
-            out[out_row + col] = sum
+            out[o0 + col] = sum
         }
+        r += 1u64
     }
+}
+
+/// Direct Q4_0 MatMul: `out[m, n] = x[m, k] @ w_q4[n, k]^T` (allocating scratch wrapper).
+pub fn q4_matmul_t(
+    m: u64,
+    n: u64,
+    k: u64,
+    x: [f32],
+    w_q4: Q4Tensor,
+    mut out: [f32],
+) fails { marrow_core.Error } {
+    let scratch = Q4ActScratch.new(m, k)
+    q4_matmul_t_into(m, n, k, x, w_q4, mut scratch, mut out)?
 }
 
 /// Measure quantization accuracy (SQNR in dB, RMSE, MaxAbsErr, Compression Ratio).
