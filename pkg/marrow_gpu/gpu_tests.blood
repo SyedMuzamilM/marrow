@@ -231,3 +231,117 @@ test "resident gpu buffer sgemm matches pure blood reference with zero per-op ho
         }
     }
 }
+
+test "cuda rmsnorm fwd/bwd, softmax_ce, flash_attn_bwd, sgemm layouts, and >64 resident buffers" {
+    provide { Sys } {
+        let st = cuda_status()
+        assert st != -1i32
+        if st != 1i32 { return }
+
+        let rng = std.rand.seeded(4242u64)
+
+        // 1. RMSNorm fwd + bwd parity
+        let rows: u64 = 32u64
+        let cols: u64 = 128u64
+        let x = marrow_core.Tensor.randn(marrow_core.Shape.d2(rows, cols), 0.0f32, 0.8f32, mut rng)
+        let g = marrow_core.Tensor.randn(marrow_core.Shape.d1(cols), 1.0f32, 0.2f32, mut rng)
+        let dout = marrow_core.Tensor.randn(marrow_core.Shape.d2(rows, cols), 0.0f32, 0.5f32, mut rng)
+
+        let o_ref = Vec.filled<f32>(rows * cols, 0.0f32)
+        let r_ref = Vec.filled<f32>(rows, 0.0f32)
+        let dx_ref = Vec.filled<f32>(rows * cols, 0.0f32)
+        let dg_ref = Vec.filled<f32>(cols, 0.0f32)
+        marrow_core.pure_rmsnorm_fwd(rows, cols, 1.0e-5f32, x.data, g.data, mut o_ref, mut r_ref)?
+        marrow_core.pure_rmsnorm_bwd(rows, cols, x.data, g.data, r_ref, dout.data, mut dx_ref, mut dg_ref)?
+
+        let o_gpu = Vec.filled<f32>(rows * cols, 0.0f32)
+        let r_gpu = Vec.filled<f32>(rows, 0.0f32)
+        let dx_gpu = Vec.filled<f32>(rows * cols, 0.0f32)
+        let dg_gpu = Vec.filled<f32>(cols, 0.0f32)
+        assert Sys.gpu_rmsnorm_fwd(BACKEND_CUDA, rows, cols, 1.0e-5f32, x.data, g.data, mut o_gpu, mut r_gpu) == 0i32
+        assert Sys.gpu_rmsnorm_bwd(BACKEND_CUDA, rows, cols, x.data, g.data, r_gpu, dout.data, mut dx_gpu, mut dg_gpu) == 0i32
+        for i in 0u64..(rows * cols) {
+            assert std.f32.abs(o_ref[i] - o_gpu[i]) < 1.0e-3f32
+            assert std.f32.abs(dx_ref[i] - dx_gpu[i]) < 2.0e-3f32
+        }
+        for i in 0u64..rows { assert std.f32.abs(r_ref[i] - r_gpu[i]) < 1.0e-4f32 }
+        for i in 0u64..cols { assert std.f32.abs(dg_ref[i] - dg_gpu[i]) < 2.0e-3f32 }
+
+        // 2. Softmax + CE parity
+        let ce_r: u64 = 16u64
+        let ce_c: u64 = 257u64
+        let logits = marrow_core.Tensor.randn(marrow_core.Shape.d2(ce_r, ce_c), 0.0f32, 0.7f32, mut rng)
+        let targets: Vec<u32> = Vec.with_capacity<u32>(ce_r)
+        for r in 0u64..ce_r { targets.push(((r * 17u64 + 3u64) % ce_c).to_u32()) }
+        let dl_ref = Vec.filled<f32>(ce_r * ce_c, 0.0f32)
+        let loss_ref = marrow_core.pure_softmax_ce(ce_r, ce_c, logits.data, targets, mut dl_ref, true)?
+        let dl_gpu = Vec.filled<f32>(ce_r * ce_c, 0.0f32)
+        let loss_gpu: [f32; 1] = [0.0f32]
+        assert Sys.gpu_softmax_ce(BACKEND_CUDA, ce_r, ce_c, logits.data, targets, mut dl_gpu, 1i32, mut loss_gpu) == 0i32
+        assert std.f32.abs(loss_ref - loss_gpu[0u64]) < 1.0e-3f32
+        for i in 0u64..(ce_r * ce_c) {
+            assert std.f32.abs(dl_ref[i] - dl_gpu[i]) < 1.0e-4f32
+        }
+
+        // 3. FlashAttention fwd + bwd parity (non-causal & causal)
+        let bh: u64 = 4u64
+        let seq: u64 = 32u64
+        let hd: u64 = 32u64
+        let n_fa = bh * seq * hd
+        let q = marrow_core.Tensor.randn(marrow_core.Shape.d3(bh, seq, hd), 0.0f32, 0.4f32, mut rng)
+        let k = marrow_core.Tensor.randn(marrow_core.Shape.d3(bh, seq, hd), 0.0f32, 0.4f32, mut rng)
+        let v = marrow_core.Tensor.randn(marrow_core.Shape.d3(bh, seq, hd), 0.0f32, 0.4f32, mut rng)
+        let do_fa = marrow_core.Tensor.randn(marrow_core.Shape.d3(bh, seq, hd), 0.0f32, 0.4f32, mut rng)
+
+        let fa_o_ref = Vec.filled<f32>(n_fa, 0.0f32)
+        let fa_l_ref = Vec.filled<f32>(bh * seq, 0.0f32)
+        let dq_ref = Vec.filled<f32>(n_fa, 0.0f32)
+        let dk_ref = Vec.filled<f32>(n_fa, 0.0f32)
+        let dv_ref = Vec.filled<f32>(n_fa, 0.0f32)
+        marrow_core.pure_flash_attn_fwd(bh, seq, hd, true, q.data, k.data, v.data, mut fa_o_ref, mut fa_l_ref)?
+        marrow_core.pure_flash_attn_bwd(bh, seq, hd, true, q.data, k.data, v.data, fa_o_ref, fa_l_ref, do_fa.data, mut dq_ref, mut dk_ref, mut dv_ref)?
+
+        let fa_o_gpu = Vec.filled<f32>(n_fa, 0.0f32)
+        let fa_l_gpu = Vec.filled<f32>(bh * seq, 0.0f32)
+        let dq_gpu = Vec.filled<f32>(n_fa, 0.0f32)
+        let dk_gpu = Vec.filled<f32>(n_fa, 0.0f32)
+        let dv_gpu = Vec.filled<f32>(n_fa, 0.0f32)
+        assert Sys.gpu_flash_attn_fwd(BACKEND_CUDA, bh, seq, hd, 1i32, q.data, k.data, v.data, mut fa_o_gpu, mut fa_l_gpu) == 0i32
+        assert Sys.gpu_flash_attn_bwd(BACKEND_CUDA, bh, seq, hd, 1i32, q.data, k.data, v.data, fa_o_gpu, fa_l_gpu, do_fa.data, mut dq_gpu, mut dk_gpu, mut dv_gpu) == 0i32
+        for i in 0u64..n_fa {
+            assert std.f32.abs(fa_o_ref[i] - fa_o_gpu[i]) < 1.0e-3f32
+            assert std.f32.abs(dq_ref[i] - dq_gpu[i]) < 2.0e-3f32
+            assert std.f32.abs(dk_ref[i] - dk_gpu[i]) < 2.0e-3f32
+            assert std.f32.abs(dv_ref[i] - dv_gpu[i]) < 2.0e-3f32
+        }
+
+        // 4. SGEMM NN/NT/TN parity
+        let gm: u64 = 37u64
+        let gn: u64 = 41u64
+        let gk: u64 = 53u64
+        let ga = marrow_core.Tensor.randn(marrow_core.Shape.d2(gm, gk), 0.0f32, 0.4f32, mut rng)
+        let gb = marrow_core.Tensor.randn(marrow_core.Shape.d2(gk, gn), 0.0f32, 0.4f32, mut rng)
+        for mode in 0u64..3u64 {
+            let ta = mode == 2u64
+            let tb = mode == 1u64
+            let cr = Vec.filled<f32>(gm * gn, 0.0f32)
+            let cg = Vec.filled<f32>(gm * gn, 0.0f32)
+            marrow_core.pure_matmul(gm, gn, gk, ga.data, gb.data, mut cr, ta, tb, 0.0f32)?
+            assert Sys.gpu_sgemm(BACKEND_CUDA, gm, gn, gk, ga.data, gb.data, mut cg, if ta { 1i32 } else { 0i32 }, if tb { 1i32 } else { 0i32 }, 0.0f32) == 0i32
+            for i in 0u64..(gm * gn) {
+                assert std.f32.abs(cr[i] - cg[i]) < 5.0e-3f32
+            }
+        }
+
+        // 5. Dynamic resident buffer table (>64 buffers!)
+        let handles: Vec<u64> = Vec.with_capacity<u64>(80u64)
+        for _i in 0u64..80u64 {
+            let h = Sys.gpu_buf_alloc(BACKEND_CUDA, 16u64)
+            assert h != 0u64
+            handles.push(h)
+        }
+        for i in 0u64..handles.len() {
+            Sys.gpu_buf_free(BACKEND_CUDA, handles[i])
+        }
+    }
+}

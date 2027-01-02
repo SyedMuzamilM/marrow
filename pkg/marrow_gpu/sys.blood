@@ -51,6 +51,21 @@ pub shareable extern service Sys {
         @ptr mut out: [f32], @ptr mut rstd: [f32],
     ) -> i32 = "marrow_native_gpu_rmsnorm_fwd";
 
+    priv fn gpu_rmsnorm_bwd(
+        backend: i32,
+        rows: u64, cols: u64,
+        @ptr x: [f32], @ptr gamma: [f32], @ptr rstd: [f32], @ptr dout: [f32],
+        @ptr mut dx: [f32], @ptr mut dgamma: [f32],
+    ) -> i32 = "marrow_native_gpu_rmsnorm_bwd";
+
+    priv fn gpu_softmax_ce(
+        backend: i32,
+        rows: u64, cols: u64,
+        @ptr logits: [f32], @ptr targets: [u32],
+        @ptr mut dlogits: [f32], compute_grad: i32,
+        @ptr mut loss_out: [f32],
+    ) -> i32 = "marrow_native_gpu_softmax_ce";
+
     priv fn gpu_flash_attn_fwd(
         backend: i32,
         batch_heads: u64, seq_len: u64, head_dim: u64,
@@ -58,6 +73,15 @@ pub shareable extern service Sys {
         @ptr q: [f32], @ptr k: [f32], @ptr v: [f32],
         @ptr mut out: [f32], @ptr mut lse: [f32],
     ) -> i32 = "marrow_native_gpu_flash_attn_fwd";
+
+    priv fn gpu_flash_attn_bwd(
+        backend: i32,
+        batch_heads: u64, seq_len: u64, head_dim: u64,
+        causal: i32,
+        @ptr q: [f32], @ptr k: [f32], @ptr v: [f32],
+        @ptr out: [f32], @ptr lse: [f32], @ptr dout: [f32],
+        @ptr mut dq: [f32], @ptr mut dk: [f32], @ptr mut dv: [f32],
+    ) -> i32 = "marrow_native_gpu_flash_attn_bwd";
 
     priv fn gpu_adamw_step(
         backend: i32,

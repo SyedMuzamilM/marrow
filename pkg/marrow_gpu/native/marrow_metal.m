@@ -920,3 +920,33 @@ int32_t marrow_native_gpu_lion_step(
     pthread_mutex_unlock(&g_mtl_lock);
     return 0;
 }
+
+// Fallback stubs for macOS link parity until Metal backward/loss MSL shaders are added.
+int32_t marrow_native_gpu_rmsnorm_bwd(
+    int32_t backend, uint64_t rows, uint64_t cols,
+    const float *x, const float *gamma, const float *rstd, const float *dout,
+    float *dx, float *dgamma)
+{
+    (void)backend; (void)rows; (void)cols; (void)x; (void)gamma; (void)rstd; (void)dout; (void)dx; (void)dgamma;
+    return -1;
+}
+
+int32_t marrow_native_gpu_softmax_ce(
+    int32_t backend, uint64_t rows, uint64_t cols,
+    const float *logits, const uint32_t *targets,
+    float *dlogits, int32_t compute_grad, float *loss_out)
+{
+    (void)backend; (void)rows; (void)cols; (void)logits; (void)targets; (void)dlogits; (void)compute_grad; (void)loss_out;
+    return -1;
+}
+
+int32_t marrow_native_gpu_flash_attn_bwd(
+    int32_t backend, uint64_t batch_heads, uint64_t seq_len, uint64_t head_dim,
+    int32_t causal, const float *q, const float *k, const float *v,
+    const float *out, const float *lse, const float *dout,
+    float *dq, float *dk, float *dv)
+{
+    (void)backend; (void)batch_heads; (void)seq_len; (void)head_dim; (void)causal;
+    (void)q; (void)k; (void)v; (void)out; (void)lse; (void)dout; (void)dq; (void)dk; (void)dv;
+    return -1;
+}

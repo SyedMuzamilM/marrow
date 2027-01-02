@@ -363,10 +363,25 @@ pub layer CudaGpu: marrow_core.Compute needs { Sys } {
     }
 
     fn fused_rmsnorm_bwd(rows: u64, cols: u64, x: [f32], gamma: [f32], rstd: [f32], dout: [f32], mut dx: [f32], mut dgamma: [f32]) fails { marrow_core.Error } {
+        if rows * cols >= 4096u64 {
+            let rc = Sys.gpu_rmsnorm_bwd(BACKEND_CUDA, rows, cols, x, gamma, rstd, dout, mut dx, mut dgamma)
+            if rc == 0i32 { return }
+        }
         marrow_core.pure_rmsnorm_bwd(rows, cols, x, gamma, rstd, dout, mut dx, mut dgamma)?
     }
 
     fn fused_softmax_ce(rows: u64, cols: u64, logits: [f32], targets: [u32], mut dlogits: [f32], compute_grad: bool) -> f32 fails { marrow_core.Error } {
+        if rows * cols >= 4096u64 {
+            let loss_buf: [f32; 1] = [0.0f32]
+            if compute_grad {
+                let rc = Sys.gpu_softmax_ce(BACKEND_CUDA, rows, cols, logits, targets, mut dlogits, 1i32, mut loss_buf)
+                if rc == 0i32 { return loss_buf[0u64] }
+            } else {
+                let dummy_dl: [f32; 1] = [0.0f32]
+                let rc = Sys.gpu_softmax_ce(BACKEND_CUDA, rows, cols, logits, targets, mut dummy_dl, 0i32, mut loss_buf)
+                if rc == 0i32 { return loss_buf[0u64] }
+            }
+        }
         marrow_core.pure_softmax_ce(rows, cols, logits, targets, mut dlogits, compute_grad)?
     }
 
@@ -383,6 +398,14 @@ pub layer CudaGpu: marrow_core.Compute needs { Sys } {
     }
 
     fn fused_flash_attn_bwd(batch_heads: u64, seq_len: u64, head_dim: u64, causal: bool, q: [f32], k: [f32], v: [f32], out: [f32], lse: [f32], dout: [f32], mut dq: [f32], mut dk: [f32], mut dv: [f32]) fails { marrow_core.Error } {
+        if batch_heads * seq_len * seq_len >= 4096u64 {
+            let rc = Sys.gpu_flash_attn_bwd(
+                BACKEND_CUDA, batch_heads, seq_len, head_dim,
+                if causal { 1i32 } else { 0i32 },
+                q, k, v, out, lse, dout, mut dq, mut dk, mut dv,
+            )
+            if rc == 0i32 { return }
+        }
         marrow_core.pure_flash_attn_bwd(batch_heads, seq_len, head_dim, causal, q, k, v, out, lse, dout, mut dq, mut dk, mut dv)?
     }
 
@@ -458,10 +481,27 @@ pub layer AutoGpu: marrow_core.Compute needs { Sys } {
     }
 
     fn fused_rmsnorm_bwd(rows: u64, cols: u64, x: [f32], gamma: [f32], rstd: [f32], dout: [f32], mut dx: [f32], mut dgamma: [f32]) fails { marrow_core.Error } {
+        let code = if Sys.probe_cuda() != 0i32 { BACKEND_CUDA } else if Sys.probe_metal() != 0i32 { BACKEND_METAL } else { 0i32 }
+        if code != 0i32 && rows * cols >= 4096u64 {
+            let rc = Sys.gpu_rmsnorm_bwd(code, rows, cols, x, gamma, rstd, dout, mut dx, mut dgamma)
+            if rc == 0i32 { return }
+        }
         marrow_core.pure_rmsnorm_bwd(rows, cols, x, gamma, rstd, dout, mut dx, mut dgamma)?
     }
 
     fn fused_softmax_ce(rows: u64, cols: u64, logits: [f32], targets: [u32], mut dlogits: [f32], compute_grad: bool) -> f32 fails { marrow_core.Error } {
+        let code = if Sys.probe_cuda() != 0i32 { BACKEND_CUDA } else if Sys.probe_metal() != 0i32 { BACKEND_METAL } else { 0i32 }
+        if code != 0i32 && rows * cols >= 4096u64 {
+            let loss_buf: [f32; 1] = [0.0f32]
+            if compute_grad {
+                let rc = Sys.gpu_softmax_ce(code, rows, cols, logits, targets, mut dlogits, 1i32, mut loss_buf)
+                if rc == 0i32 { return loss_buf[0u64] }
+            } else {
+                let dummy_dl: [f32; 1] = [0.0f32]
+                let rc = Sys.gpu_softmax_ce(code, rows, cols, logits, targets, mut dummy_dl, 0i32, mut loss_buf)
+                if rc == 0i32 { return loss_buf[0u64] }
+            }
+        }
         marrow_core.pure_softmax_ce(rows, cols, logits, targets, mut dlogits, compute_grad)?
     }
 
@@ -475,6 +515,11 @@ pub layer AutoGpu: marrow_core.Compute needs { Sys } {
     }
 
     fn fused_flash_attn_bwd(batch_heads: u64, seq_len: u64, head_dim: u64, causal: bool, q: [f32], k: [f32], v: [f32], out: [f32], lse: [f32], dout: [f32], mut dq: [f32], mut dk: [f32], mut dv: [f32]) fails { marrow_core.Error } {
+        let code = if Sys.probe_cuda() != 0i32 { BACKEND_CUDA } else if Sys.probe_metal() != 0i32 { BACKEND_METAL } else { 0i32 }
+        if code != 0i32 && batch_heads * seq_len * seq_len >= 4096u64 {
+            let rc = Sys.gpu_flash_attn_bwd(code, batch_heads, seq_len, head_dim, if causal { 1i32 } else { 0i32 }, q, k, v, out, lse, dout, mut dq, mut dk, mut dv)
+            if rc == 0i32 { return }
+        }
         marrow_core.pure_flash_attn_bwd(batch_heads, seq_len, head_dim, causal, q, k, v, out, lse, dout, mut dq, mut dk, mut dv)?
     }
 

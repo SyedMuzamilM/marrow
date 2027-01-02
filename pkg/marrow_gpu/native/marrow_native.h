@@ -24,7 +24,7 @@ uint64_t marrow_native_gpu_allocated_bytes(int32_t backend);
 uint64_t marrow_native_gpu_working_set_bytes(int32_t backend);
 
 // Persistent GPU-Resident Buffer API (eliminates per-op Host <-> GPU transfer overhead!)
-// Returns non-zero opaque handle (1..64) on success, 0 on failure.
+// Returns non-zero opaque handle on success, 0 on failure (table grows dynamically).
 uint64_t marrow_native_gpu_buf_alloc(int32_t backend, uint64_t num_floats);
 int32_t  marrow_native_gpu_buf_upload(int32_t backend, uint64_t handle, const float *src, uint64_t num_floats);
 int32_t  marrow_native_gpu_buf_download(int32_t backend, uint64_t handle, float *dst, uint64_t num_floats);
@@ -68,6 +68,20 @@ int32_t marrow_native_gpu_rmsnorm_fwd(
     const float *x, const float *gamma,
     float *out, float *rstd);
 
+// GPU Fused RMSNorm backward (accumulates into `dx` and `dgamma`)
+int32_t marrow_native_gpu_rmsnorm_bwd(
+    int32_t backend,
+    uint64_t rows, uint64_t cols,
+    const float *x, const float *gamma, const float *rstd, const float *dout,
+    float *dx, float *dgamma);
+
+// GPU Fused online softmax + cross-entropy loss & gradient (O(1) extra VRAM)
+int32_t marrow_native_gpu_softmax_ce(
+    int32_t backend,
+    uint64_t rows, uint64_t cols,
+    const float *logits, const uint32_t *targets,
+    float *dlogits, int32_t compute_grad, float *loss_out);
+
 // GPU Fused FlashAttention-2 forward (O(T) memory — zero O(T^2) VRAM allocation!)
 int32_t marrow_native_gpu_flash_attn_fwd(
     int32_t backend,
@@ -75,6 +89,15 @@ int32_t marrow_native_gpu_flash_attn_fwd(
     int32_t causal,
     const float *q, const float *k, const float *v,
     float *out, float *lse);
+
+// GPU Fused FlashAttention backward (O(T) memory — recomputes probabilities on the fly)
+int32_t marrow_native_gpu_flash_attn_bwd(
+    int32_t backend,
+    uint64_t batch_heads, uint64_t seq_len, uint64_t head_dim,
+    int32_t causal,
+    const float *q, const float *k, const float *v,
+    const float *out, const float *lse, const float *dout,
+    float *dq, float *dk, float *dv);
 
 // GPU Fused in-place AdamW step
 int32_t marrow_native_gpu_adamw_step(
