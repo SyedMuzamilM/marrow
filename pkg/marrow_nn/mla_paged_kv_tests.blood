@@ -1,0 +1,137 @@
+/// Unit tests for Marrow v0.0.3 Attention & KV-Cache breakthroughs:
+/// - Multi-Head Latent Attention (MLA) Matrix Absorption exact equivalence + >90% KV compression
+/// - Paged KV Cache Pool, Content-Hashed Radix Prefix Sharing, and 2-bit Hadamard TurboQuant KV
+namespace marrow_nn
+
+test "mla matrix absorption matches full decompressed mla and compresses kv cache by >90%" {
+    // 1. Verify DeepSeek-V3-style MLA compression ratio (~14.2x = 93% reduction!)
+    let ds_cfg = MlaConfig.deepseek_v3_ratio(4096u64)
+    assert ds_cfg.kv_compression_ratio() > 14.0f32
+    assert ds_cfg.kv_bytes_per_token(true) == 1152u64
+    assert ds_cfg.standard_mha_kv_bytes_per_token(true) == 40960u64
+
+    // 2. Exact numerical equivalence between Matrix-Absorbed MLA decode and Naive Full-Decompressed MLA!
+    let cfg = MlaConfig {
+        d_model: 64u64,
+        n_heads: 4u64,
+        q_lora_rank: 32u64,
+        kv_lora_rank: 16u64,
+        qk_nope_head_dim: 16u64,
+        qk_rope_head_dim: 8u64,
+        v_head_dim: 16u64,
+        max_seq: 32u64,
+        rms_eps: 1.0e-5f32,
+        rope_theta: 10000.0,
+        rope_neox: true,
+    }
+    // 4 heads * (16 + 8 + 16) = 160 floats vs 16 + 8 = 24 floats => 6.67x compression even on tiny toy dims!
+    assert cfg.kv_compression_ratio() > 6.5f32
+
+    let layer = MlaLayer.random(cfg, .Fp32, 909u64)?
+    let cache = MlaKvCache.new(cfg, false)
+    let sc = MlaScratch.new(cfg)
+    let rng = std.rand.seeded(910u64)
+
+    let out_abs = Vec.filled<f32>(cfg.d_model, 0.0f32)
+    let out_ref = Vec.filled<f32>(cfg.d_model, 0.0f32)
+
+    // Decode 8 tokens sequentially, comparing absorbed vs full decompressed at every step!
+    for pos in 0u64..8u64 {
+        let x = marrow_core.Tensor.randn(marrow_core.Shape.d1(cfg.d_model), 0.0f32, 0.6f32, mut rng)
+        let alloc_before = std.perf.heap_allocs()
+        layer.forward_decode_absorbed(x.data, pos, mut cache, mut sc, mut out_abs)?
+        let alloc_after = std.perf.heap_allocs()
+        assert alloc_after == alloc_before
+
+        layer.forward_decode_decompressed_ref(x.data, pos, cache, mut sc, mut out_ref)?
+        for i in 0u64..cfg.d_model {
+            assert std.f32.abs(out_abs[i] - out_ref[i]) < 1.0e-4f32
+        }
+    }
+
+    // 3. F16 latent cache halves MLA KV memory again while staying accurate
+    let cache_f16 = MlaKvCache.new(cfg, true)
+    assert cache_f16.bytes() * 2u64 == cache.bytes()
+    let x0 = marrow_core.Tensor.randn(marrow_core.Shape.d1(cfg.d_model), 0.0f32, 0.5f32, mut rng)
+    layer.forward_decode_absorbed(x0.data, 0u64, mut cache_f16, mut sc, mut out_abs)?
+    layer.forward_decode_decompressed_ref(x0.data, 0u64, cache_f16, mut sc, mut out_ref)?
+    for i in 0u64..cfg.d_model {
+        assert std.f32.abs(out_abs[i] - out_ref[i]) < 1.0e-4f32
+    }
+}
+
+test "paged kv pool radix prefix sharing and 2-bit turboquant cold pages preserve attention accuracy" {
+    let n_heads: u64 = 4u64
+    let n_kv_heads: u64 = 2u64
+    let head_dim: u64 = 64u64
+    let pool = PagedKvPool.new(16u64, n_kv_heads, head_dim)?
+    assert pool.free_pages() == 16u64
+
+    let rng = std.rand.seeded(1201u64)
+    let prompt_tokens: Vec<u32> = []
+    for i in 0u64..40u64 { prompt_tokens.push((100u64 + i).to_u32()) }
+
+    // 1. Populate sequence A with 40 tokens (2 full 16-token pages + 1 partial 8-token page = 3 pages)
+    let tbl_a = KvPageTable.new()
+    for _t in 0u64..40u64 {
+        let k = marrow_core.Tensor.randn(marrow_core.Shape.d1(n_kv_heads * head_dim), 0.0f32, 0.5f32, mut rng)
+        let v = marrow_core.Tensor.randn(marrow_core.Shape.d1(n_kv_heads * head_dim), 0.0f32, 0.5f32, mut rng)
+        pool.append_token(mut tbl_a, k.data, v.data)?
+    }
+    assert tbl_a.seq_len == 40u64
+    assert tbl_a.phys_pages.len() == 3u64
+    assert pool.free_pages() == 13u64
+
+    // Register full prefix blocks in Radix Prefix Index
+    pool.register_prefix_blocks(tbl_a, prompt_tokens)
+
+    // 2. New request B shares the first 32 tokens -> instant 2-page zero-copy prefix hit!
+    let req_b_tokens: Vec<u32> = []
+    for i in 0u64..32u64 { req_b_tokens.push(prompt_tokens[i]) }
+    for i in 0u64..6u64 { req_b_tokens.push((900u64 + i).to_u32()) }
+
+    let tbl_b = KvPageTable.new()
+    let hit = pool.attach_cached_prefix(mut tbl_b, req_b_tokens)
+    assert hit == 32u64
+    assert tbl_b.phys_pages.len() == 2u64
+    assert tbl_b.phys_pages[0u64] == tbl_a.phys_pages[0u64]
+    assert tbl_b.phys_pages[1u64] == tbl_a.phys_pages[1u64]
+    // Shared physical pages have ref_count == 2 and zero extra pages allocated!
+    assert pool.ref_counts[tbl_a.phys_pages[0u64].to_u64()] == 2u32
+    assert pool.free_pages() == 13u64
+
+    // 3. Baseline HotF16 paged attention output before cold-page compression
+    let q = marrow_core.Tensor.randn(marrow_core.Shape.d1(n_heads * head_dim), 0.0f32, 0.5f32, mut rng)
+    let out_hot = Vec.filled<f32>(n_heads * head_dim, 0.0f32)
+    pool.decode_paged_gqa(tbl_a, q.data, n_heads, mut out_hot)?
+    let bytes_before = pool.active_payload_bytes()
+
+    // 4. Compress the 2 cold prefix pages (tokens 0..31) in-place to 2-bit Hadamard TurboQuant!
+    //    Page 2 (recent tokens 32..39) stays HotF16 -> mixed hot/cold tiered attention!
+    pool.compress_page_to_turbo2(tbl_a.phys_pages[0u64])?
+    pool.compress_page_to_turbo2(tbl_a.phys_pages[1u64])?
+    let bytes_after = pool.active_payload_bytes()
+    // 2 of 3 pages shrunk ~7x from F16 -> total active payload drops >2x vs F16 (>4x vs FP32)
+    assert bytes_after * 2u64 < bytes_before
+
+    let out_mixed = Vec.filled<f32>(n_heads * head_dim, 0.0f32)
+    // Zero heap allocations during mixed HotF16 + ColdTurboQ2 decode!
+    let a0 = std.perf.heap_allocs()
+    pool.decode_paged_gqa(tbl_a, q.data, n_heads, mut out_mixed)?
+    let a1 = std.perf.heap_allocs()
+    assert a1 == a0
+
+    // High cosine similarity between full F16 attention and mixed HotF16 + 2-bit TurboQuant attention
+    let dot = marrow_core.simd_dot_f32(out_hot, 0u64, out_mixed, 0u64, n_heads * head_dim)
+    let n1 = std.f32.sqrt(marrow_core.simd_dot_f32(out_hot, 0u64, out_hot, 0u64, n_heads * head_dim))
+    let n2 = std.f32.sqrt(marrow_core.simd_dot_f32(out_mixed, 0u64, out_mixed, 0u64, n_heads * head_dim))
+    let cos_sim = dot / (n1 * n2)
+    assert cos_sim > 0.90f32
+
+    // 5. Ref-counted page cleanup: releasing A keeps shared pages alive for B; releasing B frees all!
+    pool.release_table(mut tbl_a)
+    assert pool.free_pages() == 14u64 // only unshared page 2 freed
+    assert pool.ref_counts[tbl_b.phys_pages[0u64].to_u64()] == 1u32
+    pool.release_table(mut tbl_b)
+    assert pool.free_pages() == 16u64 // all 16 pages returned to free pool!
+}

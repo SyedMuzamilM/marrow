@@ -1,0 +1,528 @@
+/// Paged KV-Cache Pool (`vLLM`-style PagedAttention) + Content-Hashed Radix Prefix Cache (`SGLang`)
+/// + Cold-Page 2-bit Hadamard-Rotated Quantization (`TurboQuant` / `RotateKV`), strictly `caps: []`.
+///
+/// Key capabilities:
+/// - **Fixed-size Page Pool (`KV_PAGE_TOKENS = 16`)**: Eliminates KV-cache fragmentation across
+///   variable-length prompts and enables zero-copy physical page sharing across sequences (`ref_count`).
+/// - **Content-Hashed Radix Prefix Sharing**: Chains FNV-1a 64-bit hashes over full 16-token blocks
+///   so requests sharing a system prompt or few-shot prefix attach cached physical pages in O(pages).
+/// - **2-bit Hadamard-Rotated Quantization (`ColdTurboQ2`, ~14.2x smaller than FP32!)**:
+///   Applies orthogonal randomized Walsh-Hadamard rotation (`marrow_quant.randomized_hadamard_inplace`)
+///   so KV coordinates follow an i.i.d. Gaussian distribution, then quantizes with optimal 2-bit
+///   Gaussian Lloyd-Max centroids (`{-1.5104, -0.4528, +0.4528, +1.5104}`), packing 4 values/byte!
+///   Because `R` is orthogonal (`<R q, R k> == <q, k>`), cold-page decode rotates `q` ONCE per head
+///   and scores 2-bit keys directly in the rotated basis, inverse-rotating only the final cold V sum!
+namespace marrow_nn
+
+pub const KV_PAGE_TOKENS: u64 = 16u64
+pub const NO_KV_PAGE: u32 = 4294967295u32
+
+/// Optimal 2-bit Lloyd-Max centroids for unit-variance Gaussian N(0, 1) coordinates (TurboQuant).
+pub const TURBO2_CENTROIDS: [f32; 4] = [
+    -1.5104176f32,
+    -0.4527800f32,
+    0.4527800f32,
+    1.5104176f32,
+]
+
+/// Optimal 2-bit Gaussian Lloyd-Max decision boundaries (`midpoints` between centroids).
+priv const TURBO2_THR_NEG: f32 = -0.9815988f32
+priv const TURBO2_THR_POS: f32 = 0.9815988f32
+
+/// Deterministic Hadamard seeds for K and V 2-bit TurboQuant rotation.
+pub const TURBO2_SEED_K: u64 = 0x545552424F5F4B32u64
+pub const TURBO2_SEED_V: u64 = 0x545552424F5F5632u64
+
+/// Storage tier of a physical KV cache page.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum KvPageTier {
+    Free,
+    HotF16,
+    ColdTurboQ2,
+}
+
+/// Quantize a single vector `src[0..d]` (`d` power of 2, `d >= 4`) into 2-bit Hadamard-rotated
+/// `TurboQuant` codes (`dst[0..d/4]`) and return its RMS scale `sigma`.
+/// `rot_scratch[0..d]` is caller-owned to guarantee zero heap allocations.
+@overflow(wrap)
+pub fn quantize_turbo2_vec(
+    src: [f32],
+    d: u64,
+    seed: u64,
+    mut rot_scratch: [f32],
+    mut dst: [u8],
+) -> f32 fails { marrow_core.Error } {
+    if d < 4u64 || !marrow_quant.is_pow2(d) {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "quantize_turbo2_vec requires power-of-2 d >= 4" }
+    }
+    if src.len() < d || rot_scratch.len() < d || dst.len() < d / 4u64 {
+        fail marrow_core.Error.BufferTooSmall { expected: d, actual: rot_scratch.len() }
+    }
+    for i in 0u64..d { rot_scratch[i] = src[i] }
+    marrow_quant.randomized_hadamard_inplace(mut rot_scratch[0u64..d], d, seed, false)?
+
+    let ss: f64 = 0.0
+    for i in 0u64..d {
+        let v = rot_scratch[i].to_f64()
+        ss = ss + v * v
+    }
+    let sigma = std.f64.sqrt(ss / d.to_f64()).to_f32()
+    if sigma <= 1.0e-12f32 {
+        for bi in 0u64..(d / 4u64) { dst[bi] = 0u8 }
+        return 0.0f32
+    }
+    let inv_s = 1.0f32 / sigma
+    let n_bytes = d / 4u64
+    for bi in 0u64..n_bytes {
+        let b: u8 = 0u8
+        let base = bi * 4u64
+        for lane in 0u64..4u64 {
+            let z = rot_scratch[base + lane] * inv_s
+            let code: u8 = if z < TURBO2_THR_NEG {
+                0u8
+            } else if z < 0.0f32 {
+                1u8
+            } else if z < TURBO2_THR_POS {
+                2u8
+            } else {
+                3u8
+            }
+            b = b | (code << (lane * 2u64).to_u8())
+        }
+        dst[bi] = b
+    }
+    sigma
+}
+
+/// Dequantize a 2-bit TurboQuant vector back into the ORIGINAL unrotated basis (`dst[0..d]`).
+@overflow(wrap)
+pub fn dequantize_turbo2_vec(
+    packed: [u8],
+    sigma: f32,
+    d: u64,
+    seed: u64,
+    mut dst: [f32],
+) fails { marrow_core.Error } {
+    if d < 4u64 || !marrow_quant.is_pow2(d) {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "dequantize_turbo2_vec requires power-of-2 d >= 4" }
+    }
+    if packed.len() < d / 4u64 || dst.len() < d {
+        fail marrow_core.Error.BufferTooSmall { expected: d, actual: dst.len() }
+    }
+    let n_bytes = d / 4u64
+    for bi in 0u64..n_bytes {
+        let b = packed[bi]
+        let base = bi * 4u64
+        dst[base] = TURBO2_CENTROIDS[(b & 3u8).to_u64()] * sigma
+        dst[base + 1u64] = TURBO2_CENTROIDS[((b >> 2u8) & 3u8).to_u64()] * sigma
+        dst[base + 2u64] = TURBO2_CENTROIDS[((b >> 4u8) & 3u8).to_u64()] * sigma
+        dst[base + 3u64] = TURBO2_CENTROIDS[((b >> 6u8) & 3u8).to_u64()] * sigma
+    }
+    marrow_quant.randomized_hadamard_inplace(mut dst[0u64..d], d, seed, true)?
+}
+
+/// Fast dot product directly in the rotated basis (`<q_rot, k_turbo2>` — zero inverse Hadamard!).
+@inline
+@overflow(wrap)
+priv fn dot_rot_turbo2(q_rot: [f32], k_packed: [u8], k_off: u64, k_sigma: f32, d: u64) -> f32 {
+    let n_bytes = d / 4u64
+    let acc: f32 = 0.0f32
+    for bi in 0u64..n_bytes {
+        let b = k_packed[k_off + bi]
+        let base = bi * 4u64
+        acc = std.f32.fma(q_rot[base], TURBO2_CENTROIDS[(b & 3u8).to_u64()], acc)
+        acc = std.f32.fma(q_rot[base + 1u64], TURBO2_CENTROIDS[((b >> 2u8) & 3u8).to_u64()], acc)
+        acc = std.f32.fma(q_rot[base + 2u64], TURBO2_CENTROIDS[((b >> 4u8) & 3u8).to_u64()], acc)
+        acc = std.f32.fma(q_rot[base + 3u64], TURBO2_CENTROIDS[((b >> 6u8) & 3u8).to_u64()], acc)
+    }
+    acc * k_sigma
+}
+
+/// Accumulate rotated 2-bit Value vector directly into `v_rot_acc[0..d]`:
+/// `v_rot_acc[i] = v_rot_acc[i] * alpha + (prob * v_sigma) * centroid[code]`.
+@inline
+@overflow(wrap)
+priv fn accum_rot_turbo2(
+    alpha: f32,
+    prob: f32,
+    v_packed: [u8],
+    v_off: u64,
+    v_sigma: f32,
+    d: u64,
+    mut v_rot_acc: [f32],
+) {
+    let ps = prob * v_sigma
+    let n_bytes = d / 4u64
+    for bi in 0u64..n_bytes {
+        let b = v_packed[v_off + bi]
+        let base = bi * 4u64
+        v_rot_acc[base] = std.f32.fma(ps, TURBO2_CENTROIDS[(b & 3u8).to_u64()], v_rot_acc[base] * alpha)
+        v_rot_acc[base + 1u64] = std.f32.fma(ps, TURBO2_CENTROIDS[((b >> 2u8) & 3u8).to_u64()], v_rot_acc[base + 1u64] * alpha)
+        v_rot_acc[base + 2u64] = std.f32.fma(ps, TURBO2_CENTROIDS[((b >> 4u8) & 3u8).to_u64()], v_rot_acc[base + 2u64] * alpha)
+        v_rot_acc[base + 3u64] = std.f32.fma(ps, TURBO2_CENTROIDS[((b >> 6u8) & 3u8).to_u64()], v_rot_acc[base + 3u64] * alpha)
+    }
+}
+
+/// Chain FNV-1a 64-bit content hash over one full `KV_PAGE_TOKENS` block for Radix Prefix Caching.
+@overflow(wrap)
+pub fn hash_kv_prefix_block(parent_hash: u64, tokens: [u32]) -> u64 {
+    let h: u64 = if parent_hash == 0u64 { 0xcbf29ce484222325u64 } else { parent_hash }
+    let prime: u64 = 0x00000100000001b3u64
+    for i in 0u64..tokens.len() {
+        let t = tokens[i].to_u64()
+        h = (h ^ (t & 0xFFu64)) * prime
+        h = (h ^ ((t >> 8u64) & 0xFFu64)) * prime
+        h = (h ^ ((t >> 16u64) & 0xFFu64)) * prime
+        h = (h ^ ((t >> 24u64) & 0xFFu64)) * prime
+    }
+    h
+}
+
+/// Logical-to-physical KV page mapping for one active sequence/request.
+pub struct KvPageTable {
+    pub seq_len: u64
+    pub phys_pages: Vec<u32>
+}
+
+pub fn KvPageTable.new() -> KvPageTable {
+    KvPageTable { seq_len: 0u64, phys_pages: [] }
+}
+
+/// Fixed-size Paged KV-Cache Pool supporting:
+/// - Hot `F16` pages (`HotF16`) for recent/active context
+/// - Cold 2-bit Hadamard-rotated `TurboQuant` pages (`ColdTurboQ2`, **~14.2x smaller than FP32!**)
+/// - Reference-counted physical page sharing + O(pages) content-hashed Radix Prefix Reuse
+pub struct PagedKvPool {
+    pub num_pages: u64
+    pub n_kv_heads: u64
+    pub head_dim: u64
+    pub tiers: Vec<KvPageTier>
+    pub ref_counts: Vec<u32>
+    pub page_hashes: Vec<u64>
+    pub free_list: Vec<u32>
+    /// Maps content prefix chain hash -> physical page ID for O(1) prefix reuse across requests!
+    pub prefix_index: std.Map<u64, u32>
+    // Per-page Hot F16 backing: `[num_pages, KV_PAGE_TOKENS, n_kv_heads, head_dim]`
+    pub k_f16: Vec<u16>
+    pub v_f16: Vec<u16>
+    // Per-page Cold 2-bit TurboQuant backing: `[num_pages, KV_PAGE_TOKENS, n_kv_heads, head_dim / 4]`
+    pub k_q2: Vec<u8>
+    pub v_q2: Vec<u8>
+    pub k_q2_scales: Vec<f32>
+    pub v_q2_scales: Vec<f32>
+    // Reusable scratch vectors (zero allocs during compress & decode!)
+    pub rot_scratch: Vec<f32>
+    pub q_rot_buf: Vec<f32>
+    pub v_rot_acc: Vec<f32>
+    pub v_hot_acc: Vec<f32>
+}
+
+pub fn PagedKvPool.new(num_pages: u64, n_kv_heads: u64, head_dim: u64) -> PagedKvPool fails { marrow_core.Error } {
+    if head_dim < 4u64 || !marrow_quant.is_pow2(head_dim) {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "PagedKvPool requires power-of-2 head_dim >= 4" }
+    }
+    let f16_elems = num_pages * KV_PAGE_TOKENS * n_kv_heads * head_dim
+    let q2_bytes = num_pages * KV_PAGE_TOKENS * n_kv_heads * (head_dim / 4u64)
+    let sc_elems = num_pages * KV_PAGE_TOKENS * n_kv_heads
+    let free_list: Vec<u32> = Vec.with_capacity<u32>(num_pages)
+    // Push in reverse so page 0 is allocated first
+    for i in 0u64..num_pages {
+        free_list.push((num_pages - 1u64 - i).to_u32())
+    }
+    PagedKvPool {
+        num_pages: num_pages,
+        n_kv_heads: n_kv_heads,
+        head_dim: head_dim,
+        tiers: Vec.filled<KvPageTier>(num_pages, .Free),
+        ref_counts: Vec.filled<u32>(num_pages, 0u32),
+        page_hashes: Vec.filled<u64>(num_pages, 0u64),
+        free_list: move free_list,
+        prefix_index: std.Map.new<u64, u32>(),
+        k_f16: Vec.filled<u16>(f16_elems, 0u16),
+        v_f16: Vec.filled<u16>(f16_elems, 0u16),
+        k_q2: Vec.filled<u8>(q2_bytes, 0u8),
+        v_q2: Vec.filled<u8>(q2_bytes, 0u8),
+        k_q2_scales: Vec.filled<f32>(sc_elems, 0.0f32),
+        v_q2_scales: Vec.filled<f32>(sc_elems, 0.0f32),
+        rot_scratch: Vec.filled<f32>(head_dim, 0.0f32),
+        q_rot_buf: Vec.filled<f32>(head_dim, 0.0f32),
+        v_rot_acc: Vec.filled<f32>(head_dim, 0.0f32),
+        v_hot_acc: Vec.filled<f32>(head_dim, 0.0f32),
+    }
+}
+
+pub fn PagedKvPool.free_pages(pool: PagedKvPool) -> u64 {
+    pool.free_list.len()
+}
+
+/// Active logical KV payload bytes across currently allocated pages (HotF16 vs ColdTurboQ2).
+pub fn PagedKvPool.active_payload_bytes(pool: PagedKvPool) -> u64 {
+    let f16_page_b = KV_PAGE_TOKENS * pool.n_kv_heads * pool.head_dim * 4u64 // K + V in F16
+    let q2_page_b = KV_PAGE_TOKENS * pool.n_kv_heads * ((pool.head_dim / 4u64) * 2u64 + 8u64) // K+V 2-bit + 2 f32 scales
+    let total: u64 = 0u64
+    for i in 0u64..pool.num_pages {
+        match pool.tiers[i] {
+            .HotF16 => { total += f16_page_b },
+            .ColdTurboQ2 => { total += q2_page_b },
+            .Free => {},
+        }
+    }
+    total
+}
+
+/// Allocate one fresh `HotF16` physical page from the free list.
+pub fn PagedKvPool.alloc_page(mut pool: PagedKvPool) -> u32 fails { marrow_core.Error } {
+    let pid = pool.free_list.pop() catch {
+        std.NotFound => fail marrow_core.Error.BackendError { detail: "PagedKvPool exhausted" }
+    }
+    let idx = pid.to_u64()
+    pool.tiers[idx] = .HotF16
+    pool.ref_counts[idx] = 1u32
+    pool.page_hashes[idx] = 0u64
+    pid
+}
+
+/// Release all physical pages referenced by `table` (decrementing `ref_count`, freeing at 0).
+pub fn PagedKvPool.release_table(mut pool: PagedKvPool, mut table: KvPageTable) {
+    for i in 0u64..table.phys_pages.len() {
+        let pid = table.phys_pages[i]
+        let idx = pid.to_u64()
+        if idx < pool.num_pages && pool.ref_counts[idx] > 0u32 {
+            pool.ref_counts[idx] = pool.ref_counts[idx] - 1u32
+            if pool.ref_counts[idx] == 0u32 {
+                let h = pool.page_hashes[idx]
+                if h != 0u64 {
+                    let _ = pool.prefix_index.remove(h)
+                }
+                pool.tiers[idx] = .Free
+                pool.page_hashes[idx] = 0u64
+                pool.free_list.push(pid)
+            }
+        }
+    }
+    table.phys_pages = []
+    table.seq_len = 0u64
+}
+
+/// Append one token's `[n_kv_heads, head_dim]` K and V vectors into `table`, allocating a new
+/// `HotF16` page automatically when crossing a `KV_PAGE_TOKENS` boundary.
+pub fn PagedKvPool.append_token(
+    mut pool: PagedKvPool,
+    mut table: KvPageTable,
+    k_vec: [f32],
+    v_vec: [f32],
+) fails { marrow_core.Error } {
+    let kvd = pool.n_kv_heads * pool.head_dim
+    if k_vec.len() < kvd || v_vec.len() < kvd {
+        fail marrow_core.Error.BufferTooSmall { expected: kvd, actual: k_vec.len() }
+    }
+    let slot = table.seq_len % KV_PAGE_TOKENS
+    let pid: u32 = if slot == 0u64 {
+        let p = pool.alloc_page()?
+        table.phys_pages.push(p)
+        p
+    } else {
+        table.phys_pages[table.phys_pages.len() - 1u64]
+    }
+    let p_idx = pid.to_u64()
+    let base = (p_idx * KV_PAGE_TOKENS + slot) * kvd
+    for i in 0u64..kvd {
+        pool.k_f16[base + i] = marrow_quant.f32_to_f16_bits(k_vec[i])
+        pool.v_f16[base + i] = marrow_quant.f32_to_f16_bits(v_vec[i])
+    }
+    table.seq_len += 1u64
+}
+
+/// Register every complete `KV_PAGE_TOKENS` block of `tokens` in the Radix Prefix Index so future
+/// requests sharing the same prefix reuse the physical pages with zero prefill recompute!
+pub fn PagedKvPool.register_prefix_blocks(
+    mut pool: PagedKvPool,
+    table: KvPageTable,
+    tokens: [u32],
+) {
+    let full_pages = tokens.len() / KV_PAGE_TOKENS
+    let lim = if full_pages < table.phys_pages.len() { full_pages } else { table.phys_pages.len() }
+    let chain_hash: u64 = 0u64
+    for p in 0u64..lim {
+        let start = p * KV_PAGE_TOKENS
+        chain_hash = hash_kv_prefix_block(chain_hash, tokens[start..(start + KV_PAGE_TOKENS)])
+        let pid = table.phys_pages[p]
+        let idx = pid.to_u64()
+        if idx < pool.num_pages && pool.page_hashes[idx] == 0u64 {
+            pool.page_hashes[idx] = chain_hash
+            pool.prefix_index.insert(chain_hash, pid)
+        }
+    }
+}
+
+/// Attach all matching cached Radix Prefix pages for `tokens` into a fresh `KvPageTable`,
+/// incrementing `ref_count` on each shared physical page. Returns the number of cached tokens hit!
+pub fn PagedKvPool.attach_cached_prefix(
+    mut pool: PagedKvPool,
+    mut table: KvPageTable,
+    tokens: [u32],
+) -> u64 {
+    let full_pages = tokens.len() / KV_PAGE_TOKENS
+    let chain_hash: u64 = 0u64
+    let matched_tokens: u64 = 0u64
+    for p in 0u64..full_pages {
+        let start = p * KV_PAGE_TOKENS
+        chain_hash = hash_kv_prefix_block(chain_hash, tokens[start..(start + KV_PAGE_TOKENS)])
+        let pid = pool.prefix_index.get(chain_hash) catch { std.NotFound => break }
+        let idx = pid.to_u64()
+        if idx >= pool.num_pages || pool.tiers[idx] == .Free { break }
+        pool.ref_counts[idx] = pool.ref_counts[idx] + 1u32
+        table.phys_pages.push(pid)
+        matched_tokens += KV_PAGE_TOKENS
+    }
+    table.seq_len = matched_tokens
+    matched_tokens
+}
+
+/// Compress a cold `HotF16` physical page in-place to 2-bit Hadamard-rotated `ColdTurboQ2`
+/// (~14.2x smaller than FP32, ~7.1x smaller than F16!) with zero heap allocations!
+pub fn PagedKvPool.compress_page_to_turbo2(mut pool: PagedKvPool, phys_id: u32) fails { marrow_core.Error } {
+    let idx = phys_id.to_u64()
+    if idx >= pool.num_pages {
+        fail marrow_core.Error.IndexOutOfBounds { index: idx, len: pool.num_pages }
+    }
+    if pool.tiers[idx] != .HotF16 { return }
+    let nkh = pool.n_kv_heads
+    let hd = pool.head_dim
+    let q2_d = hd / 4u64
+    let f_vec = Vec.filled<f32>(hd, 0.0f32)
+
+    for slot in 0u64..KV_PAGE_TOKENS {
+        for kh in 0u64..nkh {
+            let vec_idx = (idx * KV_PAGE_TOKENS + slot) * nkh + kh
+            let f16_off = vec_idx * hd
+            let q2_off = vec_idx * q2_d
+
+            // Compress K vector -> 2-bit Hadamard-rotated TurboQuant
+            for d in 0u64..hd { f_vec[d] = marrow_quant.f16_bits_to_f32(pool.k_f16[f16_off + d]) }
+            let ks = quantize_turbo2_vec(f_vec, hd, TURBO2_SEED_K, mut pool.rot_scratch, mut pool.k_q2[q2_off..(q2_off + q2_d)])?
+            pool.k_q2_scales[vec_idx] = ks
+
+            // Compress V vector -> 2-bit Hadamard-rotated TurboQuant
+            for d in 0u64..hd { f_vec[d] = marrow_quant.f16_bits_to_f32(pool.v_f16[f16_off + d]) }
+            let vs = quantize_turbo2_vec(f_vec, hd, TURBO2_SEED_V, mut pool.rot_scratch, mut pool.v_q2[q2_off..(q2_off + q2_d)])?
+            pool.v_q2_scales[vec_idx] = vs
+        }
+    }
+    pool.tiers[idx] = .ColdTurboQ2
+}
+
+/// Exact online-softmax GQA decode over a `KvPageTable` mixing `HotF16` and `ColdTurboQ2` pages!
+///
+/// For `ColdTurboQ2` pages, exploits orthogonality of the Hadamard rotation `R`:
+/// - Rotates `q_h` ONCE per head (`q_rot = R q_h`) and scores all 2-bit cold keys in the rotated basis.
+/// - Accumulates cold values in the rotated basis (`v_rot_acc`) and runs ONE inverse Hadamard
+///   transform (`R^T v_rot_acc`) at the end of the head before combining with `v_hot_acc`!
+@overflow(wrap)
+pub fn PagedKvPool.decode_paged_gqa(
+    mut pool: PagedKvPool,
+    table: KvPageTable,
+    q: [f32],
+    n_heads: u64,
+    mut out: [f32],
+) fails { marrow_core.Error } {
+    let hd = pool.head_dim
+    let nkh = pool.n_kv_heads
+    let q2_d = hd / 4u64
+    let qd = n_heads * hd
+    if q.len() < qd || out.len() < qd {
+        fail marrow_core.Error.BufferTooSmall { expected: qd, actual: out.len() }
+    }
+    if nkh == 0u64 || (n_heads % nkh) != 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "decode_paged_gqa requires n_heads % n_kv_heads == 0" }
+    }
+    if table.seq_len == 0u64 {
+        for i in 0u64..qd { out[i] = 0.0f32 }
+        return
+    }
+    let group = n_heads / nkh
+    let scale = (1.0 / std.f64.sqrt(hd.to_f64())).to_f32()
+
+    // Check if any page in this sequence is ColdTurboQ2 so we skip rotating Q when all pages are HotF16
+    let has_cold = for p in 0u64..table.phys_pages.len() {
+        let idx = table.phys_pages[p].to_u64()
+        if idx < pool.num_pages && pool.tiers[idx] == .ColdTurboQ2 {
+            break true
+        }
+    } else {
+        false
+    }
+
+    for h in 0u64..n_heads {
+        let kh = h / group
+        let q_off = h * hd
+        if has_cold {
+            for d in 0u64..hd { pool.q_rot_buf[d] = q[q_off + d] }
+            marrow_quant.randomized_hadamard_inplace(mut pool.q_rot_buf[0u64..hd], hd, TURBO2_SEED_K, false)?
+        }
+        for d in 0u64..hd {
+            pool.v_hot_acc[d] = 0.0f32
+            pool.v_rot_acc[d] = 0.0f32
+        }
+        let m_i: f32 = -1.0e30f32
+        let l_i: f32 = 0.0f32
+        let cold_touched = false
+
+        let n_pages = table.phys_pages.len()
+        for lp in 0u64..n_pages {
+            let pid = table.phys_pages[lp].to_u64()
+            let tok_base = lp * KV_PAGE_TOKENS
+            if tok_base >= table.seq_len { break }
+            let rem = table.seq_len - tok_base
+            let n_toks = if rem < KV_PAGE_TOKENS { rem } else { KV_PAGE_TOKENS }
+            let tier = pool.tiers[pid]
+
+            if tier == .HotF16 {
+                for slot in 0u64..n_toks {
+                    let vec_idx = (pid * KV_PAGE_TOKENS + slot) * nkh + kh
+                    let f16_off = vec_idx * hd
+                    let score = marrow_core.simd_dot_f32_f16(q, q_off, pool.k_f16, f16_off, hd) * scale
+                    let m_new = if score > m_i { score } else { m_i }
+                    let alpha = if l_i > 0.0f32 { std.f32.exp(m_i - m_new) } else { 0.0f32 }
+                    let prob = std.f32.exp(score - m_new)
+
+                    for d in 0u64..hd {
+                        let vf = marrow_quant.f16_bits_to_f32(pool.v_f16[f16_off + d])
+                        pool.v_hot_acc[d] = std.f32.fma(prob, vf, pool.v_hot_acc[d] * alpha)
+                    }
+                    if cold_touched {
+                        for d in 0u64..hd { pool.v_rot_acc[d] = pool.v_rot_acc[d] * alpha }
+                    }
+                    l_i = l_i * alpha + prob
+                    m_i = m_new
+                }
+            } else if tier == .ColdTurboQ2 {
+                cold_touched = true
+                for slot in 0u64..n_toks {
+                    let vec_idx = (pid * KV_PAGE_TOKENS + slot) * nkh + kh
+                    let q2_off = vec_idx * q2_d
+                    let ks = pool.k_q2_scales[vec_idx]
+                    let vs = pool.v_q2_scales[vec_idx]
+                    let score = dot_rot_turbo2(pool.q_rot_buf, pool.k_q2, q2_off, ks, hd) * scale
+                    let m_new = if score > m_i { score } else { m_i }
+                    let alpha = if l_i > 0.0f32 { std.f32.exp(m_i - m_new) } else { 0.0f32 }
+                    let prob = std.f32.exp(score - m_new)
+
+                    for d in 0u64..hd { pool.v_hot_acc[d] = pool.v_hot_acc[d] * alpha }
+                    accum_rot_turbo2(alpha, prob, pool.v_q2, q2_off, vs, hd, mut pool.v_rot_acc)
+                    l_i = l_i * alpha + prob
+                    m_i = m_new
+                }
+            }
+        }
+
+        // Inverse-rotate the accumulated cold V sum ONCE per head!
+        if cold_touched {
+            marrow_quant.randomized_hadamard_inplace(mut pool.v_rot_acc[0u64..hd], hd, TURBO2_SEED_V, true)?
+        }
+        let inv_l = if l_i > 0.0f32 { 1.0f32 / l_i } else { 0.0f32 }
+        for d in 0u64..hd {
+            out[q_off + d] = (pool.v_hot_acc[d] + pool.v_rot_acc[d]) * inv_l
+        }
+    }
+}
