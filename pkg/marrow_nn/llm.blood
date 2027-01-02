@@ -573,11 +573,55 @@ pub fn LlmModel.random(cfg: LlmConfig, kind: WeightKind, seed: u64) -> LlmModel 
     }
 }
 
-/// Pre-allocated inference workspace + head-major F32/F16 KV cache (zero heap allocs per token!).
+/// KV-cache storage precision: FP32 (baseline), F16 (2x smaller), or symmetric Q8 (4x smaller!).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum KvDtype {
+    Fp32,
+    F16,
+    Q8,
+}
+
+/// Batched multi-core projection reusing pre-quantized Q8/Q4 scratch across shared inputs (`Q/K/V`, `Gate/Up`).
+priv fn par_matmul_prequant(
+    w: WeightMatrix,
+    seq: u64,
+    x: [f32],
+    mut q8s: marrow_quant.Q8ActScratch,
+    mut q4s: marrow_quant.Q4ActScratch,
+    mut q8_ready: bool,
+    mut q4_ready: bool,
+    mut out: [f32],
+) needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    match w {
+        .Fp32 { rows, cols, data } => {
+            par_fp32_matmul_t(seq, rows, cols, x, data, mut out)?
+        },
+        .F16 { rows, cols, tensor } => {
+            marrow_quant.par_f16_matmul_t_into(seq, rows, cols, x, tensor, mut out)?
+        },
+        .Q8 { rows, cols, tensor } => {
+            if !q8_ready {
+                marrow_quant.q8_quantize_acts(seq, cols, x, mut q8s)?
+                q8_ready = true
+            }
+            marrow_quant.par_q8_matmul_prequant_into(seq, rows, cols, tensor, q8s, mut out)?
+        },
+        .Q4 { rows, cols, tensor } => {
+            if !q4_ready {
+                marrow_quant.q4_quantize_acts(seq, cols, x, mut q4s)?
+                q4_ready = true
+            }
+            marrow_quant.par_q4_matmul_prequant_into(seq, rows, cols, tensor, q4s, mut out)?
+        },
+    }
+}
+
+/// Pre-allocated inference workspace + head-major F32/F16/Q8 KV cache (zero heap allocs per token!).
 pub struct LlmState {
     pub cfg: LlmConfig
     pub max_prefill: u64
     pub kv_f16: bool
+    pub kv_dtype: KvDtype
     pub pos: u64
     pub rope: marrow_core.RopeCache
     // Head-major KV cache: [n_layers, n_kv_heads, max_seq, head_dim]
@@ -585,6 +629,10 @@ pub struct LlmState {
     pub v_f32: Vec<f32>
     pub k_f16: Vec<u16>
     pub v_f16: Vec<u16>
+    pub k_q8: Vec<i8>
+    pub v_q8: Vec<i8>
+    pub k_q8_scales: Vec<f32>
+    pub v_q8_scales: Vec<f32>
     // Reusable activation buffers (sized for `max_prefill` tokens)
     pub x: Vec<f32>
     pub xb: Vec<f32>
@@ -601,9 +649,10 @@ pub struct LlmState {
     pub q4_scratch: marrow_quant.Q4ActScratch
 }
 
-pub fn LlmState.new(cfg: LlmConfig, max_prefill: u64, kv_f16: bool) -> LlmState {
+pub fn LlmState.new_with_kv(cfg: LlmConfig, max_prefill: u64, kv_dtype: KvDtype) -> LlmState {
     let mp = if max_prefill == 0u64 { 1u64 } else { max_prefill }
     let kv_total = cfg.n_layers * cfg.n_kv_heads * cfg.max_seq * cfg.head_dim
+    let sc_total = cfg.n_layers * cfg.n_kv_heads * cfg.max_seq
     let qd = cfg.q_dim()
     let kvd = cfg.kv_dim()
     let max_k = if cfg.d_model > cfg.d_ff {
@@ -611,16 +660,24 @@ pub fn LlmState.new(cfg: LlmConfig, max_prefill: u64, kv_f16: bool) -> LlmState 
     } else {
         if cfg.d_ff > qd { cfg.d_ff } else { qd }
     }
+    let is_f32 = kv_dtype == .Fp32
+    let is_f16 = kv_dtype == .F16
+    let is_q8 = kv_dtype == .Q8
     LlmState {
         cfg: cfg,
         max_prefill: mp,
-        kv_f16: kv_f16,
+        kv_f16: is_f16,
+        kv_dtype: kv_dtype,
         pos: 0u64,
         rope: marrow_core.RopeCache.new(cfg.max_seq, cfg.head_dim, cfg.rope_theta),
-        k_f32: if kv_f16 { [] } else { Vec.filled<f32>(kv_total, 0.0f32) },
-        v_f32: if kv_f16 { [] } else { Vec.filled<f32>(kv_total, 0.0f32) },
-        k_f16: if kv_f16 { Vec.filled<u16>(kv_total, 0u16) } else { [] },
-        v_f16: if kv_f16 { Vec.filled<u16>(kv_total, 0u16) } else { [] },
+        k_f32: if is_f32 { Vec.filled<f32>(kv_total, 0.0f32) } else { [] },
+        v_f32: if is_f32 { Vec.filled<f32>(kv_total, 0.0f32) } else { [] },
+        k_f16: if is_f16 { Vec.filled<u16>(kv_total, 0u16) } else { [] },
+        v_f16: if is_f16 { Vec.filled<u16>(kv_total, 0u16) } else { [] },
+        k_q8: if is_q8 { Vec.filled<i8>(kv_total, 0i8) } else { [] },
+        v_q8: if is_q8 { Vec.filled<i8>(kv_total, 0i8) } else { [] },
+        k_q8_scales: if is_q8 { Vec.filled<f32>(sc_total, 0.0f32) } else { [] },
+        v_q8_scales: if is_q8 { Vec.filled<f32>(sc_total, 0.0f32) } else { [] },
         x: Vec.filled<f32>(mp * cfg.d_model, 0.0f32),
         xb: Vec.filled<f32>(mp * cfg.d_model, 0.0f32),
         xb2: Vec.filled<f32>(mp * cfg.d_model, 0.0f32),
@@ -637,15 +694,19 @@ pub fn LlmState.new(cfg: LlmConfig, max_prefill: u64, kv_f16: bool) -> LlmState 
     }
 }
 
+pub fn LlmState.new(cfg: LlmConfig, max_prefill: u64, kv_f16: bool) -> LlmState {
+    LlmState.new_with_kv(cfg, max_prefill, if kv_f16 { .F16 } else { .Fp32 })
+}
+
 pub fn LlmState.reset(mut st: LlmState) {
     st.pos = 0u64
 }
 
 pub fn LlmState.kv_cache_bytes(st: LlmState) -> u64 {
-    if st.kv_f16 {
-        (st.k_f16.len() + st.v_f16.len()) * 2u64
-    } else {
-        (st.k_f32.len() + st.v_f32.len()) * 4u64
+    match st.kv_dtype {
+        .Fp32 => (st.k_f32.len() + st.v_f32.len()) * 4u64,
+        .F16 => (st.k_f16.len() + st.v_f16.len()) * 2u64,
+        .Q8 => st.k_q8.len() + st.v_q8.len() + (st.k_q8_scales.len() + st.v_q8_scales.len()) * 4u64,
     }
 }
 
@@ -664,24 +725,37 @@ priv fn store_kv_pos(
     let hd = st.cfg.head_dim
     let layer_stride = n_kv * ms * hd
     let lbase = layer * layer_stride
-    if st.kv_f16 {
-        for kh in 0u64..n_kv {
-            let s_off = kh * hd
-            let d_off = lbase + (kh * ms + pos) * hd
-            for d in 0u64..hd {
-                st.k_f16[d_off + d] = marrow_quant.f32_to_f16_bits(k_src[s_off + d])
-                st.v_f16[d_off + d] = marrow_quant.f32_to_f16_bits(v_src[s_off + d])
+    match st.kv_dtype {
+        .F16 => {
+            for kh in 0u64..n_kv {
+                let s_off = kh * hd
+                let d_off = lbase + (kh * ms + pos) * hd
+                for d in 0u64..hd {
+                    st.k_f16[d_off + d] = marrow_quant.f32_to_f16_bits(k_src[s_off + d])
+                    st.v_f16[d_off + d] = marrow_quant.f32_to_f16_bits(v_src[s_off + d])
+                }
             }
-        }
-    } else {
-        for kh in 0u64..n_kv {
-            let s_off = kh * hd
-            let d_off = lbase + (kh * ms + pos) * hd
-            for d in 0u64..hd {
-                st.k_f32[d_off + d] = k_src[s_off + d]
-                st.v_f32[d_off + d] = v_src[s_off + d]
+        },
+        .Q8 => {
+            let sc_layer_base = layer * n_kv * ms
+            for kh in 0u64..n_kv {
+                let s_off = kh * hd
+                let d_off = lbase + (kh * ms + pos) * hd
+                let sc_idx = sc_layer_base + kh * ms + pos
+                st.k_q8_scales[sc_idx] = marrow_core.quantize_kv_vec_q8(k_src, s_off, hd, mut st.k_q8, d_off)
+                st.v_q8_scales[sc_idx] = marrow_core.quantize_kv_vec_q8(v_src, s_off, hd, mut st.v_q8, d_off)
             }
-        }
+        },
+        .Fp32 => {
+            for kh in 0u64..n_kv {
+                let s_off = kh * hd
+                let d_off = lbase + (kh * ms + pos) * hd
+                for d in 0u64..hd {
+                    st.k_f32[d_off + d] = k_src[s_off + d]
+                    st.v_f32[d_off + d] = v_src[s_off + d]
+                }
+            }
+        },
     }
 }
 
@@ -702,6 +776,7 @@ pub fn LlmModel.forward_token(
     let kvd = c.kv_dim()
     let ff = c.d_ff
     let layer_kv_stride = c.n_kv_heads * c.max_seq * c.head_dim
+    let layer_sc_stride = c.n_kv_heads * c.max_seq
 
     m.tok_emb.lookup_row_into(token.to_u64(), mut st.x[0u64..d])?
 
@@ -725,18 +800,31 @@ pub fn LlmModel.forward_token(
 
         let lbase = l * layer_kv_stride
         let lend = lbase + layer_kv_stride
-        if st.kv_f16 {
-            marrow_core.decode_gqa_f16(
-                st.q[0u64..qd], st.k_f16[lbase..lend], st.v_f16[lbase..lend],
-                c.n_heads, c.n_kv_heads, c.max_seq, pos + 1u64, c.head_dim,
-                mut st.att_out[0u64..qd],
-            )?
-        } else {
-            marrow_core.decode_gqa_f32(
-                st.q[0u64..qd], st.k_f32[lbase..lend], st.v_f32[lbase..lend],
-                c.n_heads, c.n_kv_heads, c.max_seq, pos + 1u64, c.head_dim,
-                mut st.att_out[0u64..qd],
-            )?
+        match st.kv_dtype {
+            .F16 => {
+                marrow_core.decode_gqa_f16(
+                    st.q[0u64..qd], st.k_f16[lbase..lend], st.v_f16[lbase..lend],
+                    c.n_heads, c.n_kv_heads, c.max_seq, pos + 1u64, c.head_dim,
+                    mut st.att_out[0u64..qd],
+                )?
+            },
+            .Q8 => {
+                let sbase = l * layer_sc_stride
+                let send = sbase + layer_sc_stride
+                marrow_core.decode_gqa_q8(
+                    st.q[0u64..qd], st.k_q8[lbase..lend], st.k_q8_scales[sbase..send],
+                    st.v_q8[lbase..lend], st.v_q8_scales[sbase..send],
+                    c.n_heads, c.n_kv_heads, c.max_seq, pos + 1u64, c.head_dim,
+                    mut st.att_out[0u64..qd],
+                )?
+            },
+            .Fp32 => {
+                marrow_core.decode_gqa_f32(
+                    st.q[0u64..qd], st.k_f32[lbase..lend], st.v_f32[lbase..lend],
+                    c.n_heads, c.n_kv_heads, c.max_seq, pos + 1u64, c.head_dim,
+                    mut st.att_out[0u64..qd],
+                )?
+            },
         }
 
         let wo_q8 = false
@@ -785,6 +873,7 @@ pub fn LlmModel.par_forward_token(
     let kvd = c.kv_dim()
     let ff = c.d_ff
     let layer_kv_stride = c.n_kv_heads * c.max_seq * c.head_dim
+    let layer_sc_stride = c.n_kv_heads * c.max_seq
 
     m.tok_emb.lookup_row_into(token.to_u64(), mut st.x[0u64..d])?
 
@@ -808,18 +897,31 @@ pub fn LlmModel.par_forward_token(
 
         let lbase = l * layer_kv_stride
         let lend = lbase + layer_kv_stride
-        if st.kv_f16 {
-            marrow_core.par_decode_gqa_f16(
-                st.q[0u64..qd], st.k_f16[lbase..lend], st.v_f16[lbase..lend],
-                c.n_heads, c.n_kv_heads, c.max_seq, pos + 1u64, c.head_dim,
-                mut st.att_out[0u64..qd],
-            )?
-        } else {
-            marrow_core.par_decode_gqa_f32(
-                st.q[0u64..qd], st.k_f32[lbase..lend], st.v_f32[lbase..lend],
-                c.n_heads, c.n_kv_heads, c.max_seq, pos + 1u64, c.head_dim,
-                mut st.att_out[0u64..qd],
-            )?
+        match st.kv_dtype {
+            .F16 => {
+                marrow_core.par_decode_gqa_f16(
+                    st.q[0u64..qd], st.k_f16[lbase..lend], st.v_f16[lbase..lend],
+                    c.n_heads, c.n_kv_heads, c.max_seq, pos + 1u64, c.head_dim,
+                    mut st.att_out[0u64..qd],
+                )?
+            },
+            .Q8 => {
+                let sbase = l * layer_sc_stride
+                let send = sbase + layer_sc_stride
+                marrow_core.par_decode_gqa_q8(
+                    st.q[0u64..qd], st.k_q8[lbase..lend], st.k_q8_scales[sbase..send],
+                    st.v_q8[lbase..lend], st.v_q8_scales[sbase..send],
+                    c.n_heads, c.n_kv_heads, c.max_seq, pos + 1u64, c.head_dim,
+                    mut st.att_out[0u64..qd],
+                )?
+            },
+            .Fp32 => {
+                marrow_core.par_decode_gqa_f32(
+                    st.q[0u64..qd], st.k_f32[lbase..lend], st.v_f32[lbase..lend],
+                    c.n_heads, c.n_kv_heads, c.max_seq, pos + 1u64, c.head_dim,
+                    mut st.att_out[0u64..qd],
+                )?
+            },
         }
 
         let wo_q8 = false
@@ -853,6 +955,7 @@ pub fn LlmModel.par_forward_token(
 
 /// Batched multi-core prompt prefill for `tokens[0..tokens.len()]`, populating the KV cache
 /// starting at `st.pos` and computing next-token logits ONLY for the final prompt token!
+/// Shares pre-quantized Q8/Q4 activations across `Q/K/V` and `Gate/Up` (3 fewer quantizations/layer).
 pub fn LlmModel.par_prefill(
     m: LlmModel,
     mut st: LlmState,
@@ -875,6 +978,7 @@ pub fn LlmModel.par_prefill(
     let kvd = c.kv_dim()
     let ff = c.d_ff
     let layer_kv_stride = c.n_kv_heads * c.max_seq * c.head_dim
+    let layer_sc_stride = c.n_kv_heads * c.max_seq
 
     let offset: u64 = 0u64
     while offset < tokens.len() {
@@ -889,12 +993,14 @@ pub fn LlmModel.par_prefill(
             m.tok_emb.lookup_row_into(tokens[offset + t].to_u64(), mut st.x[x_off..(x_off + d)])?
         }
 
-        // 2. Run all Transformer layers in batched GEMM mode
+        // 2. Run all Transformer layers in batched GEMM mode (shared activation pre-quantization!)
         for l in 0u64..m.blocks.len() {
             marrow_core.pure_rmsnorm_fwd(seq, d, c.rms_eps, st.x, m.blocks[l].norm1_gamma, mut st.xb, mut st.rstd)?
-            par_matmul_weight(m.blocks[l].wq, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut st.q)?
-            par_matmul_weight(m.blocks[l].wk, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut st.k)?
-            par_matmul_weight(m.blocks[l].wv, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut st.v)?
+            let qkv_q8 = false
+            let qkv_q4 = false
+            par_matmul_prequant(m.blocks[l].wq, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.q)?
+            par_matmul_prequant(m.blocks[l].wk, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.k)?
+            par_matmul_prequant(m.blocks[l].wv, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.v)?
             if m.blocks[l].has_qkv_bias {
                 for t in 0u64..seq {
                     let qoff = t * qd
@@ -908,30 +1014,41 @@ pub fn LlmModel.par_prefill(
             st.rope.apply_seq(mut st.q, c.n_heads, start_pos, seq, c.rope_neox)?
             st.rope.apply_seq(mut st.k, c.n_kv_heads, start_pos, seq, c.rope_neox)?
 
-            // Populate KV cache for all positions in the chunk
             for t in 0u64..seq {
                 let koff = t * kvd
                 store_kv_pos(mut st, l, start_pos + t, st.k[koff..(koff + kvd)], st.v[koff..(koff + kvd)])
             }
 
-            // Causal GQA attention for each token in the chunk (zero O(T^2) score allocation!)
             let lbase = l * layer_kv_stride
             let lend = lbase + layer_kv_stride
+            let sbase = l * layer_sc_stride
+            let send = sbase + layer_sc_stride
             for t in 0u64..seq {
                 let qoff = t * qd
                 let kv_len = start_pos + t + 1u64
-                if st.kv_f16 {
-                    marrow_core.par_decode_gqa_f16(
-                        st.q[qoff..(qoff + qd)], st.k_f16[lbase..lend], st.v_f16[lbase..lend],
-                        c.n_heads, c.n_kv_heads, c.max_seq, kv_len, c.head_dim,
-                        mut st.att_out[qoff..(qoff + qd)],
-                    )?
-                } else {
-                    marrow_core.par_decode_gqa_f32(
-                        st.q[qoff..(qoff + qd)], st.k_f32[lbase..lend], st.v_f32[lbase..lend],
-                        c.n_heads, c.n_kv_heads, c.max_seq, kv_len, c.head_dim,
-                        mut st.att_out[qoff..(qoff + qd)],
-                    )?
+                match st.kv_dtype {
+                    .F16 => {
+                        marrow_core.par_decode_gqa_f16(
+                            st.q[qoff..(qoff + qd)], st.k_f16[lbase..lend], st.v_f16[lbase..lend],
+                            c.n_heads, c.n_kv_heads, c.max_seq, kv_len, c.head_dim,
+                            mut st.att_out[qoff..(qoff + qd)],
+                        )?
+                    },
+                    .Q8 => {
+                        marrow_core.par_decode_gqa_q8(
+                            st.q[qoff..(qoff + qd)], st.k_q8[lbase..lend], st.k_q8_scales[sbase..send],
+                            st.v_q8[lbase..lend], st.v_q8_scales[sbase..send],
+                            c.n_heads, c.n_kv_heads, c.max_seq, kv_len, c.head_dim,
+                            mut st.att_out[qoff..(qoff + qd)],
+                        )?
+                    },
+                    .Fp32 => {
+                        marrow_core.par_decode_gqa_f32(
+                            st.q[qoff..(qoff + qd)], st.k_f32[lbase..lend], st.v_f32[lbase..lend],
+                            c.n_heads, c.n_kv_heads, c.max_seq, kv_len, c.head_dim,
+                            mut st.att_out[qoff..(qoff + qd)],
+                        )?
+                    },
                 }
             }
 
@@ -939,8 +1056,10 @@ pub fn LlmModel.par_prefill(
             marrow_core.pure_add_inplace(mut st.x, st.xb2, seq * d)
 
             marrow_core.pure_rmsnorm_fwd(seq, d, c.rms_eps, st.x, m.blocks[l].norm2_gamma, mut st.xb, mut st.rstd)?
-            par_matmul_weight(m.blocks[l].w_gate, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut st.gate)?
-            par_matmul_weight(m.blocks[l].w_up, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut st.up)?
+            let ffn_q8 = false
+            let ffn_q4 = false
+            par_matmul_prequant(m.blocks[l].w_gate, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut ffn_q8, mut ffn_q4, mut st.gate)?
+            par_matmul_prequant(m.blocks[l].w_up, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut ffn_q8, mut ffn_q4, mut st.up)?
             marrow_core.pure_swiglu_inplace(mut st.gate, st.up, seq * ff)?
             par_matmul_weight(m.blocks[l].w_down, seq, st.gate, mut st.q8_scratch, mut st.q4_scratch, mut st.xb2)?
             marrow_core.pure_add_inplace(mut st.x, st.xb2, seq * d)

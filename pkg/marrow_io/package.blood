@@ -4,7 +4,7 @@ Package {
     name: "marrow_io"
     src: "."
     caps: [.Fs]
-    test_caps: [.Fs, .Env]
+    test_caps: [.Fs, .Env, .Scheduler]
     deps: [
         Dep { name: "marrow_core" },
         Dep { name: "marrow_quant" },

@@ -534,8 +534,8 @@ uint64_t marrow_native_gpu_working_set_bytes(int32_t backend) {
     return total_mem;
 }
 
-uint64_t marrow_native_gpu_buf_alloc(int32_t backend, uint64_t num_floats) {
-    if (backend != 3 || num_floats == 0) return 0;
+uint64_t marrow_native_gpu_buf_alloc_bytes(int32_t backend, uint64_t num_bytes) {
+    if (backend != 3 || num_bytes == 0) return 0;
     cu_lock();
     if (marrow_cu_init_locked() != 1 || g_cu.cuCtxSetCurrent(g_cu.ctx) != CUDA_SUCCESS) {
         cu_unlock();
@@ -548,7 +548,7 @@ uint64_t marrow_native_gpu_buf_alloc(int32_t backend, uint64_t num_floats) {
     if (slot == g_cu.res_cap) {
         if (!marrow_cu_res_grow_locked()) { cu_unlock(); return 0; }
     }
-    size_t bytes = (size_t)num_floats * sizeof(float);
+    size_t bytes = (size_t)num_bytes;
     CUdeviceptr ptr = 0;
     if (g_cu.cuMemAlloc_v2(&ptr, bytes) != CUDA_SUCCESS || ptr == 0) {
         cu_unlock();
@@ -560,11 +560,17 @@ uint64_t marrow_native_gpu_buf_alloc(int32_t backend, uint64_t num_floats) {
     return (uint64_t)(slot + 1u);
 }
 
-int32_t marrow_native_gpu_buf_upload(int32_t backend, uint64_t handle, const float *src, uint64_t num_floats) {
+uint64_t marrow_native_gpu_buf_alloc(int32_t backend, uint64_t num_floats) {
+    if (num_floats == 0 || num_floats > (UINT64_MAX / sizeof(float))) return 0;
+    return marrow_native_gpu_buf_alloc_bytes(backend, num_floats * sizeof(float));
+}
+
+int32_t marrow_native_gpu_buf_upload_bytes(int32_t backend, uint64_t handle, const uint8_t *src, uint64_t num_bytes) {
     if (backend != 3 || handle == 0 || !src) return -1;
+    if (num_bytes == 0) return 0;
     cu_lock();
     size_t slot = (size_t)(handle - 1u);
-    size_t bytes = (size_t)num_floats * sizeof(float);
+    size_t bytes = (size_t)num_bytes;
     if (marrow_cu_init_locked() != 1 || slot >= g_cu.res_cap ||
         g_cu.res_ptr[slot] == 0 || bytes > g_cu.res_bytes[slot]) {
         cu_unlock();
@@ -576,6 +582,15 @@ int32_t marrow_native_gpu_buf_upload(int32_t backend, uint64_t handle, const flo
     if (rc == 0) rc = sync_rc;
     cu_unlock();
     return rc;
+}
+
+int32_t marrow_native_gpu_buf_upload_i8(int32_t backend, uint64_t handle, const int8_t *src, uint64_t num_bytes) {
+    return marrow_native_gpu_buf_upload_bytes(backend, handle, (const uint8_t *)src, num_bytes);
+}
+
+int32_t marrow_native_gpu_buf_upload(int32_t backend, uint64_t handle, const float *src, uint64_t num_floats) {
+    if (num_floats > (UINT64_MAX / sizeof(float))) return -2;
+    return marrow_native_gpu_buf_upload_bytes(backend, handle, (const uint8_t *)src, num_floats * sizeof(float));
 }
 
 int32_t marrow_native_gpu_buf_download(int32_t backend, uint64_t handle, float *dst, uint64_t num_floats) {
@@ -1143,6 +1158,106 @@ int32_t marrow_native_gpu_q4_gemv(
         return -4;
     }
 
+    unsigned int N = (unsigned int)n;
+    unsigned int K = (unsigned int)k;
+    void *params[] = { &dx, &ds, &dp, &dout, &N, &K };
+    unsigned int warps_per_block = 8u;
+    unsigned int grid = (N + warps_per_block - 1u) / warps_per_block;
+    CUresult r = g_cu.cuLaunchKernel(g_cu.fn_q4_gemv, grid, 1, 1, warps_per_block * 32u, 1, 1, 0, g_cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) { marrow_cu_sync_stream_locked(); cu_unlock(); return -5; }
+    int rc = marrow_cu_dtoh_locked(3, out, dout, bo);
+    cu_unlock();
+    return rc;
+}
+
+int32_t marrow_native_gpu_q8_gemv_resident(
+    int32_t backend,
+    uint64_t n, uint64_t k,
+    const float *x, uint64_t h_scales, uint64_t h_quants,
+    float *out)
+{
+    if (backend != 3) return -1;
+    if (n == 0 || k == 0) return 0;
+    if ((k & 31u) != 0 || !x || !out || h_scales == 0 || h_quants == 0) return -2;
+
+    cu_lock();
+    if (marrow_cu_init_locked() != 1 || !g_cu.fn_q8_gemv) { cu_unlock(); return -1; }
+    size_t ss = (size_t)(h_scales - 1u);
+    size_t sq = (size_t)(h_quants - 1u);
+    size_t bs = (size_t)(n * (k >> 5)) * sizeof(float);
+    size_t bq = (size_t)(n * k) * sizeof(int8_t);
+    if (ss >= g_cu.res_cap || sq >= g_cu.res_cap ||
+        g_cu.res_ptr[ss] == 0 || g_cu.res_ptr[sq] == 0 ||
+        g_cu.res_bytes[ss] < bs || g_cu.res_bytes[sq] < bq) {
+        cu_unlock();
+        return -2;
+    }
+    if (g_cu.cuCtxSetCurrent(g_cu.ctx) != CUDA_SUCCESS) { cu_unlock(); return -10; }
+
+    size_t bx = (size_t)k * sizeof(float);
+    size_t bo = (size_t)n * sizeof(float);
+    CUdeviceptr dx = marrow_cu_buf_locked(0, bx);
+    CUdeviceptr dout = marrow_cu_buf_locked(3, bo);
+    if (!dx || !dout) { cu_unlock(); return -3; }
+
+    if (marrow_cu_htod_locked(0, dx, x, bx) != 0) {
+        marrow_cu_sync_stream_locked();
+        cu_unlock();
+        return -4;
+    }
+
+    CUdeviceptr ds = g_cu.res_ptr[ss];
+    CUdeviceptr dq = g_cu.res_ptr[sq];
+    unsigned int N = (unsigned int)n;
+    unsigned int K = (unsigned int)k;
+    void *params[] = { &dx, &ds, &dq, &dout, &N, &K };
+    unsigned int warps_per_block = 8u;
+    unsigned int grid = (N + warps_per_block - 1u) / warps_per_block;
+    CUresult r = g_cu.cuLaunchKernel(g_cu.fn_q8_gemv, grid, 1, 1, warps_per_block * 32u, 1, 1, 0, g_cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) { marrow_cu_sync_stream_locked(); cu_unlock(); return -5; }
+    int rc = marrow_cu_dtoh_locked(3, out, dout, bo);
+    cu_unlock();
+    return rc;
+}
+
+int32_t marrow_native_gpu_q4_gemv_resident(
+    int32_t backend,
+    uint64_t n, uint64_t k,
+    const float *x, uint64_t h_scales, uint64_t h_packed,
+    float *out)
+{
+    if (backend != 3) return -1;
+    if (n == 0 || k == 0) return 0;
+    if ((k & 31u) != 0 || !x || !out || h_scales == 0 || h_packed == 0) return -2;
+
+    cu_lock();
+    if (marrow_cu_init_locked() != 1 || !g_cu.fn_q4_gemv) { cu_unlock(); return -1; }
+    size_t ss = (size_t)(h_scales - 1u);
+    size_t sp = (size_t)(h_packed - 1u);
+    size_t bs = (size_t)(n * (k >> 5)) * sizeof(float);
+    size_t bp = (size_t)(n * (k >> 1)) * sizeof(uint8_t);
+    if (ss >= g_cu.res_cap || sp >= g_cu.res_cap ||
+        g_cu.res_ptr[ss] == 0 || g_cu.res_ptr[sp] == 0 ||
+        g_cu.res_bytes[ss] < bs || g_cu.res_bytes[sp] < bp) {
+        cu_unlock();
+        return -2;
+    }
+    if (g_cu.cuCtxSetCurrent(g_cu.ctx) != CUDA_SUCCESS) { cu_unlock(); return -10; }
+
+    size_t bx = (size_t)k * sizeof(float);
+    size_t bo = (size_t)n * sizeof(float);
+    CUdeviceptr dx = marrow_cu_buf_locked(0, bx);
+    CUdeviceptr dout = marrow_cu_buf_locked(3, bo);
+    if (!dx || !dout) { cu_unlock(); return -3; }
+
+    if (marrow_cu_htod_locked(0, dx, x, bx) != 0) {
+        marrow_cu_sync_stream_locked();
+        cu_unlock();
+        return -4;
+    }
+
+    CUdeviceptr ds = g_cu.res_ptr[ss];
+    CUdeviceptr dp = g_cu.res_ptr[sp];
     unsigned int N = (unsigned int)n;
     unsigned int K = (unsigned int)k;
     void *params[] = { &dx, &ds, &dp, &dout, &N, &K };

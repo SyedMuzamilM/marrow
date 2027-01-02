@@ -645,3 +645,74 @@ test "gpu llm decode wrappers enforce bounds and match cpu when gpu is present" 
     }
 }
 
+test "resident gpu byte buffer and zero-copy quantized gemv enforce bounds and match cpu" {
+    provide { Sys } {
+        let x = Vec.filled<f32>(32u64, 1.0f32)
+        let out = Vec.filled<f32>(2u64, 0.0f32)
+
+        // Fake handles test validation guards even on CPU-only machines
+        let fake_scales = GpuBuffer { backend: BACKEND_CUDA, handle: 1u64, len: 2u64 }
+        let fake_quants = GpuByteBuffer { backend: BACKEND_CUDA, handle: 2u64, len_bytes: 64u64 }
+        let fake_packed = GpuByteBuffer { backend: BACKEND_CUDA, handle: 3u64, len_bytes: 32u64 }
+
+        // k % 32 != 0 must fail with InvalidQuantBlock
+        let bad_k = try {
+            let _ = try_gpu_q8_gemv_resident(BACKEND_CUDA, 2u64, 24u64, x, fake_scales, fake_quants, mut out)?
+            true
+        } catch {
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            _ => true,
+        }
+        assert !bad_k
+
+        // Undersized byte buffer must fail with BufferTooSmall
+        let small_packed = GpuByteBuffer { backend: BACKEND_CUDA, handle: 3u64, len_bytes: 16u64 }
+        let bad_sz = try {
+            let _ = try_gpu_q4_gemv_resident(BACKEND_CUDA, 2u64, 32u64, x, fake_scales, small_packed, mut out)?
+            true
+        } catch {
+            marrow_core.Error.BufferTooSmall { .. } => false,
+            _ => true,
+        }
+        assert !bad_sz
+
+        // If a physical GPU is available, allocate real resident weight buffers and verify exact output
+        let active = if metal_available() {
+            BACKEND_METAL
+        } else if cuda_available() {
+            BACKEND_CUDA
+        } else {
+            0i32
+        }
+        if active != 0i32 {
+            let scales = Vec.filled<f32>(2u64, 0.5f32)
+            let quants = Vec.filled<i8>(64u64, 2i8)
+            let packed = Vec.filled<u8>(32u64, 0xAAu8)
+
+            let d_sc = GpuBuffer.alloc(active, 2u64)?
+            let d_q8 = GpuByteBuffer.alloc(active, 64u64)?
+            let d_q4 = GpuByteBuffer.alloc(active, 32u64)?
+            d_sc.upload(scales)?
+            d_q8.upload_i8(quants)?
+            d_q4.upload_u8(packed)?
+
+            let out_q8 = Vec.filled<f32>(2u64, 0.0f32)
+            if try_gpu_q8_gemv_resident(active, 2u64, 32u64, x, d_sc, d_q8, mut out_q8)? {
+                assert std.f32.abs(out_q8[0u64] - 32.0f32) < 1.0e-3f32
+                assert std.f32.abs(out_q8[1u64] - 32.0f32) < 1.0e-3f32
+            }
+
+            let out_q4 = Vec.filled<f32>(2u64, 0.0f32)
+            if try_gpu_q4_gemv_resident(active, 2u64, 32u64, x, d_sc, d_q4, mut out_q4)? {
+                assert std.f32.abs(out_q4[0u64] - 32.0f32) < 1.0e-3f32
+                assert std.f32.abs(out_q4[1u64] - 32.0f32) < 1.0e-3f32
+            }
+
+            d_sc.free()
+            d_q8.free()
+            d_q4.free()
+        }
+    }
+}
+
+

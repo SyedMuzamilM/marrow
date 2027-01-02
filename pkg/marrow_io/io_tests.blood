@@ -199,3 +199,59 @@ test "gguf v3 encode and decode roundtrip preserves fp32, f16, q8_0, and q4_0 gq
     assert !bad_ok
 }
 
+test "parallel multi-core gguf decode matches serial decode on large q4/q8 tensors" {
+    // 256 x 256 = 65536 elements -> exercises the multi-core par_load_weight_matrix path!
+    let cfg = marrow_nn.LlmConfig {
+        vocab_size: 256u64,
+        max_seq: 16u64,
+        n_layers: 1u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        d_model: 256u64,
+        head_dim: 64u64,
+        d_ff: 512u64,
+        rms_eps: 1.0e-5f32,
+        rope_theta: 10000.0,
+        rope_neox: false,
+        tie_embeddings: true,
+    }
+    let vocab: Vec<str> = Vec.with_capacity<str>(256u64)
+    let scores: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    for i in 0u64..256u64 {
+        vocab.push("t${i}")
+        scores.push(-1.0f32)
+    }
+    let tok = marrow_nn.BpeTokenizer.from_sentencepiece(move vocab, move scores, 1u32, 2u32, 0u32, true, false)
+
+    // Q4_0 parallel vs serial decode
+    let m_q4 = marrow_nn.LlmModel.random(cfg, .Q4, 515u64)?
+    let gguf_q4 = encode_gguf_llm(m_q4, tok)
+    let (s_q4, _) = decode_gguf_llm(gguf_q4)?
+    let (p_q4, _) = provide { std.tasks.PoolTasks } {
+        par_decode_gguf_llm(gguf_q4)?
+    }
+    let st_s = marrow_nn.LlmState.new_with_kv(cfg, 4u64, .Fp32)
+    let st_p = marrow_nn.LlmState.new_with_kv(cfg, 4u64, .Fp32)
+    s_q4.forward_token(mut st_s, 12u32, 0u64)?
+    p_q4.forward_token(mut st_p, 12u32, 0u64)?
+    for v in 0u64..cfg.vocab_size {
+        assert std.f32.abs(st_s.logits[v] - st_p.logits[v]) < 1.0e-6f32
+    }
+
+    // Q8_0 parallel vs serial decode
+    let m_q8 = marrow_nn.LlmModel.random(cfg, .Q8, 516u64)?
+    let gguf_q8 = encode_gguf_llm(m_q8, tok)
+    let (s_q8, _) = decode_gguf_llm(gguf_q8)?
+    let (p_q8, _) = provide { std.tasks.PoolTasks } {
+        par_decode_gguf_llm(gguf_q8)?
+    }
+    let st_s8 = marrow_nn.LlmState.new_with_kv(cfg, 4u64, .Fp32)
+    let st_p8 = marrow_nn.LlmState.new_with_kv(cfg, 4u64, .Fp32)
+    s_q8.forward_token(mut st_s8, 17u32, 0u64)?
+    p_q8.forward_token(mut st_p8, 17u32, 0u64)?
+    for v in 0u64..cfg.vocab_size {
+        assert std.f32.abs(st_s8.logits[v] - st_p8.logits[v]) < 1.0e-6f32
+    }
+}
+
+

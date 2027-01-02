@@ -26,7 +26,10 @@ uint64_t marrow_native_gpu_working_set_bytes(int32_t backend);
 // Persistent GPU-Resident Buffer API (eliminates per-op Host <-> GPU transfer overhead!)
 // Returns non-zero opaque handle on success, 0 on failure (table grows dynamically).
 uint64_t marrow_native_gpu_buf_alloc(int32_t backend, uint64_t num_floats);
+uint64_t marrow_native_gpu_buf_alloc_bytes(int32_t backend, uint64_t num_bytes);
 int32_t  marrow_native_gpu_buf_upload(int32_t backend, uint64_t handle, const float *src, uint64_t num_floats);
+int32_t  marrow_native_gpu_buf_upload_bytes(int32_t backend, uint64_t handle, const uint8_t *src, uint64_t num_bytes);
+int32_t  marrow_native_gpu_buf_upload_i8(int32_t backend, uint64_t handle, const int8_t *src, uint64_t num_bytes);
 int32_t  marrow_native_gpu_buf_download(int32_t backend, uint64_t handle, float *dst, uint64_t num_floats);
 void     marrow_native_gpu_buf_free(int32_t backend, uint64_t handle);
 
@@ -36,6 +39,19 @@ int32_t marrow_native_gpu_sgemm_resident(
     uint64_t m, uint64_t n, uint64_t k,
     uint64_t h_a, uint64_t h_b, uint64_t h_c,
     int32_t trans_a, int32_t trans_b, float beta);
+
+// Zero-copy resident weight Q8_0 / Q4_0 GEMV (weights stay in VRAM/Unified Memory across tokens!)
+int32_t marrow_native_gpu_q8_gemv_resident(
+    int32_t backend,
+    uint64_t n, uint64_t k,
+    const float *x, uint64_t h_scales, uint64_t h_quants,
+    float *out);
+
+int32_t marrow_native_gpu_q4_gemv_resident(
+    int32_t backend,
+    uint64_t n, uint64_t k,
+    const float *x, uint64_t h_scales, uint64_t h_packed,
+    float *out);
 
 // Synchronize pending GPU work on `backend`.
 int32_t marrow_native_gpu_sync(int32_t backend);
