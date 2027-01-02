@@ -236,3 +236,43 @@ test "parallel and single-core q8, q4, and f16 gemv/gemm match exactly with zero
     assert after == before
 }
 
+test "column-sharded small-batch Q4 and Q8 matmul match reference within FP32 ULP with zero allocs" {
+    let rng = std.rand.seeded(321u64)
+    let n: u64 = 517u64
+    let k: u64 = 256u64
+    let w = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, k), 0.0f32, 0.4f32, mut rng)
+    let w_q8 = Q8Tensor.quantize(w.shape, w.data)?
+    let w_q4 = Q4Tensor.quantize(w.shape, w.data)?
+    let s8 = Q8ActScratch.new(7u64, k)
+    let s4 = Q4ActScratch.new(7u64, k)
+    let col_tmp = Vec.filled<f32>(7u64 * n, 0.0f32)
+
+    let ms: [u64; 4] = [2u64, 3u64, 5u64, 7u64]
+    for mi in 0u64..4u64 {
+        let m = ms[mi]
+        let x = marrow_core.Tensor.randn(marrow_core.Shape.d2(m, k), 0.0f32, 0.5f32, mut rng)
+        let ref_q8 = Vec.filled<f32>(m * n, 0.0f32)
+        let col_q8 = Vec.filled<f32>(m * n, 0.0f32)
+        let ref_q4 = Vec.filled<f32>(m * n, 0.0f32)
+        let col_q4 = Vec.filled<f32>(m * n, 0.0f32)
+
+        q8_matmul_t_into(m, n, k, x.data, w_q8, mut s8, mut ref_q8)?
+        q4_matmul_t_into(m, n, k, x.data, w_q4, mut s4, mut ref_q4)?
+
+        provide { std.tasks.Tasks.Deterministic } {
+            provide { WideQuantTasks } {
+                let b0 = std.perf.heap_allocs()
+                par_q8_matmul_col_sharded_into(m, n, k, w_q8, s8, mut col_tmp, mut col_q8)?
+                par_q4_matmul_col_sharded_into(m, n, k, w_q4, s4, mut col_tmp, mut col_q4)?
+                let b1 = std.perf.heap_allocs()
+                assert b1 == b0
+            }
+        }
+        for i in 0u64..(m * n) {
+            assert std.f32.abs(ref_q8[i] - col_q8[i]) < 1.0e-4f32
+            assert std.f32.abs(ref_q4[i] - col_q4[i]) < 1.0e-4f32
+        }
+    }
+}
+
+

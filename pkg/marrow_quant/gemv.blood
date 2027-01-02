@@ -759,6 +759,388 @@ pub fn par_q4_matmul_t_into(
     par_q4_matmul_prequant_into(m, n, k, w_q4, scratch, mut out)?
 }
 
+/// Column-major small-batch Q8_0 matmul over columns `[col_start..col_end)` for `m` rows.
+/// Outer loop over `col` keeps each weight row hot in L1 cache while reusing it across 4/2/1 token rows!
+@overflow(wrap)
+priv fn q8_matmul_col_block(
+    col_start: u64,
+    col_end: u64,
+    m: u64,
+    k: u64,
+    w_q8: Q8Tensor,
+    scratch: Q8ActScratch,
+    mut col_out: [f32],
+) {
+    let blocks_per_row = k / BLOCK_SIZE
+    let bias = std.simd.u8x32.splat(0x80u8)
+    let z8 = std.simd.i32x8.splat(0i32)
+    let zf = std.simd.f32x8.splat(0.0f32)
+
+    for col in col_start..col_end {
+        let w_bbase = col * blocks_per_row
+        let w_qbase = col * k
+        let o_base = (col - col_start) * m
+        let r: u64 = 0u64
+        while r + 4u64 <= m {
+            let x0 = r * k
+            let x1 = (r + 1u64) * k
+            let x2 = (r + 2u64) * k
+            let x3 = (r + 3u64) * k
+            let s0 = r * blocks_per_row
+            let s1 = (r + 1u64) * blocks_per_row
+            let s2 = (r + 2u64) * blocks_per_row
+            let s3 = (r + 3u64) * blocks_per_row
+            let acc0 = zf
+            let acc1 = zf
+            let acc2 = zf
+            let acc3 = zf
+            let corr0: f32 = 0.0f32
+            let corr1: f32 = 0.0f32
+            let corr2: f32 = 0.0f32
+            let corr3: f32 = 0.0f32
+            for bk in 0u64..blocks_per_row {
+                let boff = bk * BLOCK_SIZE
+                let ws = w_q8.scales[w_bbase + bk]
+                let vw = std.simd.i8x32.to_u8_bits(std.simd.i8x32.load_slice(w_q8.quants, w_qbase + boff)) ^ bias
+                let c0 = scratch.scales[s0 + bk] * ws
+                let c1 = scratch.scales[s1 + bk] * ws
+                let c2 = scratch.scales[s2 + bk] * ws
+                let c3 = scratch.scales[s3 + bk] * ws
+                acc0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(std.simd.u8x32.usdot(z8, vw, std.simd.i8x32.load_slice(scratch.quants, x0 + boff))), std.simd.f32x8.splat(c0), acc0)
+                acc1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(std.simd.u8x32.usdot(z8, vw, std.simd.i8x32.load_slice(scratch.quants, x1 + boff))), std.simd.f32x8.splat(c1), acc1)
+                acc2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(std.simd.u8x32.usdot(z8, vw, std.simd.i8x32.load_slice(scratch.quants, x2 + boff))), std.simd.f32x8.splat(c2), acc2)
+                acc3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(std.simd.u8x32.usdot(z8, vw, std.simd.i8x32.load_slice(scratch.quants, x3 + boff))), std.simd.f32x8.splat(c3), acc3)
+                corr0 = std.f32.fma(c0, (128i32 * scratch.block_sums[s0 + bk]).to_f32(), corr0)
+                corr1 = std.f32.fma(c1, (128i32 * scratch.block_sums[s1 + bk]).to_f32(), corr1)
+                corr2 = std.f32.fma(c2, (128i32 * scratch.block_sums[s2 + bk]).to_f32(), corr2)
+                corr3 = std.f32.fma(c3, (128i32 * scratch.block_sums[s3 + bk]).to_f32(), corr3)
+            }
+            col_out[o_base + r] = std.simd.f32x8.reduce_add(acc0) - corr0
+            col_out[o_base + r + 1u64] = std.simd.f32x8.reduce_add(acc1) - corr1
+            col_out[o_base + r + 2u64] = std.simd.f32x8.reduce_add(acc2) - corr2
+            col_out[o_base + r + 3u64] = std.simd.f32x8.reduce_add(acc3) - corr3
+            r += 4u64
+        }
+        if r + 2u64 <= m {
+            let x0 = r * k
+            let x1 = (r + 1u64) * k
+            let s0 = r * blocks_per_row
+            let s1 = (r + 1u64) * blocks_per_row
+            let acc0 = zf
+            let acc1 = zf
+            let corr0: f32 = 0.0f32
+            let corr1: f32 = 0.0f32
+            for bk in 0u64..blocks_per_row {
+                let boff = bk * BLOCK_SIZE
+                let ws = w_q8.scales[w_bbase + bk]
+                let vw = std.simd.i8x32.to_u8_bits(std.simd.i8x32.load_slice(w_q8.quants, w_qbase + boff)) ^ bias
+                let c0 = scratch.scales[s0 + bk] * ws
+                let c1 = scratch.scales[s1 + bk] * ws
+                acc0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(std.simd.u8x32.usdot(z8, vw, std.simd.i8x32.load_slice(scratch.quants, x0 + boff))), std.simd.f32x8.splat(c0), acc0)
+                acc1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(std.simd.u8x32.usdot(z8, vw, std.simd.i8x32.load_slice(scratch.quants, x1 + boff))), std.simd.f32x8.splat(c1), acc1)
+                corr0 = std.f32.fma(c0, (128i32 * scratch.block_sums[s0 + bk]).to_f32(), corr0)
+                corr1 = std.f32.fma(c1, (128i32 * scratch.block_sums[s1 + bk]).to_f32(), corr1)
+            }
+            col_out[o_base + r] = std.simd.f32x8.reduce_add(acc0) - corr0
+            col_out[o_base + r + 1u64] = std.simd.f32x8.reduce_add(acc1) - corr1
+            r += 2u64
+        }
+        if r < m {
+            let x0 = r * k
+            let s0 = r * blocks_per_row
+            let acc0 = zf
+            let corr0: f32 = 0.0f32
+            for bk in 0u64..blocks_per_row {
+                let boff = bk * BLOCK_SIZE
+                let ws = w_q8.scales[w_bbase + bk]
+                let vw = std.simd.i8x32.to_u8_bits(std.simd.i8x32.load_slice(w_q8.quants, w_qbase + boff)) ^ bias
+                let c0 = scratch.scales[s0 + bk] * ws
+                acc0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(std.simd.u8x32.usdot(z8, vw, std.simd.i8x32.load_slice(scratch.quants, x0 + boff))), std.simd.f32x8.splat(c0), acc0)
+                corr0 = std.f32.fma(c0, (128i32 * scratch.block_sums[s0 + bk]).to_f32(), corr0)
+            }
+            col_out[o_base + r] = std.simd.f32x8.reduce_add(acc0) - corr0
+        }
+    }
+}
+
+/// Column-major small-batch Q4_0 matmul over columns `[col_start..col_end)` for `m` rows.
+/// Outer loop over `col` keeps each weight row hot in L1 cache while reusing packed nibbles across 4/2/1 rows!
+@overflow(wrap)
+priv fn q4_matmul_col_block(
+    col_start: u64,
+    col_end: u64,
+    m: u64,
+    k: u64,
+    w_q4: Q4Tensor,
+    scratch: Q4ActScratch,
+    mut col_out: [f32],
+) {
+    let blocks_per_row = k / BLOCK_SIZE
+    let half_k = blocks_per_row * 16u64
+    let mask0f_32 = std.simd.u8x32.splat(0x0Fu8)
+    let sh4_32 = std.simd.u8x32.splat(4u8)
+    let z8 = std.simd.i32x8.splat(0i32)
+    let zf = std.simd.f32x8.splat(0.0f32)
+    let mask0f = std.simd.u8x16.splat(0x0Fu8)
+    let sh4 = std.simd.u8x16.splat(4u8)
+    let z4 = std.simd.i32x4.splat(0i32)
+
+    for col in col_start..col_end {
+        let w_bbase = col * blocks_per_row
+        let w_pbase = col * half_k
+        let o_base = (col - col_start) * m
+        let r: u64 = 0u64
+        while r + 4u64 <= m {
+            let h0 = r * half_k
+            let h1 = (r + 1u64) * half_k
+            let h2 = (r + 2u64) * half_k
+            let h3 = (r + 3u64) * half_k
+            let s0 = r * blocks_per_row
+            let s1 = (r + 1u64) * blocks_per_row
+            let s2 = (r + 2u64) * blocks_per_row
+            let s3 = (r + 3u64) * blocks_per_row
+            let acc0 = zf
+            let acc1 = zf
+            let acc2 = zf
+            let acc3 = zf
+            let corr0: f32 = 0.0f32
+            let corr1: f32 = 0.0f32
+            let corr2: f32 = 0.0f32
+            let corr3: f32 = 0.0f32
+            let bk: u64 = 0u64
+            while bk + 2u64 <= blocks_per_row {
+                let p_off = bk * 16u64
+                let wsa = w_q4.scales[w_bbase + bk]
+                let wsb = w_q4.scales[w_bbase + bk + 1u64]
+                let packed = std.simd.u8x32.load_slice(w_q4.packed, w_pbase + p_off)
+                let lo = packed & mask0f_32
+                let hi = (packed >> sh4_32) & mask0f_32
+
+                let c0a = scratch.scales[s0 + bk] * wsa
+                let c0b = scratch.scales[s0 + bk + 1u64] * wsb
+                let d0 = std.simd.u8x32.usdot(std.simd.u8x32.usdot(z8, lo, std.simd.i8x32.load_slice(scratch.quants_even, h0 + p_off)), hi, std.simd.i8x32.load_slice(scratch.quants_odd, h0 + p_off))
+                acc0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d0), std.simd.f32x8.from_array([c0a, c0a, c0a, c0a, c0b, c0b, c0b, c0b]), acc0)
+                corr0 = std.f32.fma(c0a, (8i32 * scratch.block_sums[s0 + bk]).to_f32(), std.f32.fma(c0b, (8i32 * scratch.block_sums[s0 + bk + 1u64]).to_f32(), corr0))
+
+                let c1a = scratch.scales[s1 + bk] * wsa
+                let c1b = scratch.scales[s1 + bk + 1u64] * wsb
+                let d1 = std.simd.u8x32.usdot(std.simd.u8x32.usdot(z8, lo, std.simd.i8x32.load_slice(scratch.quants_even, h1 + p_off)), hi, std.simd.i8x32.load_slice(scratch.quants_odd, h1 + p_off))
+                acc1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d1), std.simd.f32x8.from_array([c1a, c1a, c1a, c1a, c1b, c1b, c1b, c1b]), acc1)
+                corr1 = std.f32.fma(c1a, (8i32 * scratch.block_sums[s1 + bk]).to_f32(), std.f32.fma(c1b, (8i32 * scratch.block_sums[s1 + bk + 1u64]).to_f32(), corr1))
+
+                let c2a = scratch.scales[s2 + bk] * wsa
+                let c2b = scratch.scales[s2 + bk + 1u64] * wsb
+                let d2 = std.simd.u8x32.usdot(std.simd.u8x32.usdot(z8, lo, std.simd.i8x32.load_slice(scratch.quants_even, h2 + p_off)), hi, std.simd.i8x32.load_slice(scratch.quants_odd, h2 + p_off))
+                acc2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d2), std.simd.f32x8.from_array([c2a, c2a, c2a, c2a, c2b, c2b, c2b, c2b]), acc2)
+                corr2 = std.f32.fma(c2a, (8i32 * scratch.block_sums[s2 + bk]).to_f32(), std.f32.fma(c2b, (8i32 * scratch.block_sums[s2 + bk + 1u64]).to_f32(), corr2))
+
+                let c3a = scratch.scales[s3 + bk] * wsa
+                let c3b = scratch.scales[s3 + bk + 1u64] * wsb
+                let d3 = std.simd.u8x32.usdot(std.simd.u8x32.usdot(z8, lo, std.simd.i8x32.load_slice(scratch.quants_even, h3 + p_off)), hi, std.simd.i8x32.load_slice(scratch.quants_odd, h3 + p_off))
+                acc3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d3), std.simd.f32x8.from_array([c3a, c3a, c3a, c3a, c3b, c3b, c3b, c3b]), acc3)
+                corr3 = std.f32.fma(c3a, (8i32 * scratch.block_sums[s3 + bk]).to_f32(), std.f32.fma(c3b, (8i32 * scratch.block_sums[s3 + bk + 1u64]).to_f32(), corr3))
+                bk += 2u64
+            }
+            let v0 = std.simd.f32x8.reduce_add(acc0) - corr0
+            let v1 = std.simd.f32x8.reduce_add(acc1) - corr1
+            let v2 = std.simd.f32x8.reduce_add(acc2) - corr2
+            let v3 = std.simd.f32x8.reduce_add(acc3) - corr3
+            while bk < blocks_per_row {
+                let p_off = bk * 16u64
+                let ws = w_q4.scales[w_bbase + bk]
+                let packed = std.simd.u8x16.load_slice(w_q4.packed, w_pbase + p_off)
+                let lo = packed & mask0f
+                let hi = (packed >> sh4) & mask0f
+                let d0 = std.simd.i32x4.reduce_add(std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, lo, std.simd.i8x16.load_slice(scratch.quants_even, h0 + p_off)), hi, std.simd.i8x16.load_slice(scratch.quants_odd, h0 + p_off))) - 8i32 * scratch.block_sums[s0 + bk]
+                let d1 = std.simd.i32x4.reduce_add(std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, lo, std.simd.i8x16.load_slice(scratch.quants_even, h1 + p_off)), hi, std.simd.i8x16.load_slice(scratch.quants_odd, h1 + p_off))) - 8i32 * scratch.block_sums[s1 + bk]
+                let d2 = std.simd.i32x4.reduce_add(std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, lo, std.simd.i8x16.load_slice(scratch.quants_even, h2 + p_off)), hi, std.simd.i8x16.load_slice(scratch.quants_odd, h2 + p_off))) - 8i32 * scratch.block_sums[s2 + bk]
+                let d3 = std.simd.i32x4.reduce_add(std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, lo, std.simd.i8x16.load_slice(scratch.quants_even, h3 + p_off)), hi, std.simd.i8x16.load_slice(scratch.quants_odd, h3 + p_off))) - 8i32 * scratch.block_sums[s3 + bk]
+                v0 = std.f32.fma(scratch.scales[s0 + bk] * ws, d0.to_f32(), v0)
+                v1 = std.f32.fma(scratch.scales[s1 + bk] * ws, d1.to_f32(), v1)
+                v2 = std.f32.fma(scratch.scales[s2 + bk] * ws, d2.to_f32(), v2)
+                v3 = std.f32.fma(scratch.scales[s3 + bk] * ws, d3.to_f32(), v3)
+                bk += 1u64
+            }
+            col_out[o_base + r] = v0
+            col_out[o_base + r + 1u64] = v1
+            col_out[o_base + r + 2u64] = v2
+            col_out[o_base + r + 3u64] = v3
+            r += 4u64
+        }
+        if r + 2u64 <= m {
+            let h0 = r * half_k
+            let h1 = (r + 1u64) * half_k
+            let s0 = r * blocks_per_row
+            let s1 = (r + 1u64) * blocks_per_row
+            let acc0 = zf
+            let acc1 = zf
+            let corr0: f32 = 0.0f32
+            let corr1: f32 = 0.0f32
+            let bk: u64 = 0u64
+            while bk + 2u64 <= blocks_per_row {
+                let p_off = bk * 16u64
+                let wsa = w_q4.scales[w_bbase + bk]
+                let wsb = w_q4.scales[w_bbase + bk + 1u64]
+                let packed = std.simd.u8x32.load_slice(w_q4.packed, w_pbase + p_off)
+                let lo = packed & mask0f_32
+                let hi = (packed >> sh4_32) & mask0f_32
+
+                let c0a = scratch.scales[s0 + bk] * wsa
+                let c0b = scratch.scales[s0 + bk + 1u64] * wsb
+                let d0 = std.simd.u8x32.usdot(std.simd.u8x32.usdot(z8, lo, std.simd.i8x32.load_slice(scratch.quants_even, h0 + p_off)), hi, std.simd.i8x32.load_slice(scratch.quants_odd, h0 + p_off))
+                acc0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d0), std.simd.f32x8.from_array([c0a, c0a, c0a, c0a, c0b, c0b, c0b, c0b]), acc0)
+                corr0 = std.f32.fma(c0a, (8i32 * scratch.block_sums[s0 + bk]).to_f32(), std.f32.fma(c0b, (8i32 * scratch.block_sums[s0 + bk + 1u64]).to_f32(), corr0))
+
+                let c1a = scratch.scales[s1 + bk] * wsa
+                let c1b = scratch.scales[s1 + bk + 1u64] * wsb
+                let d1 = std.simd.u8x32.usdot(std.simd.u8x32.usdot(z8, lo, std.simd.i8x32.load_slice(scratch.quants_even, h1 + p_off)), hi, std.simd.i8x32.load_slice(scratch.quants_odd, h1 + p_off))
+                acc1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d1), std.simd.f32x8.from_array([c1a, c1a, c1a, c1a, c1b, c1b, c1b, c1b]), acc1)
+                corr1 = std.f32.fma(c1a, (8i32 * scratch.block_sums[s1 + bk]).to_f32(), std.f32.fma(c1b, (8i32 * scratch.block_sums[s1 + bk + 1u64]).to_f32(), corr1))
+                bk += 2u64
+            }
+            let v0 = std.simd.f32x8.reduce_add(acc0) - corr0
+            let v1 = std.simd.f32x8.reduce_add(acc1) - corr1
+            while bk < blocks_per_row {
+                let p_off = bk * 16u64
+                let ws = w_q4.scales[w_bbase + bk]
+                let packed = std.simd.u8x16.load_slice(w_q4.packed, w_pbase + p_off)
+                let lo = packed & mask0f
+                let hi = (packed >> sh4) & mask0f
+                let d0 = std.simd.i32x4.reduce_add(std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, lo, std.simd.i8x16.load_slice(scratch.quants_even, h0 + p_off)), hi, std.simd.i8x16.load_slice(scratch.quants_odd, h0 + p_off))) - 8i32 * scratch.block_sums[s0 + bk]
+                let d1 = std.simd.i32x4.reduce_add(std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, lo, std.simd.i8x16.load_slice(scratch.quants_even, h1 + p_off)), hi, std.simd.i8x16.load_slice(scratch.quants_odd, h1 + p_off))) - 8i32 * scratch.block_sums[s1 + bk]
+                v0 = std.f32.fma(scratch.scales[s0 + bk] * ws, d0.to_f32(), v0)
+                v1 = std.f32.fma(scratch.scales[s1 + bk] * ws, d1.to_f32(), v1)
+                bk += 1u64
+            }
+            col_out[o_base + r] = v0
+            col_out[o_base + r + 1u64] = v1
+            r += 2u64
+        }
+        if r < m {
+            let h0 = r * half_k
+            let s0 = r * blocks_per_row
+            let acc0 = zf
+            let corr0: f32 = 0.0f32
+            let bk: u64 = 0u64
+            while bk + 2u64 <= blocks_per_row {
+                let p_off = bk * 16u64
+                let c0a = scratch.scales[s0 + bk] * w_q4.scales[w_bbase + bk]
+                let c0b = scratch.scales[s0 + bk + 1u64] * w_q4.scales[w_bbase + bk + 1u64]
+                let packed = std.simd.u8x32.load_slice(w_q4.packed, w_pbase + p_off)
+                let d0 = std.simd.u8x32.usdot(
+                    std.simd.u8x32.usdot(z8, packed & mask0f_32, std.simd.i8x32.load_slice(scratch.quants_even, h0 + p_off)),
+                    (packed >> sh4_32) & mask0f_32,
+                    std.simd.i8x32.load_slice(scratch.quants_odd, h0 + p_off),
+                )
+                acc0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d0), std.simd.f32x8.from_array([c0a, c0a, c0a, c0a, c0b, c0b, c0b, c0b]), acc0)
+                corr0 = std.f32.fma(c0a, (8i32 * scratch.block_sums[s0 + bk]).to_f32(), std.f32.fma(c0b, (8i32 * scratch.block_sums[s0 + bk + 1u64]).to_f32(), corr0))
+                bk += 2u64
+            }
+            let v0 = std.simd.f32x8.reduce_add(acc0) - corr0
+            while bk < blocks_per_row {
+                let p_off = bk * 16u64
+                let ws = w_q4.scales[w_bbase + bk]
+                let packed = std.simd.u8x16.load_slice(w_q4.packed, w_pbase + p_off)
+                let lo = packed & mask0f
+                let hi = (packed >> sh4) & mask0f
+                let d0 = std.simd.i32x4.reduce_add(std.simd.u8x16.usdot(std.simd.u8x16.usdot(z4, lo, std.simd.i8x16.load_slice(scratch.quants_even, h0 + p_off)), hi, std.simd.i8x16.load_slice(scratch.quants_odd, h0 + p_off))) - 8i32 * scratch.block_sums[s0 + bk]
+                v0 = std.f32.fma(scratch.scales[s0 + bk] * ws, d0.to_f32(), v0)
+                bk += 1u64
+            }
+            col_out[o_base + r] = v0
+        }
+    }
+}
+
+/// Column-sharded multi-core Q8_0 MatMul for small batches (`m = 2..15`, e.g. speculative verification).
+/// Uses caller-owned `col_tmp` (`len >= n * m`, zero heap allocs) so all CPU cores shard `n` evenly
+/// and read each weight row from DRAM only once across all `m` tokens!
+pub fn par_q8_matmul_col_sharded_into(
+    m: u64,
+    n: u64,
+    k: u64,
+    w_q8: Q8Tensor,
+    scratch: Q8ActScratch,
+    mut col_tmp: [f32],
+    mut out: [f32],
+) needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    if m == 0u64 || n == 0u64 { return }
+    if m == 1u64 {
+        par_q8_gemv_prequant_into(n, k, w_q8, scratch, mut out)?
+        return
+    }
+    let blocks_per_row = k / BLOCK_SIZE
+    if out.len() < m * n || col_tmp.len() < m * n {
+        fail marrow_core.Error.BufferTooSmall { expected: m * n, actual: col_tmp.len() }
+    }
+    if w_q8.scales.len() < n * blocks_per_row || w_q8.quants.len() < n * k {
+        fail marrow_core.Error.BufferTooSmall { expected: n * k, actual: w_q8.quants.len() }
+    }
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || m * n * k < PAR_QUANT_WORK_THRESHOLD {
+        q8_matmul_col_block(0u64, n, m, k, w_q8, scratch, mut col_tmp)
+    } else {
+        let raw_cols = (n + w - 1u64) / w
+        let chunk_cols = ((raw_cols + 3u64) / 4u64) * 4u64
+        std.tasks.par_for_chunks_mut(mut col_tmp[0u64..(n * m)], chunk_cols * m, |chunk_idx: u64, mut chunk: [f32]| -> () {
+            let c0 = chunk_idx * chunk_cols
+            let cols = chunk.len() / m
+            q8_matmul_col_block(c0, c0 + cols, m, k, w_q8, scratch, mut chunk)
+        })
+    }
+    for col in 0u64..n {
+        let cbase = col * m
+        for r in 0u64..m {
+            out[r * n + col] = col_tmp[cbase + r]
+        }
+    }
+}
+
+/// Column-sharded multi-core Q4_0 MatMul for small batches (`m = 2..15`, e.g. speculative verification).
+/// Uses caller-owned `col_tmp` (`len >= n * m`, zero heap allocs) so all CPU cores shard `n` evenly
+/// and read each weight row from DRAM only once across all `m` tokens!
+pub fn par_q4_matmul_col_sharded_into(
+    m: u64,
+    n: u64,
+    k: u64,
+    w_q4: Q4Tensor,
+    scratch: Q4ActScratch,
+    mut col_tmp: [f32],
+    mut out: [f32],
+) needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    if m == 0u64 || n == 0u64 { return }
+    if m == 1u64 {
+        par_q4_gemv_prequant_into(n, k, w_q4, scratch, mut out)?
+        return
+    }
+    let blocks_per_row = k / BLOCK_SIZE
+    let half_k = blocks_per_row * 16u64
+    if out.len() < m * n || col_tmp.len() < m * n {
+        fail marrow_core.Error.BufferTooSmall { expected: m * n, actual: col_tmp.len() }
+    }
+    if w_q4.scales.len() < n * blocks_per_row || w_q4.packed.len() < n * half_k {
+        fail marrow_core.Error.BufferTooSmall { expected: n * half_k, actual: w_q4.packed.len() }
+    }
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || m * n * k < PAR_QUANT_WORK_THRESHOLD {
+        q4_matmul_col_block(0u64, n, m, k, w_q4, scratch, mut col_tmp)
+    } else {
+        let raw_cols = (n + w - 1u64) / w
+        let chunk_cols = ((raw_cols + 3u64) / 4u64) * 4u64
+        std.tasks.par_for_chunks_mut(mut col_tmp[0u64..(n * m)], chunk_cols * m, |chunk_idx: u64, mut chunk: [f32]| -> () {
+            let c0 = chunk_idx * chunk_cols
+            let cols = chunk.len() / m
+            q4_matmul_col_block(c0, c0 + cols, m, k, w_q4, scratch, mut chunk)
+        })
+    }
+    for col in 0u64..n {
+        let cbase = col * m
+        for r in 0u64..m {
+            out[r * n + col] = col_tmp[cbase + r]
+        }
+    }
+}
+
 @inline
 @overflow(wrap)
 priv fn load_f16x8(bits: [u16], off: u64) -> simd<f32, 8> {
