@@ -1570,6 +1570,8 @@ priv fn weight_ggml_type(w: marrow_nn.WeightMatrix) -> u32 {
         .F16 { .. } => GGML_TYPE_F16,
         .Q8 { .. } => GGML_TYPE_Q8_0,
         .Q4 { .. } => GGML_TYPE_Q4_0,
+        .Mxfp4 { .. } => GGML_TYPE_F16,
+        .Ternary { .. } => GGML_TYPE_F16,
     }
 }
 
@@ -1640,6 +1642,18 @@ priv fn push_weight_tensor_data(mut data: std.bytes.Bytes, w: marrow_nn.WeightMa
                     let n_hi = if (j & 1u64) == 0u64 { b_hi & 0x0Fu8 } else { (b_hi >> 4u8) & 0x0Fu8 }
                     data.push_byte(n_lo | (n_hi << 4u8))
                 }
+            }
+        },
+        .Mxfp4 { tensor, .. } => {
+            let deq = tensor.dequantize()
+            for i in 0u64..deq.data.len() {
+                data.push_u16_le(marrow_quant.f32_to_f16_bits(deq.data[i]))
+            }
+        },
+        .Ternary { tensor, .. } => {
+            let deq = tensor.dequantize()
+            for i in 0u64..deq.data.len() {
+                data.push_u16_le(marrow_quant.f32_to_f16_bits(deq.data[i]))
             }
         },
     }

@@ -851,6 +851,56 @@ test "exact perplexity evaluator matches reference NLL and prefix KV reuse match
     }
 }
 
+test "llm end-to-end prefill and decode work in mxfp4 and bitnet ternary with zero allocs" {
+    let cfg = LlmConfig {
+        vocab_size: 64u64,
+        max_seq: 32u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        d_model: 64u64,
+        head_dim: 16u64,
+        d_ff: 128u64,
+        rms_eps: 1.0e-5f32,
+        rope_theta: 10000.0,
+        rope_neox: false,
+        tie_embeddings: true,
+    }
+    let m_fp32 = LlmModel.random(cfg, .Fp32, 808u64)?
+    let m_mx = LlmModel.random(cfg, .Mxfp4, 808u64)?
+    let m_tern = LlmModel.random(cfg, .Ternary, 808u64)?
+    // Includes unquantized FP32 RMSNorm gammas (and per-row scales on small d_model=64)
+    assert m_mx.weight_bytes() * 6u64 < m_fp32.weight_bytes()
+    assert m_tern.weight_bytes() * 7u64 < m_fp32.weight_bytes()
+    assert m_mx.weight_bytes() < m_fp32.weight_bytes()
+    assert m_tern.weight_bytes() < m_mx.weight_bytes()
+
+    let prompt: Vec<u32> = [1u32, 5u32, 9u32, 13u32]
+    let st_mx = LlmState.new_with_kv(cfg, 8u64, .F16)
+    let st_tern = LlmState.new_with_kv(cfg, 8u64, .F16)
+    provide { std.tasks.PoolTasks } {
+        m_mx.par_prefill(mut st_mx, prompt)?
+        m_mx.par_forward_token(mut st_mx, 2u32, 4u64)?
+        m_tern.par_prefill(mut st_tern, prompt)?
+        m_tern.par_forward_token(mut st_tern, 2u32, 4u64)?
+    }
+    // Single-core zero-alloc decode check
+    let st_seq = LlmState.new_with_kv(cfg, 8u64, .F16)
+    m_mx.forward_token(mut st_seq, 1u32, 0u64)?
+    let b0 = std.perf.heap_allocs()
+    m_mx.forward_token(mut st_seq, 5u32, 1u64)?
+    let b1 = std.perf.heap_allocs()
+    assert b1 == b0
+
+    let st_tseq = LlmState.new_with_kv(cfg, 8u64, .F16)
+    m_tern.forward_token(mut st_tseq, 1u32, 0u64)?
+    let t0 = std.perf.heap_allocs()
+    m_tern.forward_token(mut st_tseq, 5u32, 1u64)?
+    let t1 = std.perf.heap_allocs()
+    assert t1 == t0
+}
+
+
 
 
 

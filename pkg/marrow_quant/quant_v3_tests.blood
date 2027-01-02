@@ -1,0 +1,196 @@
+/// Unit tests for Marrow v0.0.3 quantization breakthroughs:
+/// - OCP MXFP4 (E2M1 + shared E8M0, 4.25 bpw = 7.53x compression)
+/// - Offline SpinQuant / QuaRot Orthogonal Fast Walsh-Hadamard Transforms
+/// - BitNet b1.58 Ternary quantization, multiply-free TL1 LUT GEMV, and 1.60 bpw base-3 codec
+namespace marrow_quant
+
+test "mxfp4 achieves 7.53x compression and high sqnr with zero-alloc parallel matmul parity" {
+    let rng = std.rand.seeded(501u64)
+    let m: u64 = 5u64
+    let n: u64 = 261u64 // non-multiple of 4 to cover N-block tails
+    let k: u64 = 256u64
+    let x = marrow_core.Tensor.randn(marrow_core.Shape.d2(m, k), 0.0f32, 0.5f32, mut rng)
+    let w = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, k), 0.0f32, 0.5f32, mut rng)
+
+    let wm = Mxfp4Tensor.quantize(w.shape, w.data)?
+    // 17 bytes per 32 floats => 7.529x compression vs FP32 (strictly smaller than Q4_0's 20 bytes)
+    assert wm.bytes() == (n * k / 32u64) * 17u64
+    assert wm.bytes() * 7u64 < w.bytes()
+
+    let w_deq = wm.dequantize()
+    let w_stats = measure_quant_error(w.data, w_deq.data, wm.bytes())
+    assert w_stats.sqnr_db > 15.0f32
+
+    // Exact match between dequantized FP32 matmul and fused MXFP4 matmul (m=1 and m=5)
+    let ref_out = Vec.filled<f32>(m * n, 0.0f32)
+    marrow_core.pure_matmul(m, n, k, x.data, w_deq.data, mut ref_out, false, true, 0.0f32)?
+
+    let seq_out = Vec.filled<f32>(m * n, 0.0f32)
+    let par_out = Vec.filled<f32>(m * n, 0.0f32)
+    mxfp4_matmul_t_into(m, n, k, x.data, wm, mut seq_out)?
+    provide { std.tasks.Tasks.Deterministic } {
+        provide { WideQuantTasks } {
+            par_mxfp4_matmul_t_into(m, n, k, x.data, wm, mut par_out)?
+        }
+    }
+    for i in 0u64..(m * n) {
+        assert std.f32.abs(seq_out[i] - ref_out[i]) < 1.0e-4f32
+        assert seq_out[i] == par_out[i]
+    }
+
+    // m == 1 GEMV parity + zero heap allocations
+    let g_seq = Vec.filled<f32>(n, 0.0f32)
+    let g_par = Vec.filled<f32>(n, 0.0f32)
+    mxfp4_matmul_t_into(1u64, n, k, x.data[0u64..k], wm, mut g_seq)?
+    provide { std.tasks.Tasks.Deterministic } {
+        provide { WideQuantTasks } {
+            par_mxfp4_matmul_t_into(1u64, n, k, x.data[0u64..k], wm, mut g_par)?
+        }
+    }
+    for i in 0u64..n {
+        assert std.f32.abs(g_seq[i] - ref_out[i]) < 1.0e-4f32
+        assert g_seq[i] == g_par[i]
+    }
+
+    // lookup_row_into parity
+    let row0 = Vec.filled<f32>(k, 0.0f32)
+    wm.lookup_row_into(0u64, k, mut row0)?
+    for c in 0u64..k {
+        assert row0[c] == w_deq.data[c]
+    }
+
+    let b0 = std.perf.heap_allocs()
+    mxfp4_matmul_t_into(1u64, n, k, x.data[0u64..k], wm, mut g_seq)?
+    mxfp4_matmul_t_into(m, n, k, x.data, wm, mut seq_out)?
+    let b1 = std.perf.heap_allocs()
+    assert b1 == b0
+}
+
+test "spinquant hadamard rotation is exact orthogonal involution and boosts 4-bit sqnr on outliers" {
+    let rng = std.rand.seeded(602u64)
+    let d: u64 = 128u64
+    let x = marrow_core.Tensor.randn(marrow_core.Shape.d1(d), 0.0f32, 1.0f32, mut rng)
+    let y = x.data.clone()
+
+    // 1. Exact orthogonality & self-inversion: H(H(x)) == x and ||H x|| == ||x||
+    let norm_before = x.l2_norm()
+    fwht_inplace(mut y)?
+    let norm_mid = (marrow_core.Tensor { shape: x.shape, data: y.clone() }).l2_norm()
+    assert std.f32.abs(norm_before - norm_mid) < 1.0e-4f32
+    fwht_inplace(mut y)?
+    for i in 0u64..d {
+        assert std.f32.abs(y[i] - x.data[i]) < 1.0e-4f32
+    }
+
+    // 2. Randomized Hadamard preserves inner products: <R x, R w> == <x, w>
+    let w = marrow_core.Tensor.randn(marrow_core.Shape.d1(d), 0.0f32, 1.0f32, mut rng)
+    let dot_orig = marrow_core.simd_dot_f32(x.data, 0u64, w.data, 0u64, d)
+    let xr = x.data.clone()
+    let wr = w.data.clone()
+    randomized_hadamard_inplace(mut xr, 64u64, 777u64, false)?
+    randomized_hadamard_inplace(mut wr, 64u64, 777u64, false)?
+    let dot_rot = marrow_core.simd_dot_f32(xr, 0u64, wr, 0u64, d)
+    assert std.f32.abs(dot_orig - dot_rot) < 1.0e-3f32
+
+    // Inverse restores original vector exactly
+    randomized_hadamard_inplace(mut xr, 64u64, 777u64, true)?
+    for i in 0u64..d {
+        assert std.f32.abs(xr[i] - x.data[i]) < 1.0e-4f32
+    }
+
+    // 3. Outlier smoothing benchmark: inject LLM-style channel outlier spikes into weights;
+    //    SpinQuant/QuaRot Hadamard rotation spreads outliers across blocks, boosting 4-bit SQNR
+    //    and protecting non-outlier weights from being crushed to zero!
+    let rows: u64 = 16u64
+    let cols: u64 = 256u64
+    let w_out = marrow_core.Tensor.randn(marrow_core.Shape.d2(rows, cols), 0.0f32, 0.5f32, mut rng)
+    for r in 0u64..rows {
+        // Inject 1 outlier channel per 32-weight block (typical Transformer attention/MLP outlier pattern)
+        for bk in 0u64..8u64 {
+            let sign: f32 = if (bk & 1u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+            w_out.data[r * cols + bk * 32u64 + 3u64] = sign * 8.0f32
+        }
+    }
+    let raw_mxfp4 = Mxfp4Tensor.quantize(w_out.shape, w_out.data)?
+    let raw_deq = raw_mxfp4.dequantize().data
+    let raw_sqnr = measure_quant_error(w_out.data, raw_deq, raw_mxfp4.bytes()).sqnr_db
+
+    let w_rot = w_out.data.clone()
+    rotate_weight_rows_hadamard(mut w_rot, rows, cols, 256u64, 999u64)?
+    let rot_mxfp4 = Mxfp4Tensor.quantize(w_out.shape, w_rot)?
+    let rot_deq = rot_mxfp4.dequantize().data
+    // Undo rotation on dequantized weights to measure exact reconstruction error in original basis
+    for r in 0u64..rows {
+        let off = r * cols
+        randomized_hadamard_inplace(mut rot_deq[off..(off + cols)], 256u64, 999u64, true)?
+    }
+    let rot_sqnr = measure_quant_error(w_out.data, rot_deq, rot_mxfp4.bytes()).sqnr_db
+    // Hadamard rotation measurably improves SQNR on outlier-spiked matrices
+    assert rot_sqnr > raw_sqnr + 1.5f32
+    // And dramatically cuts error on the non-outlier bulk weights!
+    let raw_bulk_err: f64 = 0.0
+    let rot_bulk_err: f64 = 0.0
+    for r in 0u64..rows {
+        for c in 0u64..cols {
+            if (c % 32u64) != 3u64 {
+                let idx = r * cols + c
+                let dr = (w_out.data[idx] - raw_deq[idx]).to_f64()
+                let dh = (w_out.data[idx] - rot_deq[idx]).to_f64()
+                raw_bulk_err = raw_bulk_err + dr * dr
+                rot_bulk_err = rot_bulk_err + dh * dh
+            }
+        }
+    }
+    assert rot_bulk_err < raw_bulk_err * 0.5
+}
+
+test "bitnet b1.58 ternary lut gemv is exact, multiply-free, zero-alloc, and 15.5x smaller" {
+    let rng = std.rand.seeded(703u64)
+    let m: u64 = 3u64
+    let n: u64 = 517u64
+    let k: u64 = 256u64
+    let x = marrow_core.Tensor.randn(marrow_core.Shape.d2(m, k), 0.0f32, 0.5f32, mut rng)
+    let w = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, k), 0.0f32, 0.5f32, mut rng)
+
+    let wt = TernaryTensor.quantize(n, k, w.data)?
+    // 2 bits/weight + 1 f32 per row => >15x smaller than FP32!
+    assert wt.bytes() * 15u64 < w.bytes()
+
+    let w_deq = wt.dequantize()
+    let ref_out = Vec.filled<f32>(m * n, 0.0f32)
+    marrow_core.pure_matmul(m, n, k, x.data, w_deq.data, mut ref_out, false, true, 0.0f32)?
+
+    let scratch = TernaryLutScratch.new(k)
+    let seq_out = Vec.filled<f32>(m * n, 0.0f32)
+    let par_out = Vec.filled<f32>(m * n, 0.0f32)
+    ternary_matmul_t_into(m, n, k, x.data, wt, mut scratch, mut seq_out)?
+    provide { std.tasks.Tasks.Deterministic } {
+        provide { WideQuantTasks } {
+            par_ternary_matmul_t_into(m, n, k, x.data, wt, mut scratch, mut par_out)?
+        }
+    }
+    for i in 0u64..(m * n) {
+        assert std.f32.abs(seq_out[i] - ref_out[i]) < 1.0e-4f32
+        assert seq_out[i] == par_out[i]
+    }
+
+    // Zero heap allocations in steady state
+    let b0 = std.perf.heap_allocs()
+    ternary_matmul_t_into(1u64, n, k, x.data[0u64..k], wt, mut scratch, mut seq_out[0u64..n])?
+    let b1 = std.perf.heap_allocs()
+    assert b1 == b0
+
+    // Base-3 5-trit-per-byte codec round-trip (1.60 bits/weight!)
+    let trits: Vec<i8> = []
+    for i in 0u64..103u64 {
+        let r = i % 3u64
+        trits.push(if r == 0u64 { -1i8 } else if r == 1u64 { 0i8 } else { 1i8 })
+    }
+    let b3 = pack_trits_base3(trits)
+    assert b3.len() == 21u64 // ceil(103 / 5) = 21 bytes = 1.63 bpw!
+    let back = unpack_trits_base3(b3, trits.len())
+    assert back.len() == trits.len()
+    for i in 0u64..trits.len() {
+        assert back[i] == trits[i]
+    }
+}

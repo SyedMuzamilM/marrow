@@ -1,0 +1,143 @@
+/// Offline SpinQuant / QuaRot Orthogonal Fast Walsh-Hadamard Transforms (`caps: []`, zero allocs).
+///
+/// Outlier channels in LLM activations and weights severely degrade 4-bit and sub-4-bit
+/// quantization (`Q4_0`, `MXFP4`, 2-bit KV caches). Multiplying by an orthogonal Hadamard
+/// rotation `R = H * D` (normalized Walsh-Hadamard `H` + deterministic Rademacher ±1 sign
+/// diagonal `D`) spreads outlier energy uniformly across all coordinates:
+/// - Orthogonal & exact involution: `(H D)^T (H D) = I`, so `x @ W^T == (x @ R^T) @ (W @ R^T)^T`.
+/// - Offline weight folding fuses `R` into adjacent linear projections with **zero runtime cost**!
+/// - Online activation/KV rotation takes only `O(D log D)` additions/subtractions with 0 multiplies.
+namespace marrow_quant
+
+/// Returns true if `n > 0` and `n` is an exact power of two.
+@inline
+pub fn is_pow2(n: u64) -> bool {
+    n > 0u64 && (n & (n - 1u64)) == 0u64
+}
+
+/// Deterministic Rademacher sign (`+1.0` or `-1.0`) derived via SplitMix64 hash of `(seed, idx)`.
+@inline
+@overflow(wrap)
+pub fn rademacher_sign(seed: u64, idx: u64) -> f32 {
+    let z = seed + (idx + 1u64) * 0x9E3779B97F4A7C15u64
+    let z1 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D049BB133111EBu64
+    let h = z2 ^ (z2 >> 31u64)
+    if (h & 1u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+}
+
+/// Normalized in-place Fast Walsh-Hadamard Transform (`x <- (1 / sqrt(n)) * H_n * x`).
+/// `x.len()` must be a power of two. Exact self-inverse (`fwht_inplace(fwht_inplace(x)) == x`).
+@overflow(wrap)
+pub fn fwht_inplace(mut x: [f32]) fails { marrow_core.Error } {
+    let n = x.len()
+    if !is_pow2(n) {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "fwht_inplace requires power-of-2 length" }
+    }
+    if n <= 1u64 { return }
+
+    let h: u64 = 1u64
+    while h < n {
+        let step = h * 2u64
+        let i: u64 = 0u64
+        while i < n {
+            if h >= 8u64 {
+                let j: u64 = 0u64
+                while j + 8u64 <= h {
+                    let a = std.simd.f32x8.load_slice(x, i + j)
+                    let b = std.simd.f32x8.load_slice(x, i + j + h)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.add(a, b), mut x, i + j)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.sub(a, b), mut x, i + j + h)
+                    j += 8u64
+                }
+            } else {
+                for j in 0u64..h {
+                    let a = x[i + j]
+                    let b = x[i + j + h]
+                    x[i + j] = a + b
+                    x[i + j + h] = a - b
+                }
+            }
+            i += step
+        }
+        h = step
+    }
+
+    let inv_sqrt = (1.0 / std.f64.sqrt(n.to_f64())).to_f32()
+    let vs = std.simd.f32x8.splat(inv_sqrt)
+    let k: u64 = 0u64
+    while k + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(x, k)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, vs), mut x, k)
+        k += 8u64
+    }
+    while k < n {
+        x[k] = x[k] * inv_sqrt
+        k += 1u64
+    }
+}
+
+/// Block-diagonal normalized Fast Walsh-Hadamard Transform across contiguous blocks of `block_size`.
+/// Works on any Transformer hidden/FFN width (e.g., 1536, 5632, 8960) divisible by a power-of-2
+/// block size (e.g., 32, 64, 128, 256).
+pub fn fwht_block_inplace(mut x: [f32], block_size: u64) fails { marrow_core.Error } {
+    if !is_pow2(block_size) {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "fwht_block_inplace requires power-of-2 block_size" }
+    }
+    if x.len() % block_size != 0u64 {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "fwht_block_inplace requires len % block_size == 0" }
+    }
+    let off: u64 = 0u64
+    while off < x.len() {
+        fwht_inplace(mut x[off..(off + block_size)])?
+        off += block_size
+    }
+}
+
+/// Randomized orthogonal Hadamard rotation (QuaRot / SpinQuant / TurboQuant):
+/// - `inverse == false`: `y = H_block * D * x`
+/// - `inverse == true`:  `x = D * H_block * y` (exact orthogonal inverse!)
+pub fn randomized_hadamard_inplace(
+    mut x: [f32],
+    block_size: u64,
+    seed: u64,
+    inverse: bool,
+) fails { marrow_core.Error } {
+    if !is_pow2(block_size) || x.len() % block_size != 0u64 {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "randomized_hadamard_inplace requires power-of-2 block_size dividing len" }
+    }
+    if !inverse {
+        for i in 0u64..x.len() {
+            x[i] = x[i] * rademacher_sign(seed, i)
+        }
+        fwht_block_inplace(mut x, block_size)?
+    } else {
+        fwht_block_inplace(mut x, block_size)?
+        for i in 0u64..x.len() {
+            x[i] = x[i] * rademacher_sign(seed, i)
+        }
+    }
+}
+
+/// Offline SpinQuant / QuaRot row-wise weight rotation: applies `R = H_block * D` to every row
+/// of weight matrix `W[rows, cols]` in-place before quantization (`Q4_0`, `MXFP4`, `Ternary`).
+/// When paired with the matching rotation folded into the preceding layer's output weights,
+/// runtime inference incurs **zero additional FLOPs or memory** while eliminating outlier spikes.
+pub fn rotate_weight_rows_hadamard(
+    mut w: [f32],
+    rows: u64,
+    cols: u64,
+    block_size: u64,
+    seed: u64,
+) fails { marrow_core.Error } {
+    if w.len() < rows * cols {
+        fail marrow_core.Error.BufferTooSmall { expected: rows * cols, actual: w.len() }
+    }
+    if !is_pow2(block_size) || cols % block_size != 0u64 {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "rotate_weight_rows_hadamard requires power-of-2 block_size dividing cols" }
+    }
+    for r in 0u64..rows {
+        let off = r * cols
+        randomized_hadamard_inplace(mut w[off..(off + cols)], block_size, seed, false)?
+    }
+}
