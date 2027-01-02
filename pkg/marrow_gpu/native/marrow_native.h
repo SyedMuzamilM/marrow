@@ -114,6 +114,34 @@ int32_t marrow_native_gpu_lion_step(
     float *param, const float *grad, float *m_buf,
     float lr, float beta1, float beta2, float weight_decay);
 
+// GPU Fused LLM Decode Kernels (warp/simdgroup-reduced quantized GEMV + SwiGLU + RoPE)
+// Q8_0 GEMV: out[n] = x[k] @ W_q8[n, k]^T (block size 32, k % 32 == 0)
+int32_t marrow_native_gpu_q8_gemv(
+    int32_t backend,
+    uint64_t n, uint64_t k,
+    const float *x, const float *scales, const int8_t *quants,
+    float *out);
+
+// Q4_0 GEMV: out[n] = x[k] @ W_q4[n, k]^T (Marrow interleaved nibbles, block size 32, k % 32 == 0)
+int32_t marrow_native_gpu_q4_gemv(
+    int32_t backend,
+    uint64_t n, uint64_t k,
+    const float *x, const float *scales, const uint8_t *packed,
+    float *out);
+
+// Fused SwiGLU in-place: gate[i] = silu(gate[i]) * up[i]
+int32_t marrow_native_gpu_swiglu_inplace(
+    int32_t backend,
+    uint64_t n,
+    float *gate, const float *up);
+
+// Fused single-position RoPE in-place on [n_heads, head_dim] (neox: 0=interleaved, 1=half-split)
+int32_t marrow_native_gpu_rope_pos(
+    int32_t backend,
+    uint64_t n_heads, uint64_t head_dim, uint64_t pos,
+    float theta_base, int32_t neox,
+    float *x);
+
 #ifdef __cplusplus
 }
 #endif

@@ -108,6 +108,75 @@ pub fn gpu_sync(backend: i32) needs { Sys } fails { marrow_core.Error } {
     }
 }
 
+/// GPU warp/simdgroup-reduced Q8_0 GEMV (`out[n] = x[k] @ W_q8[n, k]^T`, `k % 32 == 0`).
+/// Returns `true` if executed on GPU, `false` if unavailable on this backend (caller may fall back to CPU).
+pub fn try_gpu_q8_gemv(
+    backend: i32,
+    n: u64,
+    k: u64,
+    x: [f32],
+    scales: [f32],
+    quants: [i8],
+    mut out: [f32],
+) -> bool needs { Sys } fails { marrow_core.Error } {
+    if (k % 32u64) != 0u64 {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "gpu_q8_gemv requires k % 32 == 0" }
+    }
+    if x.len() < k || out.len() < n || scales.len() < n * (k / 32u64) || quants.len() < n * k {
+        fail marrow_core.Error.BufferTooSmall { expected: n * k, actual: quants.len() }
+    }
+    Sys.gpu_q8_gemv(backend, n, k, x, scales, quants, mut out) == 0i32
+}
+
+/// GPU warp/simdgroup-reduced Q4_0 GEMV (`out[n] = x[k] @ W_q4[n, k]^T`, Marrow interleaved nibbles).
+/// Returns `true` if executed on GPU, `false` if unavailable on this backend.
+pub fn try_gpu_q4_gemv(
+    backend: i32,
+    n: u64,
+    k: u64,
+    x: [f32],
+    scales: [f32],
+    packed: [u8],
+    mut out: [f32],
+) -> bool needs { Sys } fails { marrow_core.Error } {
+    if (k % 32u64) != 0u64 {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "gpu_q4_gemv requires k % 32 == 0" }
+    }
+    if x.len() < k || out.len() < n || scales.len() < n * (k / 32u64) || packed.len() < n * (k / 2u64) {
+        fail marrow_core.Error.BufferTooSmall { expected: n * (k / 2u64), actual: packed.len() }
+    }
+    Sys.gpu_q4_gemv(backend, n, k, x, scales, packed, mut out) == 0i32
+}
+
+/// GPU fused SwiGLU in-place (`gate[i] = silu(gate[i]) * up[i]`). Returns `true` if run on GPU.
+pub fn try_gpu_swiglu_inplace(
+    backend: i32,
+    n: u64,
+    mut gate: [f32],
+    up: [f32],
+) -> bool needs { Sys } fails { marrow_core.Error } {
+    if gate.len() < n || up.len() < n {
+        fail marrow_core.Error.BufferTooSmall { expected: n, actual: gate.len() }
+    }
+    Sys.gpu_swiglu_inplace(backend, n, mut gate, up) == 0i32
+}
+
+/// GPU fused decode-position RoPE in-place on `[n_heads, head_dim]`. Returns `true` if run on GPU.
+pub fn try_gpu_rope_pos(
+    backend: i32,
+    n_heads: u64,
+    head_dim: u64,
+    pos: u64,
+    theta_base: f32,
+    neox: bool,
+    mut x: [f32],
+) -> bool needs { Sys } fails { marrow_core.Error } {
+    if x.len() < n_heads * head_dim {
+        fail marrow_core.Error.BufferTooSmall { expected: n_heads * head_dim, actual: x.len() }
+    }
+    Sys.gpu_rope_pos(backend, n_heads, head_dim, pos, theta_base, if neox { 1i32 } else { 0i32 }, mut x) == 0i32
+}
+
 pub fn query_device_name(backend_code: i32) -> str needs { Sys } {
     let buf = Vec.filled<u8>(160u64, 0u8)
     let len = Sys.device_name(backend_code, mut buf, 160u64)

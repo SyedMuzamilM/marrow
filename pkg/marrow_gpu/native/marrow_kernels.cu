@@ -409,4 +409,99 @@ __global__ void marrow_cuda_lion(
     m[i] = b2 * mi + (1.0f - b2) * g;
 }
 
+// Warp-reduced Q8_0 GEMV: 1 warp (32 threads) per output row.
+// Coalesced 32-byte loads across lanes; `k` must be a multiple of 32.
+__global__ void marrow_cuda_q8_gemv(
+    const float* __restrict__ X,
+    const float* __restrict__ scales,
+    const signed char* __restrict__ quants,
+    float* __restrict__ out,
+    unsigned int N, unsigned int K)
+{
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int warp_in_block = threadIdx.x >> 5;
+    unsigned int row = blockIdx.x * (blockDim.x >> 5) + warp_in_block;
+    if (row >= N) return;
+
+    unsigned int blocks_per_row = K >> 5;
+    unsigned long long s_base = (unsigned long long)row * blocks_per_row;
+    unsigned long long q_base = (unsigned long long)row * K;
+    float acc = 0.0f;
+    for (unsigned int bk = 0u; bk < blocks_per_row; ++bk) {
+        unsigned int col = (bk << 5) + lane;
+        float wv = (float)quants[q_base + col] * scales[s_base + bk];
+        acc = fmaf(X[col], wv, acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0u) out[row] = acc;
+}
+
+// Warp-reduced Q4_0 GEMV: 1 warp (32 threads) per output row (Marrow interleaved nibbles).
+// Each lane loads 1 nibble (signed = nib - 8) per 32-element block; `k` must be a multiple of 32.
+__global__ void marrow_cuda_q4_gemv(
+    const float* __restrict__ X,
+    const float* __restrict__ scales,
+    const unsigned char* __restrict__ packed,
+    float* __restrict__ out,
+    unsigned int N, unsigned int K)
+{
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int warp_in_block = threadIdx.x >> 5;
+    unsigned int row = blockIdx.x * (blockDim.x >> 5) + warp_in_block;
+    if (row >= N) return;
+
+    unsigned int blocks_per_row = K >> 5;
+    unsigned long long s_base = (unsigned long long)row * blocks_per_row;
+    unsigned long long p_base = s_base << 4;
+    unsigned int pair = lane >> 1;
+    unsigned int is_hi = lane & 1u;
+    float acc = 0.0f;
+    for (unsigned int bk = 0u; bk < blocks_per_row; ++bk) {
+        unsigned char pb = packed[p_base + ((unsigned long long)bk << 4) + pair];
+        int nib = is_hi ? (int)((pb >> 4) & 0x0Fu) : (int)(pb & 0x0Fu);
+        float wv = (float)(nib - 8) * scales[s_base + bk];
+        acc = fmaf(X[(bk << 5) + lane], wv, acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0u) out[row] = acc;
+}
+
+// Fused SwiGLU in-place: gate[i] = silu(gate[i]) * up[i]
+__global__ void marrow_cuda_swiglu(
+    float* __restrict__ gate,
+    const float* __restrict__ up,
+    unsigned long long n)
+{
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = gate[i];
+    float sig = 1.0f / (1.0f + expf(fminf(fmaxf(-g, -80.0f), 80.0f)));
+    gate[i] = (g * sig) * up[i];
+}
+
+// Fused single-position RoPE in-place on [n_heads, head_dim] (neox: 0=interleaved, 1=half-split)
+__global__ void marrow_cuda_rope_pos(
+    float* __restrict__ x,
+    unsigned int n_heads, unsigned int head_dim, unsigned int pos,
+    float theta_base, int neox)
+{
+    unsigned int half = head_dim >> 1;
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = n_heads * half;
+    if (idx >= total) return;
+    unsigned int h = idx / half;
+    unsigned int p = idx % half;
+    float exponent = (2.0f * (float)p) / (float)head_dim;
+    float angle = (float)pos / powf(theta_base, exponent);
+    float c = cosf(angle);
+    float s = sinf(angle);
+    unsigned int base = h * head_dim;
+    unsigned int i0 = neox ? (base + p) : (base + 2u * p);
+    unsigned int i1 = neox ? (base + half + p) : (base + 2u * p + 1u);
+    float v0 = x[i0];
+    float v1 = x[i1];
+    x[i0] = v0 * c - v1 * s;
+    x[i1] = v0 * s + v1 * c;
+}
+
 } // extern "C"
