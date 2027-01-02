@@ -413,15 +413,19 @@ priv fn par_matvec_prequant(
     }
 }
 
-/// Batched multi-core projection for prefill (`seq` tokens at once).
+/// Batched multi-core projection for prefill / speculative verify (`seq` tokens at once).
+/// Dispatches small batches (`2 <= seq < 4 * threads`) to column-sharded multi-row kernels so
+/// every CPU core stays 100% utilized and weight rows are read from DRAM once across all `seq` tokens.
 priv fn par_matmul_weight(
     w: WeightMatrix,
     seq: u64,
     x: [f32],
     mut q8s: marrow_quant.Q8ActScratch,
     mut q4s: marrow_quant.Q4ActScratch,
+    mut col_tmp: [f32],
     mut out: [f32],
 ) needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    let w_threads = std.tasks.Tasks.width()
     match w {
         .Fp32 { rows, cols, data } => {
             par_fp32_matmul_t(seq, rows, cols, x, data, mut out)?
@@ -430,10 +434,20 @@ priv fn par_matmul_weight(
             marrow_quant.par_f16_matmul_t_into(seq, rows, cols, x, tensor, mut out)?
         },
         .Q8 { rows, cols, tensor } => {
-            marrow_quant.par_q8_matmul_t_into(seq, rows, cols, x, tensor, mut q8s, mut out)?
+            if seq >= 2u64 && seq < w_threads * 4u64 && col_tmp.len() >= seq * rows {
+                marrow_quant.q8_quantize_acts(seq, cols, x, mut q8s)?
+                marrow_quant.par_q8_matmul_col_sharded_into(seq, rows, cols, tensor, q8s, mut col_tmp, mut out)?
+            } else {
+                marrow_quant.par_q8_matmul_t_into(seq, rows, cols, x, tensor, mut q8s, mut out)?
+            }
         },
         .Q4 { rows, cols, tensor } => {
-            marrow_quant.par_q4_matmul_t_into(seq, rows, cols, x, tensor, mut q4s, mut out)?
+            if seq >= 2u64 && seq < w_threads * 4u64 && col_tmp.len() >= seq * rows {
+                marrow_quant.q4_quantize_acts(seq, cols, x, mut q4s)?
+                marrow_quant.par_q4_matmul_col_sharded_into(seq, rows, cols, tensor, q4s, mut col_tmp, mut out)?
+            } else {
+                marrow_quant.par_q4_matmul_t_into(seq, rows, cols, x, tensor, mut q4s, mut out)?
+            }
         },
     }
 }
@@ -643,8 +657,10 @@ priv fn par_matmul_prequant(
     mut q4s: marrow_quant.Q4ActScratch,
     mut q8_ready: bool,
     mut q4_ready: bool,
+    mut col_tmp: [f32],
     mut out: [f32],
 ) needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    let w_threads = std.tasks.Tasks.width()
     match w {
         .Fp32 { rows, cols, data } => {
             par_fp32_matmul_t(seq, rows, cols, x, data, mut out)?
@@ -657,14 +673,22 @@ priv fn par_matmul_prequant(
                 marrow_quant.q8_quantize_acts(seq, cols, x, mut q8s)?
                 q8_ready = true
             }
-            marrow_quant.par_q8_matmul_prequant_into(seq, rows, cols, tensor, q8s, mut out)?
+            if seq >= 2u64 && seq < w_threads * 4u64 && col_tmp.len() >= seq * rows {
+                marrow_quant.par_q8_matmul_col_sharded_into(seq, rows, cols, tensor, q8s, mut col_tmp, mut out)?
+            } else {
+                marrow_quant.par_q8_matmul_prequant_into(seq, rows, cols, tensor, q8s, mut out)?
+            }
         },
         .Q4 { rows, cols, tensor } => {
             if !q4_ready {
                 marrow_quant.q4_quantize_acts(seq, cols, x, mut q4s)?
                 q4_ready = true
             }
-            marrow_quant.par_q4_matmul_prequant_into(seq, rows, cols, tensor, q4s, mut out)?
+            if seq >= 2u64 && seq < w_threads * 4u64 && col_tmp.len() >= seq * rows {
+                marrow_quant.par_q4_matmul_col_sharded_into(seq, rows, cols, tensor, q4s, mut col_tmp, mut out)?
+            } else {
+                marrow_quant.par_q4_matmul_prequant_into(seq, rows, cols, tensor, q4s, mut out)?
+            }
         },
     }
 }
@@ -704,6 +728,7 @@ pub struct LlmState {
     pub gate: Vec<f32>
     pub up: Vec<f32>
     pub logits: Vec<f32>
+    pub small_batch_tmp: Vec<f32>
     pub q8_scratch: marrow_quant.Q8ActScratch
     pub q4_scratch: marrow_quant.Q4ActScratch
 }
@@ -721,6 +746,8 @@ pub fn LlmState.new_with_kv(cfg: LlmConfig, max_prefill: u64, kv_dtype: KvDtype)
     } else {
         if cfg.d_ff > qd { cfg.d_ff } else { qd }
     }
+    let max_out_n = if cfg.vocab_size > max_k { cfg.vocab_size } else { max_k }
+    let small_m_cap = if mp > 16u64 { 16u64 } else { mp }
     let is_f32 = kv_dtype == .Fp32
     let is_f16 = kv_dtype == .F16
     let is_q8 = kv_dtype == .Q8
@@ -757,6 +784,7 @@ pub fn LlmState.new_with_kv(cfg: LlmConfig, max_prefill: u64, kv_dtype: KvDtype)
         gate: Vec.filled<f32>(mp * cfg.d_ff, 0.0f32),
         up: Vec.filled<f32>(mp * cfg.d_ff, 0.0f32),
         logits: Vec.filled<f32>(cfg.vocab_size, 0.0f32),
+        small_batch_tmp: Vec.filled<f32>(small_m_cap * max_out_n, 0.0f32),
         q8_scratch: marrow_quant.Q8ActScratch.new(mp, max_k),
         q4_scratch: marrow_quant.Q4ActScratch.new(mp, max_k),
     }
@@ -1171,9 +1199,9 @@ pub fn LlmModel.par_prefill(
             marrow_core.pure_rmsnorm_fwd(seq, d, c.rms_eps, st.x, m.blocks[l].norm1_gamma, mut st.xb, mut st.rstd)?
             let qkv_q8 = false
             let qkv_q4 = false
-            par_matmul_prequant(m.blocks[l].wq, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.q)?
-            par_matmul_prequant(m.blocks[l].wk, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.k)?
-            par_matmul_prequant(m.blocks[l].wv, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.v)?
+            par_matmul_prequant(m.blocks[l].wq, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.small_batch_tmp, mut st.q)?
+            par_matmul_prequant(m.blocks[l].wk, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.small_batch_tmp, mut st.k)?
+            par_matmul_prequant(m.blocks[l].wv, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.small_batch_tmp, mut st.v)?
             if m.blocks[l].has_qkv_bias {
                 for t in 0u64..seq {
                     let qoff = t * qd
@@ -1249,16 +1277,16 @@ pub fn LlmModel.par_prefill(
                 }
             }
 
-            par_matmul_weight(m.blocks[l].wo, seq, st.att_out, mut st.q8_scratch, mut st.q4_scratch, mut st.xb2)?
+            par_matmul_weight(m.blocks[l].wo, seq, st.att_out, mut st.q8_scratch, mut st.q4_scratch, mut st.small_batch_tmp, mut st.xb2)?
             marrow_core.pure_add_inplace(mut st.x, st.xb2, seq * d)
 
             marrow_core.pure_rmsnorm_fwd(seq, d, c.rms_eps, st.x, m.blocks[l].norm2_gamma, mut st.xb, mut st.rstd)?
             let ffn_q8 = false
             let ffn_q4 = false
-            par_matmul_prequant(m.blocks[l].w_gate, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut ffn_q8, mut ffn_q4, mut st.gate)?
-            par_matmul_prequant(m.blocks[l].w_up, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut ffn_q8, mut ffn_q4, mut st.up)?
+            par_matmul_prequant(m.blocks[l].w_gate, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut ffn_q8, mut ffn_q4, mut st.small_batch_tmp, mut st.gate)?
+            par_matmul_prequant(m.blocks[l].w_up, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut ffn_q8, mut ffn_q4, mut st.small_batch_tmp, mut st.up)?
             marrow_core.pure_swiglu_inplace(mut st.gate, st.up, seq * ff)?
-            par_matmul_weight(m.blocks[l].w_down, seq, st.gate, mut st.q8_scratch, mut st.q4_scratch, mut st.xb2)?
+            par_matmul_weight(m.blocks[l].w_down, seq, st.gate, mut st.q8_scratch, mut st.q4_scratch, mut st.small_batch_tmp, mut st.xb2)?
             marrow_core.pure_add_inplace(mut st.x, st.xb2, seq * d)
         }
 
@@ -1365,9 +1393,9 @@ pub fn LlmModel.par_forward_batch_logits(
         marrow_core.pure_rmsnorm_fwd(seq, d, c.rms_eps, st.x, m.blocks[l].norm1_gamma, mut st.xb, mut st.rstd)?
         let qkv_q8 = false
         let qkv_q4 = false
-        par_matmul_prequant(m.blocks[l].wq, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.q)?
-        par_matmul_prequant(m.blocks[l].wk, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.k)?
-        par_matmul_prequant(m.blocks[l].wv, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.v)?
+        par_matmul_prequant(m.blocks[l].wq, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.small_batch_tmp, mut st.q)?
+        par_matmul_prequant(m.blocks[l].wk, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.small_batch_tmp, mut st.k)?
+        par_matmul_prequant(m.blocks[l].wv, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut qkv_q8, mut qkv_q4, mut st.small_batch_tmp, mut st.v)?
         if m.blocks[l].has_qkv_bias {
             for t in 0u64..seq {
                 let qoff = t * qd
@@ -1443,25 +1471,25 @@ pub fn LlmModel.par_forward_batch_logits(
             }
         }
 
-        par_matmul_weight(m.blocks[l].wo, seq, st.att_out, mut st.q8_scratch, mut st.q4_scratch, mut st.xb2)?
+        par_matmul_weight(m.blocks[l].wo, seq, st.att_out, mut st.q8_scratch, mut st.q4_scratch, mut st.small_batch_tmp, mut st.xb2)?
         marrow_core.pure_add_inplace(mut st.x, st.xb2, seq * d)
 
         marrow_core.pure_rmsnorm_fwd(seq, d, c.rms_eps, st.x, m.blocks[l].norm2_gamma, mut st.xb, mut st.rstd)?
         let ffn_q8 = false
         let ffn_q4 = false
-        par_matmul_prequant(m.blocks[l].w_gate, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut ffn_q8, mut ffn_q4, mut st.gate)?
-        par_matmul_prequant(m.blocks[l].w_up, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut ffn_q8, mut ffn_q4, mut st.up)?
+        par_matmul_prequant(m.blocks[l].w_gate, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut ffn_q8, mut ffn_q4, mut st.small_batch_tmp, mut st.gate)?
+        par_matmul_prequant(m.blocks[l].w_up, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut ffn_q8, mut ffn_q4, mut st.small_batch_tmp, mut st.up)?
         marrow_core.pure_swiglu_inplace(mut st.gate, st.up, seq * ff)?
-        par_matmul_weight(m.blocks[l].w_down, seq, st.gate, mut st.q8_scratch, mut st.q4_scratch, mut st.xb2)?
+        par_matmul_weight(m.blocks[l].w_down, seq, st.gate, mut st.q8_scratch, mut st.q4_scratch, mut st.small_batch_tmp, mut st.xb2)?
         marrow_core.pure_add_inplace(mut st.x, st.xb2, seq * d)
     }
 
     // Batched final RMSNorm + batched LM head across ALL `seq` rows!
     marrow_core.pure_rmsnorm_fwd(seq, d, c.rms_eps, st.x, m.final_norm, mut st.xb, mut st.rstd)?
     if m.has_lm_head {
-        par_matmul_weight(m.lm_head, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut out_logits)?
+        par_matmul_weight(m.lm_head, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut st.small_batch_tmp, mut out_logits)?
     } else {
-        par_matmul_weight(m.tok_emb, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut out_logits)?
+        par_matmul_weight(m.tok_emb, seq, st.xb, mut st.q8_scratch, mut st.q4_scratch, mut st.small_batch_tmp, mut out_logits)?
     }
     st.pos = start_pos + seq
 }
