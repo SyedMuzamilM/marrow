@@ -40,7 +40,9 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out_line("  marrow info                                    Hardware, Metal/CUDA/AMX & RSS telemetry")
     out_line("  marrow doctor [--json]                         System & runtime diagnostic check")
     out_line("  marrow run --model FILE.gguf [--prompt TEXT] [--max-tokens N] [--ctx N] [--temp F] [--top-k K] [--top-p P] [--min-p M] [--rep-penalty R] [--kv-f16|--kv-q8|--kv-q4] [--spec] [--spec-draft N] [--seed S]")
-    out_line("  marrow bench-llm [--size 15m|42m|110m|1.1b|1.5b|1.7b] [--quant fp32|f16|q8|q4|all] [--tokens N] [--prompt-len P] [--kv-f16|--kv-q8|--kv-q4] [--spec] [--spec-draft N]")
+    out_line("  marrow serve --model FILE.gguf [--port 8080] [--host 127.0.0.1] [--ctx 2048] [--kv-f16|--kv-q8|--kv-q4] [--spec]")
+    out_line("  marrow ppl --model FILE.gguf --file TEXT.txt [--ctx 512] [--kv-f16|--kv-q8|--kv-q4] [--json]")
+    out_line("  marrow bench-llm [--size 15m|42m|110m|1.1b|1.5b|1.7b] [--quant fp32|f16|q8|q4|all] [--tokens N] [--prompt-len P] [--kv-f16|--kv-q8|--kv-q4] [--spec] [--json]")
     out_line("  marrow train-mlp [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw] [--epochs N]")
     out_line("  marrow train-gpt [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw] [--steps N] [--save FILE]")
     out_line("  marrow demo-lora                               QLoRA Q8_0 + Rank-4 low-memory fine-tuning demo")
@@ -630,6 +632,7 @@ priv fn bench_one_llm_quant(
     kv_dtype: marrow_nn.KvDtype,
     use_spec: bool,
     spec_draft: u64,
+    as_json: bool,
 ) needs { std.sys.Stdio, std.tasks.Tasks } fails { marrow_core.Error } {
     let model = marrow_nn.LlmModel.random(cfg, kind, 1337u64)?
     let prefill_cap = if use_spec && spec_draft + 1u64 > prompt_len { spec_draft + 1u64 } else { prompt_len }
@@ -702,12 +705,67 @@ priv fn bench_one_llm_quant(
     let ms_tok = (t_dec_ns.to_f64() / decode_tokens.to_f64()) / 1_000_000.0
     let peak = std.perf.peak_rss_bytes() ?? 0u64
 
+    if as_json {
+        let sp_s = if use_spec { "true" } else { "false" }
+        out_line("{\"quant\":\"${label}\",\"kv\":\"${kv_dtype_label(kv_dtype)}\",\"spec\":${sp_s},\"weight_bytes\":${model.weight_bytes()},\"kv_bytes\":${st.kv_cache_bytes()},\"peak_rss_bytes\":${peak},\"prompt_len\":${prompt_len},\"decode_tokens\":${decode_tokens},\"prefill_tps\":${fmt_fixed2(pf_tps)},\"ttft_ms\":${fmt_fixed2(pf_ms)},\"decode_tps\":${fmt_fixed2(dec_tps)},\"ms_per_tok\":${fmt_fixed2(ms_tok)},\"decode_heap_allocs\":${allocs_delta},\"spec_accepted\":${spec_stats.total_accepted},\"spec_drafted\":${spec_stats.total_drafted}}")
+        return
+    }
+
     out_line("  [${label}] Weights: ${fmt_mib(model.weight_bytes())} | KV(${kv_dtype_label(kv_dtype)}): ${fmt_mib(st.kv_cache_bytes())} | Peak RSS: ${fmt_mib(peak)}")
     out_line("         Prefill (${prompt_len} tok): ${fmt_fixed2(pf_tps)} tok/s (${fmt_fixed2(pf_ms)} ms TTFT) | Decode (${decode_tokens} tok): ${fmt_fixed2(dec_tps)} tok/s (${fmt_fixed2(ms_tok)} ms/tok) | Heap Allocs: ${allocs_delta}")
     if use_spec && spec_stats.steps > 0u64 {
         let tps_step = spec_stats.total_emitted.to_f64() / spec_stats.steps.to_f64()
         out_line("         Speculative: accepted ${spec_stats.total_accepted}/${spec_stats.total_drafted} drafts | ${fmt_fixed2(tps_step)} tok/step over ${spec_stats.steps} steps")
     }
+}
+
+priv fn run_ppl_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { marrow_core.Error } {
+    let model_path = parse_flag_str(rest, "--model", "")
+    let file_path = parse_flag_str(rest, "--file", "")
+    if model_path.is_empty() || file_path.is_empty() {
+        out_line("error: missing --model FILE.gguf or --file TEXT.txt")
+        out_line("usage: marrow ppl --model FILE.gguf --file TEXT.txt [--ctx 512] [--chunk 32] [--kv-f16|--kv-q8|--kv-q4] [--json]")
+        return
+    }
+    let ctx_override = parse_flag_u64(rest, "--ctx", 512u64)
+    let chunk_size = parse_flag_u64(rest, "--chunk", 32u64)
+    let kv_q4 = has_flag(rest, "--kv-q4")
+    let kv_q8 = has_flag(rest, "--kv-q8")
+    let kv_f16 = has_flag(rest, "--kv-f16")
+    let kv_dtype: marrow_nn.KvDtype = if kv_q4 { .Q4 } else if kv_q8 { .Q8 } else if kv_f16 { .F16 } else { .Fp32 }
+    let as_json = has_flag(rest, "--json")
+
+    let text_bytes = std.sys.Fs.read(file_path) catch {
+        _ => { out_line("error: failed to read text file ${file_path}"); return }
+    }
+    let text = std.text.from_utf8(text_bytes) catch { std.Malformed { .. } => "" }
+
+    let t_load0 = std.perf.now_ns()
+    let (model, tok) = marrow_io.par_load_gguf_llm(model_path) catch {
+        _ => { out_line("error: failed to load GGUF model ${model_path}"); return }
+    }
+    let load_ms = (std.perf.now_ns() - t_load0).to_f64() / 1_000_000.0
+    if ctx_override > 0u64 && ctx_override < model.cfg.max_seq {
+        model.cfg.max_seq = ctx_override
+    }
+    let ids = tok.encode(text, tok.add_bos)
+    let st = marrow_nn.LlmState.new_with_kv(model.cfg, chunk_size, kv_dtype)
+
+    let t0 = std.perf.now_ns()
+    let res = model.par_eval_perplexity(mut st, ids, chunk_size)?
+    let elapsed_ns = std.perf.now_ns() - t0
+    let sec = elapsed_ns.to_f64() / 1_000_000_000.0
+    let tps = if sec > 0.0 { res.targets.to_f64() / sec } else { 0.0 }
+
+    if as_json {
+        out_line("{\"model\":\"${model_path}\",\"file\":\"${file_path}\",\"kv\":\"${kv_dtype_label(kv_dtype)}\",\"ctx\":${model.cfg.max_seq},\"tokens\":${res.tokens},\"targets\":${res.targets},\"windows\":${res.windows},\"mean_nll\":${fmt_fixed2(res.mean_nll)},\"ppl\":${fmt_fixed2(res.ppl)},\"tok_per_sec\":${fmt_fixed2(tps)},\"load_ms\":${fmt_fixed2(load_ms)},\"kv_bytes\":${st.kv_cache_bytes()}}")
+        return
+    }
+    out_line("=== Marrow Exact Perplexity Evaluation ===")
+    out_line("  Model   : ${model_path} (loaded in ${fmt_fixed2(load_ms)} ms)")
+    out_line("  Dataset : ${file_path} (${res.tokens} tokens, ${res.targets} scored targets, ${res.windows} windows)")
+    out_line("  Config  : Ctx=${model.cfg.max_seq} | KV=${kv_dtype_label(kv_dtype)} (${fmt_mib(st.kv_cache_bytes())}) | Chunk=${chunk_size}")
+    out_line("  Result  : PPL = ${fmt_fixed2(res.ppl)} (mean NLL = ${fmt_fixed2(res.mean_nll)} nats) | Speed = ${fmt_fixed2(tps)} tok/s")
 }
 
 priv fn run_bench_llm(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks } fails { marrow_core.Error } {
@@ -721,6 +779,7 @@ priv fn run_bench_llm(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks } fail
     let kv_dtype: marrow_nn.KvDtype = if kv_q4 { .Q4 } else if kv_q8 { .Q8 } else if kv_f16 { .F16 } else { .Fp32 }
     let use_spec = has_flag(rest, "--spec")
     let spec_draft = parse_flag_u64(rest, "--spec-draft", 5u64)
+    let as_json = has_flag(rest, "--json")
 
     let cfg = if size == "1.7b" || size == "qwen3" {
         marrow_nn.LlmConfig.qwen3_1_7b()
@@ -737,24 +796,26 @@ priv fn run_bench_llm(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks } fail
     }
 
     let threads = std.tasks.Tasks.width()
-    out_line("=======================================================================")
-    out_line("  MARROW LLM INFERENCE BENCHMARK — Blood 0.0.30 (${threads} CPU threads)")
-    out_line("=======================================================================")
-    out_line("  Model Preset : Llama-${size} (${cfg.n_layers}L, D=${cfg.d_model}, FF=${cfg.d_ff}, H=${cfg.n_heads}/${cfg.n_kv_heads}, V=${cfg.vocab_size})")
-    out_line("  Workload     : Prefill ${prompt_len} tokens -> Decode ${decode_tokens} tokens | KV-Cache: ${kv_dtype_label(kv_dtype)}${if use_spec { " | Spec: N-gram(draft=${spec_draft})" } else { "" }}")
-    out_line("")
+    if !as_json {
+        out_line("=======================================================================")
+        out_line("  MARROW LLM INFERENCE BENCHMARK — Blood 0.0.30 (${threads} CPU threads)")
+        out_line("=======================================================================")
+        out_line("  Model Preset : Llama-${size} (${cfg.n_layers}L, D=${cfg.d_model}, FF=${cfg.d_ff}, H=${cfg.n_heads}/${cfg.n_kv_heads}, V=${cfg.vocab_size})")
+        out_line("  Workload     : Prefill ${prompt_len} tokens -> Decode ${decode_tokens} tokens | KV-Cache: ${kv_dtype_label(kv_dtype)}${if use_spec { " | Spec: N-gram(draft=${spec_draft})" } else { "" }}")
+        out_line("")
+    }
 
     if quant == "fp32" || quant == "all" {
-        bench_one_llm_quant("FP32", cfg, .Fp32, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft)?
+        bench_one_llm_quant("FP32", cfg, .Fp32, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft, as_json)?
     }
     if quant == "f16" || quant == "all" {
-        bench_one_llm_quant("F16 ", cfg, .F16, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft)?
+        bench_one_llm_quant("F16 ", cfg, .F16, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft, as_json)?
     }
     if quant == "q8" || quant == "all" {
-        bench_one_llm_quant("Q8_0", cfg, .Q8, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft)?
+        bench_one_llm_quant("Q8_0", cfg, .Q8, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft, as_json)?
     }
     if quant == "q4" || quant == "all" {
-        bench_one_llm_quant("Q4_0", cfg, .Q4, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft)?
+        bench_one_llm_quant("Q4_0", cfg, .Q4, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft, as_json)?
     }
 }
 
@@ -775,6 +836,8 @@ pub fn main() -> u8 {
                 "info" => provide { marrow_gpu.AutoGpu } { run_info() },
                 "doctor" => provide { std.tasks.PoolTasks, marrow_gpu.AutoGpu } { run_doctor(rest) },
                 "run" => provide { std.tasks.PoolTasks } { run_llm_cli(rest)? },
+                "serve" => provide { std.tasks.PoolTasks } { run_serve_cli(rest)? },
+                "ppl" => provide { std.tasks.PoolTasks } { run_ppl_cli(rest)? },
                 "bench-llm" => provide { std.tasks.PoolTasks } { run_bench_llm(rest)? },
                 "train-mlp" => {
                     let epochs = parse_flag_u64(rest, "--epochs", 150u64)
