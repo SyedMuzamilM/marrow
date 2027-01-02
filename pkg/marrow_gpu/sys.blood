@@ -97,4 +97,31 @@ pub shareable extern service Sys {
         @ptr mut param: [f32], @ptr grad: [f32], @ptr mut m_buf: [f32],
         lr: f32, beta1: f32, beta2: f32, weight_decay: f32,
     ) -> i32 = "marrow_native_gpu_lion_step";
+
+    priv fn gpu_q8_gemv(
+        backend: i32,
+        n: u64, k: u64,
+        @ptr x: [f32], @ptr scales: [f32], @ptr quants: [i8],
+        @ptr mut out: [f32],
+    ) -> i32 = "marrow_native_gpu_q8_gemv";
+
+    priv fn gpu_q4_gemv(
+        backend: i32,
+        n: u64, k: u64,
+        @ptr x: [f32], @ptr scales: [f32], @ptr packed: [u8],
+        @ptr mut out: [f32],
+    ) -> i32 = "marrow_native_gpu_q4_gemv";
+
+    priv fn gpu_swiglu_inplace(
+        backend: i32,
+        n: u64,
+        @ptr mut gate: [f32], @ptr up: [f32],
+    ) -> i32 = "marrow_native_gpu_swiglu_inplace";
+
+    priv fn gpu_rope_pos(
+        backend: i32,
+        n_heads: u64, head_dim: u64, pos: u64,
+        theta_base: f32, neox: i32,
+        @ptr mut x: [f32],
+    ) -> i32 = "marrow_native_gpu_rope_pos";
 }

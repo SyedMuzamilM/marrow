@@ -580,3 +580,68 @@ test "resident gpu buffer download, upload, and free synchronize implicitly with
         dc.free()
     }
 }
+
+test "gpu llm decode wrappers enforce bounds and match cpu when gpu is present" {
+    provide { Sys } {
+        let x = Vec.filled<f32>(32u64, 1.0f32)
+        let scales = Vec.filled<f32>(2u64, 0.5f32)
+        let quants = Vec.filled<i8>(64u64, 2i8)
+        let packed = Vec.filled<u8>(32u64, 0xAAu8) // nibble 10 -> signed +2
+        let out = Vec.filled<f32>(2u64, 0.0f32)
+
+        // Non-multiple-of-32 K must fail with InvalidQuantBlock
+        let bad_k = try {
+            let _ = try_gpu_q8_gemv(BACKEND_CUDA, 2u64, 30u64, x, scales, quants, mut out)?
+            true
+        } catch {
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            _ => true,
+        }
+        assert !bad_k
+
+        // Active backend (if any) produces exact dot product 32 * 1.0 * (2 * 0.5) = 32.0
+        let active = if metal_available() {
+            BACKEND_METAL
+        } else if cuda_available() {
+            BACKEND_CUDA
+        } else {
+            0i32
+        }
+        let ran_q8 = try_gpu_q8_gemv(active, 2u64, 32u64, x, scales, quants, mut out)?
+        if active == 0i32 {
+            assert !ran_q8
+        } else if ran_q8 {
+            assert std.f32.abs(out[0u64] - 32.0f32) < 1.0e-3f32
+            assert std.f32.abs(out[1u64] - 32.0f32) < 1.0e-3f32
+        }
+
+        let out4 = Vec.filled<f32>(2u64, 0.0f32)
+        let ran_q4 = try_gpu_q4_gemv(active, 2u64, 32u64, x, scales, packed, mut out4)?
+        if active == 0i32 {
+            assert !ran_q4
+        } else if ran_q4 {
+            assert std.f32.abs(out4[0u64] - 32.0f32) < 1.0e-3f32
+            assert std.f32.abs(out4[1u64] - 32.0f32) < 1.0e-3f32
+        }
+
+        let gate = Vec.filled<f32>(8u64, 1.0f32)
+        let up = Vec.filled<f32>(8u64, 2.0f32)
+        let ran_sw = try_gpu_swiglu_inplace(active, 8u64, mut gate, up)?
+        if active == 0i32 {
+            assert !ran_sw
+        } else if ran_sw {
+            let expected = (1.0f32 / (1.0f32 + std.f32.exp(-1.0f32))) * 2.0f32
+            assert std.f32.abs(gate[0u64] - expected) < 1.0e-4f32
+        }
+
+        let rope_v = Vec.filled<f32>(8u64, 1.0f32)
+        let ran_rope = try_gpu_rope_pos(active, 2u64, 4u64, 0u64, 10000.0f32, false, mut rope_v)?
+        if active == 0i32 {
+            assert !ran_rope
+        } else if ran_rope {
+            // pos=0 -> identity rotation (cos=1, sin=0)
+            assert std.f32.abs(rope_v[0u64] - 1.0f32) < 1.0e-5f32
+        }
+    }
+}
+
