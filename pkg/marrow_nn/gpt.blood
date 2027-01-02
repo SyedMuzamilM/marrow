@@ -207,6 +207,36 @@ pub fn TransformerBlock.zero_grad(mut blk: TransformerBlock) {
     blk.w_down.zero_grad()
 }
 
+pub fn TransformerBlock.ensure_grad(mut blk: TransformerBlock) {
+    blk.norm1.gamma.ensure_grad()
+    blk.wq.ensure_grad()
+    blk.wk.ensure_grad()
+    blk.wv.ensure_grad()
+    blk.wo.ensure_grad()
+    blk.norm2.gamma.ensure_grad()
+    blk.w_gate.ensure_grad()
+    blk.w_up.ensure_grad()
+    blk.w_down.ensure_grad()
+}
+
+pub fn TransformerBlock.release_grad(mut blk: TransformerBlock) {
+    blk.norm1.gamma.release_grad()
+    blk.wq.release_grad()
+    blk.wk.release_grad()
+    blk.wv.release_grad()
+    blk.wo.release_grad()
+    blk.norm2.gamma.release_grad()
+    blk.w_gate.release_grad()
+    blk.w_up.release_grad()
+    blk.w_down.release_grad()
+}
+
+pub fn TransformerBlock.grad_bytes(blk: TransformerBlock) -> u64 {
+    blk.norm1.gamma.grad_bytes() + blk.wq.grad_bytes() + blk.wk.grad_bytes() +
+    blk.wv.grad_bytes() + blk.wo.grad_bytes() + blk.norm2.gamma.grad_bytes() +
+    blk.w_gate.grad_bytes() + blk.w_up.grad_bytes() + blk.w_down.grad_bytes()
+}
+
 pub fn TransformerBlock.step(mut blk: TransformerBlock, opt: OptimConfig, lr: f32, step_num: u64) needs { marrow_core.Compute } fails { marrow_core.Error } {
     blk.norm1.step(opt, lr, step_num)?
     blk.wq.step(opt, lr, step_num)?
@@ -563,12 +593,110 @@ pub fn MarrowGPT.train_step(
     // 8. Fused in-place optimizer step
     m.tok_emb.step(opt, lr, step_num)?
     m.final_norm.step(opt, lr, step_num)?
-    m.lm_head.step(opt, lr, step_num)?
+    m.lm_head.step_as_output(opt, lr, step_num)?
     for l in 0u64..m.blocks.len() {
         m.blocks[l].step(opt, lr, step_num)?
     }
 
     loss
+}
+
+/// Current live resident gradient bytes across all parameters in `MarrowGPT`.
+pub fn MarrowGPT.grad_bytes(m: MarrowGPT) -> u64 {
+    let total = m.tok_emb.weight.grad_bytes() + m.final_norm.gamma.grad_bytes() + m.lm_head.grad_bytes()
+    for l in 0u64..m.blocks.len() {
+        total += m.blocks[l].grad_bytes()
+    }
+    total
+}
+
+/// Layer-wise **in-place** training step (`O(1)` peak gradient memory instead of `O(N_layers)`!):
+///
+/// Updates each Transformer layer's weights immediately during reverse-mode backpropagation
+/// and releases that layer's gradient buffers before proceeding to the previous layer!
+/// Returns `(loss, peak_grad_bytes_observed)` so callers can verify O(1) gradient memory.
+/// Best paired with `OptimConfig.apollo_mini` or `OptimConfig.scale` for near-SGD training RAM!
+pub fn MarrowGPT.train_step_inplace(
+    mut m: MarrowGPT,
+    tokens: [u32],
+    targets: [u32],
+    opt: OptimConfig,
+    lr: f32,
+    step_num: u64,
+) -> (f32, u64) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let seq = tokens.len()
+    let d = m.cfg.d_model
+    let ff = m.cfg.d_ff
+    let nh = m.cfg.n_heads
+    let hd = m.cfg.head_dim()
+    let td = seq * d
+
+    // Release any lingering gradient buffers so we start at 0 live grad bytes!
+    m.tok_emb.weight.release_grad()
+    m.final_norm.gamma.release_grad()
+    m.lm_head.release_grad()
+    for l in 0u64..m.blocks.len() {
+        m.blocks[l].release_grad()
+    }
+
+    // 1. Forward pass + Fused Softmax Cross-Entropy
+    m.forward(tokens)?
+    let loss = marrow_core.Compute.fused_softmax_ce(seq, m.cfg.vocab_size, m.logits, targets, mut m.dlogits, true)?
+    let peak_grad: u64 = 0u64
+
+    // 2. LM Head backward -> immediate in-place step -> release grad!
+    for i in 0u64..td { m.dx_cur[i] = 0.0f32; m.dx_next[i] = 0.0f32 }
+    m.lm_head.ensure_grad()
+    m.lm_head.backward(m.x_norm, m.dlogits, seq, mut m.dx_next, true)?
+    let g_now = m.grad_bytes()
+    if g_now > peak_grad { peak_grad = g_now }
+    if opt.grad_clip > 0.0f32 {
+        let gn = std.f64.sqrt(m.lm_head.w.grad_sq_norm()).to_f32()
+        if gn > opt.grad_clip { m.lm_head.w.scale_grad(opt.grad_clip / (gn + 1.0e-6f32)) }
+    }
+    m.lm_head.step_as_output(opt, lr, step_num)?
+    m.lm_head.release_grad()
+
+    // 3. Final RMSNorm backward -> immediate in-place step -> release grad!
+    m.final_norm.gamma.ensure_grad()
+    m.final_norm.backward(m.x_cur, m.final_rstd, m.dx_next, seq, mut m.dx_cur)?
+    m.final_norm.step(opt, lr, step_num)?
+    m.final_norm.gamma.release_grad()
+
+    // 4. Reverse layer-by-layer backward -> immediate in-place update -> release grad!
+    //    Only ONE Transformer block's gradients ever exist in RAM at any instant: O(1) vs O(N_layers)!
+    let l_idx = m.blocks.len()
+    while l_idx > 0u64 {
+        l_idx -= 1u64
+        m.blocks[l_idx].ensure_grad()
+        m.blocks[l_idx].backward_block(
+            seq, d, ff, nh, hd,
+            mut m.dx_cur, mut m.dx_next,
+            mut m.tmp_td1, mut m.tmp_td2, mut m.tmp_td3,
+            mut m.tmp_dq, mut m.tmp_dk, mut m.tmp_dv,
+            mut m.tmp_tff1, mut m.tmp_tff2,
+        )?
+        let blk_g = m.grad_bytes()
+        if blk_g > peak_grad { peak_grad = blk_g }
+        if opt.grad_clip > 0.0f32 {
+            let gn = std.f64.sqrt(m.blocks[l_idx].grad_sq_norm()).to_f32()
+            if gn > opt.grad_clip {
+                m.blocks[l_idx].scale_grad(opt.grad_clip / (gn + 1.0e-6f32))
+            }
+        }
+        m.blocks[l_idx].step(opt, lr, step_num)?
+        m.blocks[l_idx].release_grad()
+    }
+
+    // 5. Token Embedding backward -> immediate in-place step -> release grad!
+    m.tok_emb.weight.ensure_grad()
+    m.tok_emb.backward(tokens, m.dx_cur)?
+    let emb_g = m.grad_bytes()
+    if emb_g > peak_grad { peak_grad = emb_g }
+    m.tok_emb.step(opt, lr, step_num)?
+    m.tok_emb.weight.release_grad()
+
+    (loss, peak_grad)
 }
 
 /// Autoregressive text generation from a prompt token sequence!

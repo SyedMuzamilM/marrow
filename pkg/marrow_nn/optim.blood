@@ -1,9 +1,9 @@
-/// Trainable parameter container and memory-efficient optimizers (AdamW, Lion, SGD).
-///
-/// Key memory optimization:
-/// - `Param.v` (second moment) is allocated ONLY when using AdamW.
-/// - Choosing `OptimKind.Lion` or `OptimKind.Sgd` keeps `v` empty (0 bytes!), cutting
-///   optimizer state memory by 50% compared to PyTorch's default AdamW!
+/// Trainable parameter container and memory-efficient optimizers:
+/// - **AdamW**: full 1st & 2nd moments (`2x` param RAM)
+/// - **Lion**: single sign-momentum buffer (`1x` param RAM — 50% less than AdamW)
+/// - **APOLLO-Mini** (MLSys '25): SVD-free rank-1 random projection scaling (`O(min(R,C))` state — >95% less RAM than AdamW!)
+/// - **SCALE** (ICML '26): Stochastic Column-normalized Last-layer Momentum (`0 bytes` state on hidden layers, 1st moment only on output head — >90% less RAM than AdamW!)
+/// - **SGD**: momentum SGD (`1x` param RAM)
 namespace marrow_nn
 
 /// Optimizer algorithm selector.
@@ -15,6 +15,10 @@ pub enum OptimKind {
     Lion,
     /// SGD with momentum (1 state buffer per param).
     Sgd,
+    /// APOLLO-Mini (MLSys '25): SVD-free rank-1 random projection scaling (SGD-level RAM, AdamW quality!).
+    ApolloMini,
+    /// SCALE (ICML '26): Column-normalized gradient updates + momentum ONLY on output layer!
+    Scale,
 }
 
 /// Optimizer hyperparameters.
@@ -65,6 +69,32 @@ pub fn OptimConfig.sgd(lr: f32, momentum: f32 = 0.9f32, weight_decay: f32 = 0.0f
     }
 }
 
+/// APOLLO-Mini (MLSys '25): rank-1 random projection auxiliary state (`O(min(R, C))` bytes!).
+pub fn OptimConfig.apollo_mini(lr: f32, weight_decay: f32 = 0.01f32) -> OptimConfig {
+    OptimConfig {
+        kind: .ApolloMini,
+        lr: lr,
+        beta1: 0.9f32,
+        beta2: 0.999f32,
+        eps: 1.0e-8f32,
+        weight_decay: weight_decay,
+        grad_clip: 1.0f32,
+    }
+}
+
+/// SCALE (ICML '26): Stochastic Column-normalized Last-layer Momentum (0 bytes state on hidden layers!).
+pub fn OptimConfig.scale(lr: f32, weight_decay: f32 = 0.01f32) -> OptimConfig {
+    OptimConfig {
+        kind: .Scale,
+        lr: lr,
+        beta1: 0.9f32,
+        beta2: 0.0f32,
+        eps: 1.0e-8f32,
+        weight_decay: weight_decay,
+        grad_clip: 1.0f32,
+    }
+}
+
 /// Cosine annealing LR schedule with linear warmup.
 pub fn cosine_lr(step: u64, warmup: u64, total: u64, max_lr: f32, min_lr: f32) -> f32 {
     if step < warmup && warmup > 0u64 {
@@ -86,6 +116,9 @@ pub struct Param {
     pub grad: Vec<f32>
     pub m: Vec<f32>
     pub v: Vec<f32>
+    /// Tiny rank-1 auxiliary moment buffers for APOLLO-Mini (`O(min(rows, cols))` floats!).
+    pub aux_m: Vec<f32>
+    pub aux_v: Vec<f32>
 }
 
 pub fn Param.from_tensor(move t: marrow_core.Tensor) -> Param {
@@ -96,6 +129,8 @@ pub fn Param.from_tensor(move t: marrow_core.Tensor) -> Param {
         grad: Vec.filled<f32>(n, 0.0f32),
         m: [],
         v: [],
+        aux_m: [],
+        aux_v: [],
     }
 }
 
@@ -113,15 +148,35 @@ pub fn Param.numel(p: Param) -> u64 {
 
 /// Total resident bytes across weight + grad + allocated optimizer states.
 pub fn Param.resident_bytes(p: Param) -> u64 {
-    (p.data.len() + p.grad.len() + p.m.len() + p.v.len()) * 4u64
+    (p.data.len() + p.grad.len() + p.m.len() + p.v.len() + p.aux_m.len() + p.aux_v.len()) * 4u64
 }
 
-/// Optimizer state bytes ONLY (`m` + `v`).
+/// Optimizer state bytes ONLY (`m` + `v` + `aux_m` + `aux_v`).
 pub fn Param.optim_state_bytes(p: Param) -> u64 {
-    (p.m.len() + p.v.len()) * 4u64
+    (p.m.len() + p.v.len() + p.aux_m.len() + p.aux_v.len()) * 4u64
 }
 
-/// Zero gradients in place (0 heap allocations).
+/// Resident gradient buffer bytes ONLY (drops to `0` after `release_grad()` in layer-wise in-place training!).
+pub fn Param.grad_bytes(p: Param) -> u64 {
+    p.grad.len() * 4u64
+}
+
+/// Ensure gradient buffer is allocated and zeroed (used by O(1) layer-wise in-place backward!).
+pub fn Param.ensure_grad(mut p: Param) {
+    let n = p.data.len()
+    if p.grad.len() != n {
+        p.grad = Vec.filled<f32>(n, 0.0f32)
+    } else {
+        for i in 0u64..n { p.grad[i] = 0.0f32 }
+    }
+}
+
+/// Release gradient buffer immediately after an in-place layer update (reduces grad RAM from O(L) to O(1)!).
+pub fn Param.release_grad(mut p: Param) {
+    p.grad = []
+}
+
+/// Zero gradients in place (0 heap allocations when already allocated).
 pub fn Param.zero_grad(mut p: Param) {
     let n = p.grad.len()
     for i in 0u64..n {
@@ -146,28 +201,170 @@ pub fn Param.scale_grad(mut p: Param, scale: f32) {
     }
 }
 
-/// Run one fused optimizer update on `p` using the active `marrow_core.Compute` backend.
-pub fn step_param(
+/// APOLLO-Mini (MLSys '25): SVD-free rank-1 randomized projection adaptive scaling.
+/// Uses only `2 * min(rows, cols)` auxiliary floats (vs `2 * rows * cols` in AdamW!).
+@overflow(wrap)
+priv fn step_apollo_mini(
+    mut p: Param,
+    cfg: OptimConfig,
+    lr: f32,
+    step_num: u64,
+    wd: f32,
+) {
+    let n = p.data.len()
+    let rows: u64 = if p.shape.rank >= 2u8 && p.shape.d0 > 0u64 && p.shape.d1 > 0u64 {
+        p.shape.d0
+    } else {
+        1u64
+    }
+    let cols: u64 = if rows > 0u64 { n / rows } else { n }
+    let proj_dim = if rows <= cols { rows } else { cols }
+    let red_dim = if rows <= cols { cols } else { rows }
+
+    // Lazily allocate ONLY `2 * proj_dim` floats (rank-1 subspace state!)
+    if p.aux_m.len() != proj_dim {
+        p.aux_m = Vec.filled<f32>(proj_dim, 0.0f32)
+        p.aux_v = Vec.filled<f32>(proj_dim, 0.0f32)
+    }
+
+    // Refresh deterministic Rademacher projection every 200 steps (zero SVD, zero stored matrix!)
+    let seed = 0xA90110u64 ^ ((step_num / 200u64) * 0x9E3779B97F4A7C15u64) ^ (rows * 31u64 + cols)
+    let inv_sqrt_red = (1.0 / std.f64.sqrt(red_dim.to_f64())).to_f32()
+    let t = (if step_num == 0u64 { 1u64 } else { step_num }).to_f64().to_f32()
+    let bc1 = 1.0f32 - std.f32.pow(cfg.beta1, t)
+    let bc2 = 1.0f32 - std.f32.pow(cfg.beta2, t)
+
+    let g_proj_sq: f64 = 0.0
+    let u_proj_sq: f64 = 0.0
+
+    for i in 0u64..proj_dim {
+        let gp: f64 = 0.0
+        if rows <= cols {
+            let row_off = i * cols
+            for j in 0u64..cols {
+                let s = marrow_quant.rademacher_sign(seed, j) * inv_sqrt_red
+                gp = gp + p.grad[row_off + j].to_f64() * s.to_f64()
+            }
+        } else {
+            for r in 0u64..rows {
+                let s = marrow_quant.rademacher_sign(seed, r) * inv_sqrt_red
+                gp = gp + p.grad[r * cols + i].to_f64() * s.to_f64()
+            }
+        }
+        let gpf = gp.to_f32()
+        let mi = cfg.beta1 * p.aux_m[i] + (1.0f32 - cfg.beta1) * gpf
+        let vi = cfg.beta2 * p.aux_v[i] + (1.0f32 - cfg.beta2) * gpf * gpf
+        p.aux_m[i] = mi
+        p.aux_v[i] = vi
+        let m_hat = mi / bc1
+        let v_hat = vi / bc2
+        let ui = m_hat / (std.f32.sqrt(v_hat) + cfg.eps)
+        g_proj_sq = g_proj_sq + gp * gp
+        u_proj_sq = u_proj_sq + ui.to_f64() * ui.to_f64()
+    }
+
+    // Tensor-wise adaptive scaling factor `||u_proj|| / (||g_proj|| + eps)` (APOLLO-Mini)
+    let g_norm = std.f64.sqrt(g_proj_sq)
+    let u_norm = std.f64.sqrt(u_proj_sq)
+    let scale = if g_norm > 1.0e-12 {
+        let raw = (u_norm / (g_norm + cfg.eps.to_f64())).to_f32()
+        std.f32.clamp(raw, 0.0f32, 10.0f32)
+    } else {
+        1.0f32
+    }
+
+    let eff_lr = lr * scale
+    let decay = 1.0f32 - lr * wd
+    for i in 0u64..n {
+        p.data[i] = p.data[i] * decay - eff_lr * p.grad[i]
+    }
+}
+
+/// SCALE (ICML '26): Stochastic Column-normalized Last-layer Momentum.
+/// - Hidden layers (`is_output_layer == false`): ZERO momentum buffers (0 bytes optimizer state!).
+/// - Output layer (`is_output_layer == true`): 1st-order momentum (`p.m` only) + column normalization.
+@overflow(wrap)
+priv fn step_scale(
+    mut p: Param,
+    cfg: OptimConfig,
+    lr: f32,
+    wd: f32,
+    is_output_layer: bool,
+) {
+    let n = p.data.len()
+    let decay = 1.0f32 - lr * wd
+
+    // Optional 1st-order momentum ONLY on the output / LM-head layer (keeps hidden layers at 0 bytes!)
+    if is_output_layer {
+        if p.m.len() != n {
+            p.m = Vec.filled<f32>(n, 0.0f32)
+        }
+        for i in 0u64..n {
+            p.m[i] = cfg.beta1 * p.m[i] + (1.0f32 - cfg.beta1) * p.grad[i]
+        }
+    }
+
+    // 1D parameters (RMSNorm gammas, biases): RMS-normalized update with 0 extra state
+    if p.shape.rank < 2u8 || p.shape.d0 <= 1u64 || p.shape.d1 <= 1u64 {
+        let ss: f64 = 0.0
+        for i in 0u64..n {
+            let g = if is_output_layer { p.m[i] } else { p.grad[i] }
+            ss = ss + g.to_f64() * g.to_f64()
+        }
+        let rms = std.f64.sqrt(ss / n.to_f64()).to_f32() + cfg.eps
+        let inv = lr / rms
+        for i in 0u64..n {
+            let g = if is_output_layer { p.m[i] } else { p.grad[i] }
+            p.data[i] = p.data[i] * decay - inv * g
+        }
+        return
+    }
+
+    // 2D weight matrix `[rows, cols]`: column-wise L2 normalization (scale-invariant across hidden widths)
+    let rows = p.shape.d0
+    let cols = p.shape.d1
+    let row_scale = std.f64.sqrt(rows.to_f64()).to_f32()
+    for c in 0u64..cols {
+        let col_sq: f64 = 0.0
+        for r in 0u64..rows {
+            let idx = r * cols + c
+            let g = if is_output_layer { p.m[idx] } else { p.grad[idx] }
+            col_sq = col_sq + g.to_f64() * g.to_f64()
+        }
+        let col_rms = (std.f64.sqrt(col_sq).to_f32() / row_scale) + cfg.eps
+        let inv = lr / col_rms
+        for r in 0u64..rows {
+            let idx = r * cols + c
+            let g = if is_output_layer { p.m[idx] } else { p.grad[idx] }
+            p.data[idx] = p.data[idx] * decay - inv * g
+        }
+    }
+}
+
+/// Parameter role for layer-aware optimizers like SCALE (last-layer momentum only on `OutputHead`).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum ParamRole {
+    Hidden,
+    OutputHead,
+}
+
+/// Run one optimizer update on `p` (with `role` enabling SCALE last-layer momentum only on `OutputHead`).
+pub fn step_param_ex(
     mut p: Param,
     cfg: OptimConfig,
     lr_override: f32,
     step_num: u64,
     apply_wd: bool,
+    role: ParamRole,
 ) needs { marrow_core.Compute } fails { marrow_core.Error } {
     let n = p.data.len()
-    if n == 0u64 { return }
+    if n == 0u64 || p.grad.len() != n { return }
     let wd = if apply_wd { cfg.weight_decay } else { 0.0f32 }
-
-    // Lazily allocate `m` on first step
-    if p.m.len() != n {
-        p.m = Vec.filled<f32>(n, 0.0f32)
-    }
 
     match cfg.kind {
         .AdamW => {
-            if p.v.len() != n {
-                p.v = Vec.filled<f32>(n, 0.0f32)
-            }
+            if p.m.len() != n { p.m = Vec.filled<f32>(n, 0.0f32) }
+            if p.v.len() != n { p.v = Vec.filled<f32>(n, 0.0f32) }
             let t = step_num.to_f64().to_f32()
             let bc1 = 1.0f32 - std.f32.pow(cfg.beta1, t)
             let bc2 = 1.0f32 - std.f32.pow(cfg.beta2, t)
@@ -177,6 +374,7 @@ pub fn step_param(
             )?
         },
         .Lion => {
+            if p.m.len() != n { p.m = Vec.filled<f32>(n, 0.0f32) }
             // Notice: `p.v` stays empty (0 bytes) — 50% less optimizer memory!
             marrow_core.Compute.fused_lion_step(
                 mut p.data, p.grad, mut p.m,
@@ -184,6 +382,7 @@ pub fn step_param(
             )?
         },
         .Sgd => {
+            if p.m.len() != n { p.m = Vec.filled<f32>(n, 0.0f32) }
             for i in 0u64..n {
                 let g = p.grad[i] + wd * p.data[i]
                 let mi = cfg.beta1 * p.m[i] + g
@@ -191,5 +390,22 @@ pub fn step_param(
                 p.data[i] = p.data[i] - lr_override * mi
             }
         },
+        .ApolloMini => {
+            step_apollo_mini(mut p, cfg, lr_override, step_num, wd)
+        },
+        .Scale => {
+            step_scale(mut p, cfg, lr_override, wd, role == .OutputHead)
+        },
     }
+}
+
+/// Run one fused optimizer update on `p` using the active `marrow_core.Compute` backend.
+pub fn step_param(
+    mut p: Param,
+    cfg: OptimConfig,
+    lr_override: f32,
+    step_num: u64,
+    apply_wd: bool,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    step_param_ex(mut p, cfg, lr_override, step_num, apply_wd, .Hidden)?
 }

@@ -1,0 +1,322 @@
+/// Sparse Mixture-of-Experts (MoE) Runtime Layer (`caps: []`, zero steady-state heap allocs).
+///
+/// Implements DeepSeek-V3/V4, Qwen3-MoE, Mixtral, and Llama-4 style sparse MoE execution:
+/// - **Always-active shared experts** (`shared_experts`) + **sparse top-k routed experts**
+///   (`routed_experts`) stored in any `WeightMatrix` precision (`Fp32`, `F16`, `Q8`, `Q4`,
+///   `Mxfp4`, or `Ternary` BitNet b1.58!).
+/// - **Bandwidth skipping**: ONLY reads weights for the `top_k` selected experts per token
+///   (skipping 75%–95% of routed FFN DRAM traffic!), with exact execution telemetry (`MoeExecStats`).
+/// - **Multi-core execution (`par_forward_token`)** via `std.tasks.Tasks` with zero heap allocations.
+namespace marrow_nn
+
+/// Hyperparameters for a Sparse Mixture-of-Experts (MoE) FFN block.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct MoeConfig {
+    pub d_model: u64
+    pub d_ff_expert: u64
+    pub n_routed_experts: u64
+    pub top_k: u64
+    pub n_shared_experts: u64
+    pub d_ff_shared: u64
+    /// If true, uses sigmoid gating + L1 renormalization (DeepSeek-V3 style); else softmax top-k.
+    pub use_sigmoid_router: bool
+}
+
+/// One SwiGLU FFN expert (`gate`, `up`, `down`) supporting any `WeightKind` precision.
+pub struct MoeExpert {
+    pub w_gate: WeightMatrix
+    pub w_up: WeightMatrix
+    pub w_down: WeightMatrix
+}
+
+pub fn MoeExpert.bytes(e: MoeExpert) -> u64 {
+    e.w_gate.bytes() + e.w_up.bytes() + e.w_down.bytes()
+}
+
+/// Telemetry from a single sparse MoE forward pass proving inactive expert bandwidth was skipped.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct MoeExecStats {
+    pub experts_evaluated: u64
+    pub experts_skipped: u64
+    pub bytes_read: u64
+    pub total_weight_bytes: u64
+}
+
+/// Sparse Mixture-of-Experts layer: router + optional always-active shared experts + routed experts.
+pub struct MoeLayer {
+    pub cfg: MoeConfig
+    /// Router linear weights `[n_routed_experts, d_model]` (kept FP32 for exact routing stability).
+    pub router_w: Vec<f32>
+    pub shared_experts: Vec<MoeExpert>
+    pub routed_experts: Vec<MoeExpert>
+}
+
+pub fn MoeLayer.total_weight_bytes(m: MoeLayer) -> u64 {
+    let total = m.router_w.len() * 4u64
+    for i in 0u64..m.shared_experts.len() {
+        total += m.shared_experts[i].bytes()
+    }
+    for i in 0u64..m.routed_experts.len() {
+        total += m.routed_experts[i].bytes()
+    }
+    total
+}
+
+priv fn random_moe_expert(
+    d_model: u64,
+    d_ff: u64,
+    kind: WeightKind,
+    mut rng: std.rand.Rng,
+) -> MoeExpert fails { marrow_core.Error } {
+    let sd = (1.0 / std.f64.sqrt(d_model.to_f64())).to_f32()
+    let sff = (1.0 / std.f64.sqrt(d_ff.to_f64())).to_f32()
+    let tg = marrow_core.Tensor.randn(marrow_core.Shape.d2(d_ff, d_model), 0.0f32, sd, mut rng)
+    let tu = marrow_core.Tensor.randn(marrow_core.Shape.d2(d_ff, d_model), 0.0f32, sd, mut rng)
+    let td = marrow_core.Tensor.randn(marrow_core.Shape.d2(d_model, d_ff), 0.0f32, sff, mut rng)
+    MoeExpert {
+        w_gate: WeightMatrix.from_f32(d_ff, d_model, tg.data, kind)?,
+        w_up: WeightMatrix.from_f32(d_ff, d_model, tu.data, kind)?,
+        w_down: WeightMatrix.from_f32(d_model, d_ff, td.data, kind)?,
+    }
+}
+
+/// Deterministic random initialization of a `MoeLayer` with shared experts in `shared_kind`
+/// and sparse routed experts in `routed_kind` (e.g. F16 shared + MXFP4/Q4/Ternary routed!).
+pub fn MoeLayer.random(
+    cfg: MoeConfig,
+    shared_kind: WeightKind,
+    routed_kind: WeightKind,
+    seed: u64,
+) -> MoeLayer fails { marrow_core.Error } {
+    if cfg.n_routed_experts == 0u64 || cfg.top_k == 0u64 || cfg.top_k > cfg.n_routed_experts {
+        fail marrow_core.Error.InvalidShape { detail: "MoeLayer requires 0 < top_k <= n_routed_experts" }
+    }
+    let rng = std.rand.seeded(seed)
+    let sd = (1.0 / std.f64.sqrt(cfg.d_model.to_f64())).to_f32()
+    let router_w = marrow_core.Tensor.randn(
+        marrow_core.Shape.d2(cfg.n_routed_experts, cfg.d_model), 0.0f32, sd, mut rng,
+    ).data
+
+    let shared: Vec<MoeExpert> = Vec.with_capacity<MoeExpert>(cfg.n_shared_experts)
+    for _i in 0u64..cfg.n_shared_experts {
+        shared.push(random_moe_expert(cfg.d_model, cfg.d_ff_shared, shared_kind, mut rng)?)
+    }
+    let routed: Vec<MoeExpert> = Vec.with_capacity<MoeExpert>(cfg.n_routed_experts)
+    for _i in 0u64..cfg.n_routed_experts {
+        routed.push(random_moe_expert(cfg.d_model, cfg.d_ff_expert, routed_kind, mut rng)?)
+    }
+    MoeLayer {
+        cfg: cfg,
+        router_w: move router_w,
+        shared_experts: move shared,
+        routed_experts: move routed,
+    }
+}
+
+/// Pre-allocated zero-allocation scratch workspace for sparse MoE decode.
+pub struct MoeScratch {
+    pub router_logits: Vec<f32>
+    pub top_idx: Vec<u64>
+    pub top_w: Vec<f32>
+    pub gate: Vec<f32>
+    pub up: Vec<f32>
+    pub exp_out: Vec<f32>
+    pub q8_s: marrow_quant.Q8ActScratch
+    pub q4_s: marrow_quant.Q4ActScratch
+    pub tern_s: marrow_quant.TernaryLutScratch
+}
+
+pub fn MoeScratch.new(cfg: MoeConfig) -> MoeScratch {
+    let max_ff = if cfg.d_ff_expert > cfg.d_ff_shared { cfg.d_ff_expert } else { cfg.d_ff_shared }
+    let max_k = if cfg.d_model > max_ff { cfg.d_model } else { max_ff }
+    MoeScratch {
+        router_logits: Vec.filled<f32>(cfg.n_routed_experts, 0.0f32),
+        top_idx: Vec.filled<u64>(cfg.top_k, 0u64),
+        top_w: Vec.filled<f32>(cfg.top_k, 0.0f32),
+        gate: Vec.filled<f32>(max_ff, 0.0f32),
+        up: Vec.filled<f32>(max_ff, 0.0f32),
+        exp_out: Vec.filled<f32>(cfg.d_model, 0.0f32),
+        q8_s: marrow_quant.Q8ActScratch.new(1u64, max_k),
+        q4_s: marrow_quant.Q4ActScratch.new(1u64, max_k),
+        tern_s: marrow_quant.TernaryLutScratch.new(max_k),
+    }
+}
+
+/// Compute top-k expert indices and normalized routing weights into `sc.top_idx` / `sc.top_w`.
+priv fn route_top_k(
+    x: [f32],
+    router_w: [f32],
+    cfg: MoeConfig,
+    mut sc: MoeScratch,
+) {
+    let n_exp = cfg.n_routed_experts
+    let d = cfg.d_model
+    let k = cfg.top_k
+
+    for e in 0u64..n_exp {
+        sc.router_logits[e] = marrow_core.simd_dot_f32(x, 0u64, router_w, e * d, d)
+    }
+
+    // Select exact top-k experts in O(n_exp * k) with zero allocations
+    for slot in 0u64..k {
+        let best_e: u64 = 0u64
+        let best_v: f32 = -1.0e30f32
+        for e in 0u64..n_exp {
+            let already = for prev in 0u64..slot {
+                if sc.top_idx[prev] == e { break true }
+            } else {
+                false
+            }
+            if !already && sc.router_logits[e] > best_v {
+                best_v = sc.router_logits[e]
+                best_e = e
+            }
+        }
+        sc.top_idx[slot] = best_e
+        sc.top_w[slot] = best_v
+    }
+
+    // Normalize top-k weights (sigmoid-renorm for DeepSeek-V3/V4 or softmax for Mixtral/Qwen-MoE)
+    if cfg.use_sigmoid_router {
+        let sum: f32 = 0.0f32
+        for slot in 0u64..k {
+            let v = sc.top_w[slot]
+            let sig = 1.0f32 / (1.0f32 + std.f32.exp(std.f32.clamp(-v, -60.0f32, 60.0f32)))
+            sc.top_w[slot] = sig
+            sum = sum + sig
+        }
+        let inv = if sum > 1.0e-12f32 { 1.0f32 / sum } else { 1.0f32 / k.to_f64().to_f32() }
+        for slot in 0u64..k { sc.top_w[slot] = sc.top_w[slot] * inv }
+    } else {
+        let max_v = sc.top_w[0u64]
+        for slot in 1u64..k {
+            if sc.top_w[slot] > max_v { max_v = sc.top_w[slot] }
+        }
+        let sum: f32 = 0.0f32
+        for slot in 0u64..k {
+            let e = std.f32.exp(sc.top_w[slot] - max_v)
+            sc.top_w[slot] = e
+            sum = sum + e
+        }
+        let inv = if sum > 1.0e-12f32 { 1.0f32 / sum } else { 1.0f32 / k.to_f64().to_f32() }
+        for slot in 0u64..k { sc.top_w[slot] = sc.top_w[slot] * inv }
+    }
+}
+
+/// Evaluate one SwiGLU expert on `x[0..d_model]` into `sc.exp_out[0..d_model]` (single-core, 0 allocs).
+priv fn eval_expert_seq(
+    exp: MoeExpert,
+    x: [f32],
+    d_ff: u64,
+    mut sc: MoeScratch,
+) fails { marrow_core.Error } {
+    let q8r = false
+    let q4r = false
+    let tr = false
+    matvec_prequant_seq(exp.w_gate, x, mut sc.q8_s, mut sc.q4_s, mut sc.tern_s, mut q8r, mut q4r, mut tr, mut sc.gate[0u64..d_ff])?
+    matvec_prequant_seq(exp.w_up, x, mut sc.q8_s, mut sc.q4_s, mut sc.tern_s, mut q8r, mut q4r, mut tr, mut sc.up[0u64..d_ff])?
+    marrow_core.pure_swiglu_inplace(mut sc.gate[0u64..d_ff], sc.up[0u64..d_ff], d_ff)?
+    let d8 = false
+    let d4 = false
+    let dt = false
+    matvec_prequant_seq(exp.w_down, sc.gate[0u64..d_ff], mut sc.q8_s, mut sc.q4_s, mut sc.tern_s, mut d8, mut d4, mut dt, mut sc.exp_out)?
+}
+
+/// Evaluate one SwiGLU expert on `x[0..d_model]` into `sc.exp_out[0..d_model]` (multi-core, 0 allocs).
+priv fn eval_expert_par(
+    exp: MoeExpert,
+    x: [f32],
+    d_ff: u64,
+    mut sc: MoeScratch,
+) needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    let q8r = false
+    let q4r = false
+    let tr = false
+    par_matvec_prequant(exp.w_gate, x, mut sc.q8_s, mut sc.q4_s, mut sc.tern_s, mut q8r, mut q4r, mut tr, mut sc.gate[0u64..d_ff])?
+    par_matvec_prequant(exp.w_up, x, mut sc.q8_s, mut sc.q4_s, mut sc.tern_s, mut q8r, mut q4r, mut tr, mut sc.up[0u64..d_ff])?
+    marrow_core.pure_swiglu_inplace(mut sc.gate[0u64..d_ff], sc.up[0u64..d_ff], d_ff)?
+    let d8 = false
+    let d4 = false
+    let dt = false
+    par_matvec_prequant(exp.w_down, sc.gate[0u64..d_ff], mut sc.q8_s, mut sc.q4_s, mut sc.tern_s, mut d8, mut d4, mut dt, mut sc.exp_out)?
+}
+
+/// Single-core sparse MoE forward pass (`out[0..d_model]`) touching ONLY `shared + top_k` experts!
+pub fn MoeLayer.forward_token(
+    m: MoeLayer,
+    x: [f32],
+    mut sc: MoeScratch,
+    mut out: [f32],
+) -> MoeExecStats fails { marrow_core.Error } {
+    let d = m.cfg.d_model
+    if x.len() < d || out.len() < d {
+        fail marrow_core.Error.BufferTooSmall { expected: d, actual: out.len() }
+    }
+    for i in 0u64..d { out[i] = 0.0f32 }
+    let bytes_read = m.router_w.len() * 4u64
+
+    // 1. Always-active shared experts
+    for s in 0u64..m.shared_experts.len() {
+        eval_expert_seq(m.shared_experts[s], x, m.cfg.d_ff_shared, mut sc)?
+        marrow_core.pure_add_inplace(mut out, sc.exp_out, d)
+        bytes_read += m.shared_experts[s].bytes()
+    }
+
+    // 2. Route & evaluate ONLY the top-k active routed experts (skipping all other experts!)
+    route_top_k(x, m.router_w, m.cfg, mut sc)
+    for slot in 0u64..m.cfg.top_k {
+        let e_idx = sc.top_idx[slot]
+        let w = sc.top_w[slot]
+        eval_expert_seq(m.routed_experts[e_idx], x, m.cfg.d_ff_expert, mut sc)?
+        for i in 0u64..d {
+            out[i] = std.f32.fma(w, sc.exp_out[i], out[i])
+        }
+        bytes_read += m.routed_experts[e_idx].bytes()
+    }
+
+    MoeExecStats {
+        experts_evaluated: m.shared_experts.len() + m.cfg.top_k,
+        experts_skipped: m.cfg.n_routed_experts - m.cfg.top_k,
+        bytes_read: bytes_read,
+        total_weight_bytes: m.total_weight_bytes(),
+    }
+}
+
+/// Multi-core sparse MoE forward pass (`out[0..d_model]`, zero heap allocations).
+pub fn MoeLayer.par_forward_token(
+    m: MoeLayer,
+    x: [f32],
+    mut sc: MoeScratch,
+    mut out: [f32],
+) -> MoeExecStats needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    let d = m.cfg.d_model
+    if x.len() < d || out.len() < d {
+        fail marrow_core.Error.BufferTooSmall { expected: d, actual: out.len() }
+    }
+    for i in 0u64..d { out[i] = 0.0f32 }
+    let bytes_read = m.router_w.len() * 4u64
+
+    for s in 0u64..m.shared_experts.len() {
+        eval_expert_par(m.shared_experts[s], x, m.cfg.d_ff_shared, mut sc)?
+        marrow_core.pure_add_inplace(mut out, sc.exp_out, d)
+        bytes_read += m.shared_experts[s].bytes()
+    }
+
+    route_top_k(x, m.router_w, m.cfg, mut sc)
+    for slot in 0u64..m.cfg.top_k {
+        let e_idx = sc.top_idx[slot]
+        let w = sc.top_w[slot]
+        eval_expert_par(m.routed_experts[e_idx], x, m.cfg.d_ff_expert, mut sc)?
+        for i in 0u64..d {
+            out[i] = std.f32.fma(w, sc.exp_out[i], out[i])
+        }
+        bytes_read += m.routed_experts[e_idx].bytes()
+    }
+
+    MoeExecStats {
+        experts_evaluated: m.shared_experts.len() + m.cfg.top_k,
+        experts_skipped: m.cfg.n_routed_experts - m.cfg.top_k,
+        bytes_read: bytes_read,
+        total_weight_bytes: m.total_weight_bytes(),
+    }
+}
