@@ -529,3 +529,54 @@ test "cuda and auto gpu validate slice lengths and targets before fast path disp
         }
     }
 }
+
+test "resident gpu buffer download, upload, and free synchronize implicitly without gpu_sync" {
+    provide { Sys } {
+        let backend: i32 = if cuda_available() { BACKEND_CUDA } else if metal_available() { BACKEND_METAL } else { 0i32 }
+        if backend == 0i32 { return }
+        let rng = std.rand.seeded(9090u64)
+        let m: u64 = 256u64
+        let n: u64 = 256u64
+        let k: u64 = 256u64
+        let a1 = marrow_core.Tensor.randn(marrow_core.Shape.d2(m, k), 0.0f32, 0.3f32, mut rng)
+        let a2 = marrow_core.Tensor.randn(marrow_core.Shape.d2(m, k), 0.0f32, 0.3f32, mut rng)
+        let b = marrow_core.Tensor.randn(marrow_core.Shape.d2(k, n), 0.0f32, 0.3f32, mut rng)
+
+        let c1_ref = Vec.filled<f32>(m * n, 0.0f32)
+        let c2_ref = Vec.filled<f32>(m * n, 0.0f32)
+        marrow_core.pure_matmul(m, n, k, a1.data, b.data, mut c1_ref, false, false, 0.0f32)?
+        marrow_core.pure_matmul(m, n, k, a2.data, b.data, mut c2_ref, false, false, 0.0f32)?
+
+        let da = GpuBuffer.alloc(backend, m * k)?
+        let db = GpuBuffer.alloc(backend, k * n)?
+        let dc = GpuBuffer.alloc(backend, m * n)?
+        da.upload(a1.data)?
+        db.upload(b.data)?
+
+        // Queue two resident SGEMMs on non-blocking stream and download with NO explicit gpu_sync().
+        resident_sgemm(m, n, k, da, db, dc, false, false, 0.0f32)?
+        resident_sgemm(m, n, k, da, db, dc, false, false, 1.0f32)?
+        let c_gpu = Vec.filled<f32>(m * n, 0.0f32)
+        dc.download(mut c_gpu)?
+        for i in 0u64..(m * n) {
+            assert std.f32.abs(2.0f32 * c1_ref[i] - c_gpu[i]) < 1.0e-2f32
+        }
+
+        // Launch resident SGEMM, immediately overwrite input buffer via upload() without gpu_sync(),
+        // then run another SGEMM and download without gpu_sync().
+        resident_sgemm(m, n, k, da, db, dc, false, false, 0.0f32)?
+        da.upload(a2.data)?
+        resident_sgemm(m, n, k, da, db, dc, false, false, 0.0f32)?
+        let c_gpu2 = Vec.filled<f32>(m * n, 0.0f32)
+        dc.download(mut c_gpu2)?
+        for i in 0u64..(m * n) {
+            assert std.f32.abs(c2_ref[i] - c_gpu2[i]) < 1.0e-2f32
+        }
+
+        // Launch one more op and free directly without gpu_sync().
+        resident_sgemm(m, n, k, da, db, dc, false, false, 0.0f32)?
+        da.free()
+        db.free()
+        dc.free()
+    }
+}

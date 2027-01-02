@@ -369,6 +369,13 @@ static void *marrow_cu_host_stage_locked(int slot, size_t bytes) {
     return ptr;
 }
 
+static int marrow_cu_sync_stream_locked(void) {
+    if (g_cu.stream && g_cu.cuStreamSynchronize) {
+        return (g_cu.cuStreamSynchronize(g_cu.stream) == CUDA_SUCCESS) ? 0 : -15;
+    }
+    return (g_cu.cuCtxSynchronize() == CUDA_SUCCESS) ? 0 : -15;
+}
+
 static int marrow_cu_htod_locked(int slot, CUdeviceptr dst, const void *src, size_t bytes) {
     if (g_cu.stream && g_cu.cuMemcpyHtoDAsync_v2) {
         void *stage = marrow_cu_host_stage_locked(slot, bytes);
@@ -377,21 +384,20 @@ static int marrow_cu_htod_locked(int slot, CUdeviceptr dst, const void *src, siz
             return (g_cu.cuMemcpyHtoDAsync_v2(dst, stage, bytes, g_cu.stream) == CUDA_SUCCESS) ? 0 : -11;
         }
     }
-    return (g_cu.cuMemcpyHtoD_v2(dst, src, bytes) == CUDA_SUCCESS) ? 0 : -11;
-}
-
-static int marrow_cu_sync_stream_locked(void) {
-    if (g_cu.stream && g_cu.cuStreamSynchronize) {
-        return (g_cu.cuStreamSynchronize(g_cu.stream) == CUDA_SUCCESS) ? 0 : -15;
-    }
-    return (g_cu.cuCtxSynchronize() == CUDA_SUCCESS) ? 0 : -15;
+    if (g_cu.stream && marrow_cu_sync_stream_locked() != 0) return -15;
+    if (g_cu.cuMemcpyHtoD_v2(dst, src, bytes) != CUDA_SUCCESS) return -11;
+    if (g_cu.stream && g_cu.cuCtxSynchronize() != CUDA_SUCCESS) return -15;
+    return 0;
 }
 
 static int marrow_cu_dtoh_locked(int slot, void *dst, CUdeviceptr src, size_t bytes) {
     if (g_cu.stream && g_cu.cuMemcpyDtoHAsync_v2) {
         void *stage = marrow_cu_host_stage_locked(slot, bytes);
         if (stage && g_cu.host_stage_pinned[slot]) {
-            if (g_cu.cuMemcpyDtoHAsync_v2(stage, src, bytes, g_cu.stream) != CUDA_SUCCESS) return -12;
+            if (g_cu.cuMemcpyDtoHAsync_v2(stage, src, bytes, g_cu.stream) != CUDA_SUCCESS) {
+                marrow_cu_sync_stream_locked();
+                return -12;
+            }
             if (marrow_cu_sync_stream_locked() != 0) return -15;
             memcpy(dst, stage, bytes);
             return 0;
@@ -555,7 +561,9 @@ int32_t marrow_native_gpu_buf_upload(int32_t backend, uint64_t handle, const flo
         return -2;
     }
     if (g_cu.cuCtxSetCurrent(g_cu.ctx) != CUDA_SUCCESS) { cu_unlock(); return -10; }
-    int rc = (g_cu.cuMemcpyHtoD_v2(g_cu.res_ptr[slot], src, bytes) == CUDA_SUCCESS) ? 0 : -11;
+    int rc = marrow_cu_htod_locked(0, g_cu.res_ptr[slot], src, bytes);
+    int sync_rc = marrow_cu_sync_stream_locked();
+    if (rc == 0) rc = sync_rc;
     cu_unlock();
     return rc;
 }
@@ -571,7 +579,7 @@ int32_t marrow_native_gpu_buf_download(int32_t backend, uint64_t handle, float *
         return -2;
     }
     if (g_cu.cuCtxSetCurrent(g_cu.ctx) != CUDA_SUCCESS) { cu_unlock(); return -10; }
-    int rc = (g_cu.cuMemcpyDtoH_v2(dst, g_cu.res_ptr[slot], bytes) == CUDA_SUCCESS) ? 0 : -12;
+    int rc = marrow_cu_dtoh_locked(0, dst, g_cu.res_ptr[slot], bytes);
     cu_unlock();
     return rc;
 }
@@ -581,7 +589,9 @@ void marrow_native_gpu_buf_free(int32_t backend, uint64_t handle) {
     cu_lock();
     size_t slot = (size_t)(handle - 1u);
     if (slot < g_cu.res_cap && g_cu.res_ptr[slot] && g_cu.cuMemFree_v2) {
-        g_cu.cuCtxSetCurrent(g_cu.ctx);
+        if (g_cu.cuCtxSetCurrent(g_cu.ctx) == CUDA_SUCCESS) {
+            marrow_cu_sync_stream_locked();
+        }
         g_cu.cuMemFree_v2(g_cu.res_ptr[slot]);
         g_cu.res_ptr[slot] = 0;
         g_cu.res_bytes[slot] = 0;
@@ -651,12 +661,17 @@ int32_t marrow_native_gpu_sgemm(
     if (marrow_cu_htod_locked(0, da, a, ba) != 0 ||
         marrow_cu_htod_locked(1, db, b, bb) != 0 ||
         (beta != 0.0f && marrow_cu_htod_locked(2, dc, c, bc) != 0)) {
+        marrow_cu_sync_stream_locked();
         cu_unlock();
         return -11;
     }
 
     int32_t rc = marrow_cu_dispatch_sgemm_locked(m, n, k, da, db, dc, trans_a, trans_b, beta);
-    if (rc != 0) { cu_unlock(); return rc; }
+    if (rc != 0) {
+        marrow_cu_sync_stream_locked();
+        cu_unlock();
+        return rc;
+    }
     rc = marrow_cu_dtoh_locked(2, c, dc, bc);
     cu_unlock();
     return rc;
@@ -688,12 +703,17 @@ int32_t marrow_native_gpu_fused_linear_bias_act(
     if (marrow_cu_htod_locked(0, dx, x, bx) != 0 ||
         marrow_cu_htod_locked(1, dw, w, bw) != 0 ||
         (has_bias && bias && marrow_cu_htod_locked(3, db, bias, (size_t)n * sizeof(float)) != 0)) {
+        marrow_cu_sync_stream_locked();
         cu_unlock();
         return -11;
     }
 
     int32_t rc = marrow_cu_dispatch_sgemm_locked(m, n, k, dx, dw, dout, 0, trans_b, 0.0f);
-    if (rc != 0) { cu_unlock(); return rc; }
+    if (rc != 0) {
+        marrow_cu_sync_stream_locked();
+        cu_unlock();
+        return rc;
+    }
 
     if (has_bias || act != 0) {
         unsigned long long um = (unsigned long long)m;
@@ -702,6 +722,7 @@ int32_t marrow_native_gpu_fused_linear_bias_act(
         unsigned int grid = (unsigned int)((total + 255ull) / 256ull);
         void *b_args[] = { &dout, &db, &um, &un, &has_bias, &act };
         if (g_cu.cuLaunchKernel(g_cu.fn_bias_act, grid, 1u, 1u, 256u, 1u, 1u, 0u, g_cu.stream, b_args, NULL) != CUDA_SUCCESS) {
+            marrow_cu_sync_stream_locked();
             cu_unlock();
             return -14;
         }
@@ -733,11 +754,16 @@ int32_t marrow_native_gpu_rmsnorm_fwd(
     if (!dx || !dg || !dout || !dr) { cu_unlock(); return -2; }
 
     if (marrow_cu_htod_locked(0, dx, x, bx) != 0 ||
-        marrow_cu_htod_locked(1, dg, gamma, bg) != 0) { cu_unlock(); return -11; }
+        marrow_cu_htod_locked(1, dg, gamma, bg) != 0) {
+        marrow_cu_sync_stream_locked();
+        cu_unlock();
+        return -11;
+    }
 
     unsigned int ur = (unsigned int)rows, uc = (unsigned int)cols;
     void *args[] = { &dx, &dg, &dout, &dr, &ur, &uc, &eps };
     if (g_cu.cuLaunchKernel(g_cu.fn_rmsnorm, ur, 1u, 1u, 128u, 1u, 1u, 0u, g_cu.stream, args, NULL) != CUDA_SUCCESS) {
+        marrow_cu_sync_stream_locked();
         cu_unlock();
         return -14;
     }
@@ -776,6 +802,7 @@ int32_t marrow_native_gpu_rmsnorm_bwd(
         marrow_cu_htod_locked(3, d_dy, dout, bx) != 0 ||
         marrow_cu_htod_locked(4, d_dx, dx, bx) != 0 ||
         marrow_cu_htod_locked(5, d_dg, dgamma, bg) != 0) {
+        marrow_cu_sync_stream_locked();
         cu_unlock();
         return -11;
     }
@@ -783,6 +810,7 @@ int32_t marrow_native_gpu_rmsnorm_bwd(
     unsigned int ur = (unsigned int)rows, uc = (unsigned int)cols;
     void *args[] = { &d_x, &d_g, &d_r, &d_dy, &d_dx, &d_dg, &ur, &uc };
     if (g_cu.cuLaunchKernel(g_cu.fn_rmsnorm_bwd, ur, 1u, 1u, 128u, 1u, 1u, 0u, g_cu.stream, args, NULL) != CUDA_SUCCESS) {
+        marrow_cu_sync_stream_locked();
         cu_unlock();
         return -14;
     }
@@ -820,6 +848,7 @@ int32_t marrow_native_gpu_softmax_ce(
     if (marrow_cu_htod_locked(0, d_l, logits, bl) != 0 ||
         marrow_cu_htod_locked(1, d_t, targets, bt) != 0 ||
         marrow_cu_htod_locked(3, d_loss, &zero, sizeof(float)) != 0) {
+        marrow_cu_sync_stream_locked();
         cu_unlock();
         return -11;
     }
@@ -827,6 +856,7 @@ int32_t marrow_native_gpu_softmax_ce(
     unsigned int ur = (unsigned int)rows, uc = (unsigned int)cols;
     void *args[] = { &d_l, &d_t, &d_dl, &d_loss, &ur, &uc, &compute_grad };
     if (g_cu.cuLaunchKernel(g_cu.fn_softmax_ce, ur, 1u, 1u, 128u, 1u, 1u, 0u, g_cu.stream, args, NULL) != CUDA_SUCCESS) {
+        marrow_cu_sync_stream_locked();
         cu_unlock();
         return -14;
     }
@@ -860,13 +890,18 @@ int32_t marrow_native_gpu_flash_attn_fwd(
 
     if (marrow_cu_htod_locked(0, dq, q, bqkv) != 0 ||
         marrow_cu_htod_locked(1, dk, k, bqkv) != 0 ||
-        marrow_cu_htod_locked(2, dv, v, bqkv) != 0) { cu_unlock(); return -11; }
+        marrow_cu_htod_locked(2, dv, v, bqkv) != 0) {
+        marrow_cu_sync_stream_locked();
+        cu_unlock();
+        return -11;
+    }
 
     unsigned int ubh = (unsigned int)batch_heads, useq = (unsigned int)seq_len, uhd = (unsigned int)head_dim;
     float scale = 1.0f / sqrtf((float)head_dim);
     void *args[] = { &dq, &dk, &dv, &dout, &dl, &ubh, &useq, &uhd, &causal, &scale };
     // 4 warps (128 threads) per block, 1 warp per query row
     if (g_cu.cuLaunchKernel(g_cu.fn_flash_attn, (useq + 3u) / 4u, ubh, 1u, 128u, 1u, 1u, 0u, g_cu.stream, args, NULL) != CUDA_SUCCESS) {
+        marrow_cu_sync_stream_locked();
         cu_unlock();
         return -14;
     }
@@ -915,6 +950,7 @@ int32_t marrow_native_gpu_flash_attn_bwd(
         marrow_cu_htod_locked(6, d_dq, dq, bqkv) != 0 ||
         marrow_cu_htod_locked(7, d_dk, dk, bqkv) != 0 ||
         marrow_cu_htod_locked(8, d_dv, dv, bqkv) != 0) {
+        marrow_cu_sync_stream_locked();
         cu_unlock();
         return -11;
     }
@@ -923,6 +959,7 @@ int32_t marrow_native_gpu_flash_attn_bwd(
     float scale = 1.0f / sqrtf((float)head_dim);
     void *args[] = { &d_q, &d_k, &d_v, &d_o, &d_lse, &d_do, &d_dq, &d_dk, &d_dv, &ubh, &useq, &uhd, &causal, &scale };
     if (g_cu.cuLaunchKernel(g_cu.fn_flash_attn_bwd, (useq + 3u) / 4u, ubh, 1u, 128u, 1u, 1u, 0u, g_cu.stream, args, NULL) != CUDA_SUCCESS) {
+        marrow_cu_sync_stream_locked();
         cu_unlock();
         return -14;
     }
@@ -956,13 +993,18 @@ int32_t marrow_native_gpu_adamw_step(
     if (marrow_cu_htod_locked(0, dp, param, b) != 0 ||
         marrow_cu_htod_locked(1, dg, grad, b) != 0 ||
         marrow_cu_htod_locked(2, dm, m_buf, b) != 0 ||
-        marrow_cu_htod_locked(3, dv, v_buf, b) != 0) { cu_unlock(); return -11; }
+        marrow_cu_htod_locked(3, dv, v_buf, b) != 0) {
+        marrow_cu_sync_stream_locked();
+        cu_unlock();
+        return -11;
+    }
 
     unsigned long long un = (unsigned long long)n;
     unsigned int grid = (unsigned int)((un + 255ull) / 256ull);
     float ibc1 = 1.0f / bc1, ibc2 = 1.0f / bc2;
     void *args[] = { &dp, &dg, &dm, &dv, &un, &lr, &beta1, &beta2, &eps, &weight_decay, &ibc1, &ibc2 };
     if (g_cu.cuLaunchKernel(g_cu.fn_adamw, grid, 1u, 1u, 256u, 1u, 1u, 0u, g_cu.stream, args, NULL) != CUDA_SUCCESS) {
+        marrow_cu_sync_stream_locked();
         cu_unlock();
         return -14;
     }
@@ -993,12 +1035,17 @@ int32_t marrow_native_gpu_lion_step(
 
     if (marrow_cu_htod_locked(0, dp, param, b) != 0 ||
         marrow_cu_htod_locked(1, dg, grad, b) != 0 ||
-        marrow_cu_htod_locked(2, dm, m_buf, b) != 0) { cu_unlock(); return -11; }
+        marrow_cu_htod_locked(2, dm, m_buf, b) != 0) {
+        marrow_cu_sync_stream_locked();
+        cu_unlock();
+        return -11;
+    }
 
     unsigned long long un = (unsigned long long)n;
     unsigned int grid = (unsigned int)((un + 255ull) / 256ull);
     void *args[] = { &dp, &dg, &dm, &un, &lr, &beta1, &beta2, &weight_decay };
     if (g_cu.cuLaunchKernel(g_cu.fn_lion, grid, 1u, 1u, 256u, 1u, 1u, 0u, g_cu.stream, args, NULL) != CUDA_SUCCESS) {
+        marrow_cu_sync_stream_locked();
         cu_unlock();
         return -14;
     }
