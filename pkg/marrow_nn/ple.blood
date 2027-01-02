@@ -1,0 +1,431 @@
+/// Piecewise-Linear Numerical Embeddings (PLE, Gorishniy et al. NeurIPS 2022)
+/// for sharp threshold handling on tabular numerical features.
+namespace marrow_nn
+
+priv fn ple_edges_distinct(lo: f32, hi: f32) -> bool {
+    hi > lo
+}
+
+priv fn ple_interp_bin(x: f32, lo: f32, hi: f32) -> f32 {
+    let width = hi.to_f64() - lo.to_f64()
+    if width <= 0.0 {
+        0.0f32
+    } else if x <= lo {
+        0.0f32
+    } else if x >= hi {
+        1.0f32
+    } else {
+        ((x.to_f64() - lo.to_f64()) / width).to_f32()
+    }
+}
+
+/// Quantile bin encoder mapping `n_features` scalars into `total_bins` piecewise-linear values in `[0, 1]`.
+pub struct PleEncoder {
+    pub n_features: u64
+    pub bin_offsets: Vec<u64>
+    pub edges: Vec<f32>
+    pub edge_offsets: Vec<u64>
+    pub total_bins: u64
+}
+
+/// Fits quantile bin edges per column from row-major `[n_samples, n_features]`.
+/// Constant features emit a single degenerate bin `[v, v]` that encodes as `0.0`.
+pub fn PleEncoder.fit(
+    values: [f32],
+    n_samples: u64,
+    n_features: u64,
+    max_bins: u64,
+) -> PleEncoder fails { marrow_core.Error } {
+    if n_samples == 0u64 || n_features == 0u64 || max_bins == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "PleEncoder.fit requires positive dimensions" }
+    }
+    let expected = n_samples * n_features
+    if values.len() < expected {
+        fail marrow_core.Error.BufferTooSmall { expected: expected, actual: values.len() }
+    }
+
+    let bin_offsets: Vec<u64> = Vec.with_capacity<u64>(n_features + 1u64)
+    let edge_offsets: Vec<u64> = Vec.with_capacity<u64>(n_features + 1u64)
+    let edges: Vec<f32> = []
+    let col: Vec<f32> = Vec.filled<f32>(n_samples, 0.0f32)
+    let total_bins: u64 = 0u64
+
+    bin_offsets.push(0u64)
+    edge_offsets.push(0u64)
+
+    for f in 0u64..n_features {
+        for r in 0u64..n_samples {
+            col[r] = values[r * n_features + f]
+        }
+        sort_f32_asc(mut col)
+
+        let feat_edges: Vec<f32> = Vec.with_capacity<f32>(max_bins + 1u64)
+        for b in 0u64..(max_bins + 1u64) {
+            let pos = if n_samples == 1u64 {
+                0.0
+            } else {
+                (b.to_f64() / max_bins.to_f64()) * (n_samples - 1u64).to_f64()
+            }
+            let lo = std.f64.floor(pos).to_u64()
+            let hi = if lo + 1u64 < n_samples { lo + 1u64 } else { lo }
+            let frac = (pos - lo.to_f64()).to_f32()
+            let edge = col[lo] + (col[hi] - col[lo]) * frac
+            if feat_edges.len() == 0u64 || ple_edges_distinct(feat_edges[feat_edges.len() - 1u64], edge) {
+                feat_edges.push(edge)
+            }
+        }
+
+        if feat_edges.len() < 2u64 {
+            // Constant feature: emit 1 degenerate bin `[v, v]` so `total_bins` stays valid.
+            let v = col[0u64]
+            edges.push(v)
+            edges.push(v)
+            total_bins += 1u64
+        } else {
+            let nb = feat_edges.len() - 1u64
+            for i in 0u64..feat_edges.len() {
+                edges.push(feat_edges[i])
+            }
+            total_bins += nb
+        }
+        bin_offsets.push(total_bins)
+        edge_offsets.push(edges.len())
+    }
+
+    PleEncoder {
+        n_features: n_features,
+        bin_offsets: move bin_offsets,
+        edges: move edges,
+        edge_offsets: move edge_offsets,
+        total_bins: total_bins,
+    }
+}
+
+priv fn sort_pairs_by_x(mut xs: [f32], mut ys: [f32]) {
+    let n = xs.len()
+    if n < 2u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tx = xs[i]
+            let ty = ys[i]
+            let j = i
+            while j >= gap && xs[j - gap] > tx {
+                xs[j] = xs[j - gap]
+                ys[j] = ys[j - gap]
+                j -= gap
+            }
+            xs[j] = tx
+            ys[j] = ty
+        }
+        gap /= 2u64
+    }
+}
+
+/// Target-guided 1D regression-tree PLE binning (PLE-T, Gorishniy et al. NeurIPS 2022).
+/// Greedy variance-reduction splits discover sharp threshold discontinuities on numerical features.
+pub fn PleEncoder.fit_guided(
+    values: [f32],
+    targets: [f32],
+    n_samples: u64,
+    n_features: u64,
+    max_bins: u64,
+    min_leaf: u64,
+) -> PleEncoder fails { marrow_core.Error } {
+    if n_samples == 0u64 || n_features == 0u64 || max_bins == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "PleEncoder.fit_guided requires positive dimensions" }
+    }
+    let expected = n_samples * n_features
+    if values.len() < expected {
+        fail marrow_core.Error.BufferTooSmall { expected: expected, actual: values.len() }
+    }
+    if targets.len() < n_samples {
+        fail marrow_core.Error.BufferTooSmall { expected: n_samples, actual: targets.len() }
+    }
+    let eff_min = if min_leaf == 0u64 { 1u64 } else { min_leaf }
+
+    let bin_offsets: Vec<u64> = Vec.with_capacity<u64>(n_features + 1u64)
+    let edge_offsets: Vec<u64> = Vec.with_capacity<u64>(n_features + 1u64)
+    let edges: Vec<f32> = []
+    let col_x: Vec<f32> = Vec.filled<f32>(n_samples, 0.0f32)
+    let col_y: Vec<f32> = Vec.filled<f32>(n_samples, 0.0f32)
+    let pref_y: Vec<f64> = Vec.filled<f64>(n_samples + 1u64, 0.0)
+    let total_bins: u64 = 0u64
+
+    bin_offsets.push(0u64)
+    edge_offsets.push(0u64)
+
+    for f in 0u64..n_features {
+        for r in 0u64..n_samples {
+            col_x[r] = values[r * n_features + f]
+            col_y[r] = targets[r]
+        }
+        sort_pairs_by_x(mut col_x, mut col_y)
+
+        let xmin = col_x[0u64]
+        let xmax = col_x[n_samples - 1u64]
+        if !ple_edges_distinct(xmin, xmax) {
+            edges.push(xmin)
+            edges.push(xmin)
+            total_bins += 1u64
+            bin_offsets.push(total_bins)
+            edge_offsets.push(edges.len())
+            continue
+        }
+
+        pref_y[0u64] = 0.0
+        for i in 0u64..n_samples {
+            pref_y[i + 1u64] = pref_y[i] + col_y[i].to_f64()
+        }
+
+        // Maintain leaf segments `[seg_lo[s], seg_hi[s])` and greedily split the highest-gain segment.
+        let seg_lo: Vec<u64> = [0u64]
+        let seg_hi: Vec<u64> = [n_samples]
+        while seg_lo.len() < max_bins {
+            let best_gain: f64 = 1.0e-9
+            let best_seg: u64 = 0u64
+            let best_split: u64 = 0u64
+            let found = false
+
+            for s in 0u64..seg_lo.len() {
+                let lo = seg_lo[s]
+                let hi = seg_hi[s]
+                let cnt = hi - lo
+                if cnt < 2u64 * eff_min { continue }
+                let total_sum = pref_y[hi] - pref_y[lo]
+                let parent_score = (total_sum * total_sum) / cnt.to_f64()
+
+                let sp_start = lo + eff_min
+                let sp_end = hi - eff_min + 1u64
+                for sp in sp_start..sp_end {
+                    // Only split strictly between distinct feature values.
+                    if !ple_edges_distinct(col_x[sp - 1u64], col_x[sp]) { continue }
+                    let l_sum = pref_y[sp] - pref_y[lo]
+                    let r_sum = total_sum - l_sum
+                    let nl = (sp - lo).to_f64()
+                    let nr = (hi - sp).to_f64()
+                    let gain = (l_sum * l_sum) / nl + (r_sum * r_sum) / nr - parent_score
+                    if gain > best_gain {
+                        best_gain = gain
+                        best_seg = s
+                        best_split = sp
+                        found = true
+                    }
+                }
+            }
+            if !found { break }
+            let orig_hi = seg_hi[best_seg]
+            seg_hi[best_seg] = best_split
+            seg_lo.push(best_split)
+            seg_hi.push(orig_hi)
+        }
+
+        // Collect sorted unique split boundaries `[xmin, split_1, ..., xmax]`.
+        let split_vals: Vec<f32> = [xmin]
+        for s in 0u64..seg_lo.len() {
+            let idx = seg_lo[s]
+            if idx > 0u64 {
+                split_vals.push(0.5f32 * (col_x[idx - 1u64] + col_x[idx]))
+            }
+        }
+        split_vals.push(xmax)
+        sort_f32_asc(mut split_vals)
+
+        let feat_edges: Vec<f32> = []
+        for i in 0u64..split_vals.len() {
+            let e = split_vals[i]
+            if feat_edges.len() == 0u64 || ple_edges_distinct(feat_edges[feat_edges.len() - 1u64], e) {
+                feat_edges.push(e)
+            }
+        }
+        if feat_edges.len() < 2u64 {
+            edges.push(xmin)
+            edges.push(xmin)
+            total_bins += 1u64
+        } else {
+            for i in 0u64..feat_edges.len() {
+                edges.push(feat_edges[i])
+            }
+            total_bins += feat_edges.len() - 1u64
+        }
+        bin_offsets.push(total_bins)
+        edge_offsets.push(edges.len())
+    }
+
+    PleEncoder {
+        n_features: n_features,
+        bin_offsets: move bin_offsets,
+        edges: move edges,
+        edge_offsets: move edge_offsets,
+        total_bins: total_bins,
+    }
+}
+
+/// Encodes one row of length `n_features` into `out[0..total_bins]`.
+pub fn PleEncoder.encode_row(
+    enc: PleEncoder,
+    row: [f32],
+    mut out: [f32],
+) fails { marrow_core.Error } {
+    if row.len() < enc.n_features {
+        fail marrow_core.Error.BufferTooSmall { expected: enc.n_features, actual: row.len() }
+    }
+    if out.len() < enc.total_bins {
+        fail marrow_core.Error.BufferTooSmall { expected: enc.total_bins, actual: out.len() }
+    }
+    for f in 0u64..enc.n_features {
+        let x = row[f]
+        let b_start = enc.bin_offsets[f]
+        let b_end = enc.bin_offsets[f + 1u64]
+        let e_start = enc.edge_offsets[f]
+        let nb = b_end - b_start
+        for b in 0u64..nb {
+            let lo = enc.edges[e_start + b]
+            let hi = enc.edges[e_start + b + 1u64]
+            out[b_start + b] = ple_interp_bin(x, lo, hi)
+        }
+    }
+}
+
+/// Encodes a batch `[m, n_features]` into `[m, total_bins]`.
+pub fn PleEncoder.encode_batch(
+    enc: PleEncoder,
+    x: [f32],
+    m: u64,
+    mut out: [f32],
+) fails { marrow_core.Error } {
+    if x.len() < m * enc.n_features {
+        fail marrow_core.Error.BufferTooSmall { expected: m * enc.n_features, actual: x.len() }
+    }
+    if out.len() < m * enc.total_bins {
+        fail marrow_core.Error.BufferTooSmall { expected: m * enc.total_bins, actual: out.len() }
+    }
+    let nf = enc.n_features
+    let tb = enc.total_bins
+    for r in 0u64..m {
+        let row = x[(r * nf)..((r + 1u64) * nf)]
+        let r_off = r * tb
+        for f in 0u64..nf {
+            let xv = row[f]
+            let b_start = enc.bin_offsets[f]
+            let b_end = enc.bin_offsets[f + 1u64]
+            let e_start = enc.edge_offsets[f]
+            let nb = b_end - b_start
+            for b in 0u64..nb {
+                let lo = enc.edges[e_start + b]
+                let hi = enc.edges[e_start + b + 1u64]
+                out[r_off + b_start + b] = ple_interp_bin(xv, lo, hi)
+            }
+        }
+    }
+}
+
+/// Learnable PLE embedding: `PLE(x) -> Linear(total_bins, d_embed) -> act`.
+pub struct PleEmbedding {
+    pub encoder: PleEncoder
+    pub proj: Linear
+    pub act: marrow_core.Activation
+    pub max_batch: u64
+    pub ple_buf: Vec<f32>
+    pub pre_act: Vec<f32>
+    pub dpre_buf: Vec<f32>
+}
+
+pub fn PleEmbedding.new(
+    move encoder: PleEncoder,
+    d_embed: u64,
+    max_batch: u64,
+    act: marrow_core.Activation,
+    mut rng: std.rand.Rng,
+) -> PleEmbedding {
+    let tb = encoder.total_bins
+    PleEmbedding {
+        encoder: move encoder,
+        proj: Linear.new(tb, d_embed, true, mut rng),
+        act: act,
+        max_batch: max_batch,
+        ple_buf: Vec.filled<f32>(max_batch * tb, 0.0f32),
+        pre_act: Vec.filled<f32>(max_batch * d_embed, 0.0f32),
+        dpre_buf: Vec.filled<f32>(max_batch * d_embed, 0.0f32),
+    }
+}
+
+/// Training forward pass saving `ple_buf` and `pre_act` for `backward`.
+pub fn PleEmbedding.forward(
+    mut pe: PleEmbedding,
+    x: [f32],
+    m: u64,
+    mut out: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    if m > pe.max_batch {
+        fail marrow_core.Error.BufferTooSmall { expected: m, actual: pe.max_batch }
+    }
+    let d = pe.proj.out_features
+    if out.len() < m * d {
+        fail marrow_core.Error.BufferTooSmall { expected: m * d, actual: out.len() }
+    }
+    pe.encoder.encode_batch(x, m, mut pe.ple_buf)?
+    pe.proj.forward(pe.ple_buf, m, .None, mut pe.pre_act)?
+    for i in 0u64..(m * d) {
+        out[i] = marrow_core.eval_activation(pe.act, pe.pre_act[i])
+    }
+}
+
+/// Immutable inference forward pass using caller-provided scratch buffer `ple_scratch`.
+pub fn PleEmbedding.forward_eval(
+    pe: PleEmbedding,
+    x: [f32],
+    m: u64,
+    mut ple_scratch: [f32],
+    mut out: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    pe.encoder.encode_batch(x, m, mut ple_scratch)?
+    pe.proj.forward(ple_scratch, m, pe.act, mut out)?
+}
+
+/// Backward pass accumulating gradients into `pe.proj.w.grad` and `pe.proj.b.grad`.
+pub fn PleEmbedding.backward(
+    mut pe: PleEmbedding,
+    dout: [f32],
+    m: u64,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    if m > pe.max_batch {
+        fail marrow_core.Error.BufferTooSmall { expected: m, actual: pe.max_batch }
+    }
+    let d = pe.proj.out_features
+    let n = m * d
+    if dout.len() < n {
+        fail marrow_core.Error.BufferTooSmall { expected: n, actual: dout.len() }
+    }
+    for i in 0u64..n {
+        pe.dpre_buf[i] = dout[i] * marrow_core.eval_activation_grad(pe.act, pe.pre_act[i])
+    }
+    let dummy_dx: [f32; 1] = [0.0f32]
+    pe.proj.backward(pe.ple_buf, pe.dpre_buf, m, mut dummy_dx, false)?
+}
+
+pub fn PleEmbedding.zero_grad(mut pe: PleEmbedding) {
+    pe.proj.zero_grad()
+}
+
+pub fn PleEmbedding.step(
+    mut pe: PleEmbedding,
+    cfg: OptimConfig,
+    lr: f32,
+    step_num: u64,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    pe.proj.step(cfg, lr, step_num)?
+}
+
+pub fn PleEmbedding.numel(pe: PleEmbedding) -> u64 {
+    pe.proj.numel()
+}
+
+pub fn PleEmbedding.grad_sq_norm(pe: PleEmbedding) -> f64 {
+    pe.proj.w.grad_sq_norm() + pe.proj.b.grad_sq_norm()
+}
+
+pub fn PleEmbedding.scale_grad(mut pe: PleEmbedding, s: f32) {
+    pe.proj.w.scale_grad(s)
+    pe.proj.b.scale_grad(s)
+}

@@ -1,0 +1,560 @@
+/// Length-bucketed mini-batch training for `ModSetQuantileNet` (zero padding waste!).
+/// Items sharing the same `n_mods` execute as true `[B * seq, d]` GEMMs and `B * n_heads`
+/// FlashAttention calls across both CPU SIMD and RTX 4090 CUDA.
+namespace marrow_nn
+
+priv fn split_heads_batch(
+    src: [f32],
+    mut dst: [f32],
+    batch: u64,
+    seq: u64,
+    n_heads: u64,
+    head_dim: u64,
+) {
+    let d_model = n_heads * head_dim
+    for b in 0u64..batch {
+        let b_src = b * seq * d_model
+        for t in 0u64..seq {
+            for h in 0u64..n_heads {
+                let s_off = b_src + t * d_model + h * head_dim
+                let d_off = ((b * n_heads + h) * seq + t) * head_dim
+                for d in 0u64..head_dim { dst[d_off + d] = src[s_off + d] }
+            }
+        }
+    }
+}
+
+priv fn merge_heads_batch(
+    src: [f32],
+    mut dst: [f32],
+    batch: u64,
+    seq: u64,
+    n_heads: u64,
+    head_dim: u64,
+) {
+    let d_model = n_heads * head_dim
+    for b in 0u64..batch {
+        let b_dst = b * seq * d_model
+        for t in 0u64..seq {
+            for h in 0u64..n_heads {
+                let s_off = ((b * n_heads + h) * seq + t) * head_dim
+                let d_off = b_dst + t * d_model + h * head_dim
+                for d in 0u64..head_dim { dst[d_off + d] = src[s_off + d] }
+            }
+        }
+    }
+}
+
+/// Saved activations for one bidirectional attention layer inside a bucketed batch.
+pub struct BiAttnBatchCache {
+    pub x_in: Vec<f32>
+    pub h1: Vec<f32>
+    pub rstd1: Vec<f32>
+    pub q_heads: Vec<f32>
+    pub k_heads: Vec<f32>
+    pub v_heads: Vec<f32>
+    pub attn_heads: Vec<f32>
+    pub attn_lse: Vec<f32>
+    pub attn_merged: Vec<f32>
+    pub x_mid: Vec<f32>
+    pub h2: Vec<f32>
+    pub rstd2: Vec<f32>
+    pub gate_pre: Vec<f32>
+    pub up_pre: Vec<f32>
+    pub swiglu_out: Vec<f32>
+}
+
+pub fn BiAttnBatchCache.new(max_batch: u64, max_seq: u64, d_model: u64, n_heads: u64, d_ff: u64) -> BiAttnBatchCache {
+    let bt = max_batch * max_seq
+    let btd = bt * d_model
+    let btff = bt * d_ff
+    BiAttnBatchCache {
+        x_in: Vec.filled<f32>(btd, 0.0f32),
+        h1: Vec.filled<f32>(btd, 0.0f32),
+        rstd1: Vec.filled<f32>(bt, 0.0f32),
+        q_heads: Vec.filled<f32>(btd, 0.0f32),
+        k_heads: Vec.filled<f32>(btd, 0.0f32),
+        v_heads: Vec.filled<f32>(btd, 0.0f32),
+        attn_heads: Vec.filled<f32>(btd, 0.0f32),
+        attn_lse: Vec.filled<f32>(max_batch * n_heads * max_seq, 0.0f32),
+        attn_merged: Vec.filled<f32>(btd, 0.0f32),
+        x_mid: Vec.filled<f32>(btd, 0.0f32),
+        h2: Vec.filled<f32>(btd, 0.0f32),
+        rstd2: Vec.filled<f32>(bt, 0.0f32),
+        gate_pre: Vec.filled<f32>(btff, 0.0f32),
+        up_pre: Vec.filled<f32>(btff, 0.0f32),
+        swiglu_out: Vec.filled<f32>(btff, 0.0f32),
+    }
+}
+
+/// Reusable workspace for zero-copy length-bucketed `ModSetQuantileNet.accum_bucket_grad`.
+pub struct ModSetBucketWorkspace {
+    pub max_batch: u64
+    pub max_seq: u64
+    pub ple_buf: Vec<f32>
+    pub header_pre: Vec<f32>
+    pub header_out: Vec<f32>
+    pub header_dout: Vec<f32>
+    pub header_dpre: Vec<f32>
+    pub mod_id_out: Vec<f32>
+    pub mod_val_out: Vec<f32>
+    pub mod_scale_pre: Vec<f32>
+    pub mod_scale_tanh: Vec<f32>
+    pub d_mod_id: Vec<f32>
+    pub d_mod_scale: Vec<f32>
+    pub x_cur: Vec<f32>
+    pub cls_pre: Vec<f32>
+    pub cls_out: Vec<f32>
+    pub cls_rstd: Vec<f32>
+    pub tabm_in_buf: Vec<f32>
+    pub d_tabm_in: Vec<f32>
+    pub d_cls: Vec<f32>
+    pub dx_cur: Vec<f32>
+    pub dx_next: Vec<f32>
+    pub tmp_td1: Vec<f32>
+    pub tmp_td2: Vec<f32>
+    pub tmp_td3: Vec<f32>
+    pub tmp_dq: Vec<f32>
+    pub tmp_dk: Vec<f32>
+    pub tmp_dv: Vec<f32>
+    pub tmp_tff1: Vec<f32>
+    pub tmp_tff2: Vec<f32>
+    pub layer_caches: Vec<BiAttnBatchCache>
+}
+
+pub fn ModSetBucketWorkspace.new(mut net: ModSetQuantileNet, max_batch: u64) -> ModSetBucketWorkspace {
+    let cfg = net.cfg
+    let max_seq = cfg.max_seq()
+    let d = cfg.d_model
+    let bt = max_batch * max_seq
+    let btd = bt * d
+    let btff = bt * cfg.d_ff
+    let bmd = max_batch * cfg.max_mods * d
+    let tb = net.header_emb.encoder.total_bins
+    let tin = cfg.tabm_in_dim()
+
+    net.tabm_head.ensure_train_batch(max_batch)
+
+    let caches: Vec<BiAttnBatchCache> = Vec.with_capacity<BiAttnBatchCache>(cfg.n_attn_layers)
+    for _l in 0u64..cfg.n_attn_layers {
+        caches.push(BiAttnBatchCache.new(max_batch, max_seq, d, cfg.n_heads, cfg.d_ff))
+    }
+    ModSetBucketWorkspace {
+        max_batch: max_batch,
+        max_seq: max_seq,
+        ple_buf: Vec.filled<f32>(max_batch * tb, 0.0f32),
+        header_pre: Vec.filled<f32>(max_batch * d, 0.0f32),
+        header_out: Vec.filled<f32>(max_batch * d, 0.0f32),
+        header_dout: Vec.filled<f32>(max_batch * d, 0.0f32),
+        header_dpre: Vec.filled<f32>(max_batch * d, 0.0f32),
+        mod_id_out: Vec.filled<f32>(bmd, 0.0f32),
+        mod_val_out: Vec.filled<f32>(bmd, 0.0f32),
+        mod_scale_pre: Vec.filled<f32>(if cfg.use_film { bmd } else { 0u64 }, 0.0f32),
+        mod_scale_tanh: Vec.filled<f32>(if cfg.use_film { bmd } else { 0u64 }, 0.0f32),
+        d_mod_id: Vec.filled<f32>(if cfg.use_film { bmd } else { 0u64 }, 0.0f32),
+        d_mod_scale: Vec.filled<f32>(if cfg.use_film { bmd } else { 0u64 }, 0.0f32),
+        x_cur: Vec.filled<f32>(btd, 0.0f32),
+        cls_pre: Vec.filled<f32>(max_batch * d, 0.0f32),
+        cls_out: Vec.filled<f32>(max_batch * d, 0.0f32),
+        cls_rstd: Vec.filled<f32>(max_batch, 0.0f32),
+        tabm_in_buf: Vec.filled<f32>(max_batch * tin, 0.0f32),
+        d_tabm_in: Vec.filled<f32>(max_batch * tin, 0.0f32),
+        d_cls: Vec.filled<f32>(max_batch * d, 0.0f32),
+        dx_cur: Vec.filled<f32>(btd, 0.0f32),
+        dx_next: Vec.filled<f32>(btd, 0.0f32),
+        tmp_td1: Vec.filled<f32>(btd, 0.0f32),
+        tmp_td2: Vec.filled<f32>(btd, 0.0f32),
+        tmp_td3: Vec.filled<f32>(btd, 0.0f32),
+        tmp_dq: Vec.filled<f32>(btd, 0.0f32),
+        tmp_dk: Vec.filled<f32>(btd, 0.0f32),
+        tmp_dv: Vec.filled<f32>(btd, 0.0f32),
+        tmp_tff1: Vec.filled<f32>(btff, 0.0f32),
+        tmp_tff2: Vec.filled<f32>(btff, 0.0f32),
+        layer_caches: move caches,
+    }
+}
+
+/// Batched immutable inference forward pass (`causal = false`, no RoPE).
+pub fn BiAttnBlock.forward_eval_batch(
+    blk: BiAttnBlock,
+    batch: u64,
+    seq: u64,
+    mut x_cur: [f32],
+    mut h: [f32],
+    mut rstd: [f32],
+    mut t1: [f32],
+    mut t2: [f32],
+    mut t3: [f32],
+    mut qh: [f32],
+    mut kh: [f32],
+    mut vh: [f32],
+    mut ah: [f32],
+    mut lse: [f32],
+    mut gate: [f32],
+    mut up: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let d = blk.d_model
+    let nh = blk.n_heads
+    let hd = checked_head_dim(d, nh)?
+    let bt = batch * seq
+    let btd = bt * d
+    let btff = bt * blk.d_ff
+
+    blk.norm1.forward(x_cur, bt, mut h, mut rstd)?
+    blk.wq.forward(h, bt, .None, mut t1)?
+    blk.wk.forward(h, bt, .None, mut t2)?
+    blk.wv.forward(h, bt, .None, mut t3)?
+
+    split_heads_batch(t1, mut qh, batch, seq, nh, hd)
+    split_heads_batch(t2, mut kh, batch, seq, nh, hd)
+    split_heads_batch(t3, mut vh, batch, seq, nh, hd)
+
+    marrow_core.Compute.fused_flash_attn_fwd(batch * nh, seq, hd, false, qh, kh, vh, mut ah, mut lse)?
+    merge_heads_batch(ah, mut t2, batch, seq, nh, hd)
+    blk.wo.forward(t2, bt, .None, mut t1)?
+    for i in 0u64..btd { x_cur[i] = x_cur[i] + t1[i] }
+
+    blk.norm2.forward(x_cur, bt, mut h, mut rstd)?
+    blk.w_gate.forward(h, bt, .None, mut gate)?
+    blk.w_up.forward(h, bt, .None, mut up)?
+    for i in 0u64..btff {
+        gate[i] = marrow_core.eval_activation(.Silu, gate[i]) * up[i]
+    }
+    blk.w_down.forward(gate, bt, .None, mut t1)?
+    for i in 0u64..btd { x_cur[i] = x_cur[i] + t1[i] }
+}
+
+/// Forward pass over a bucket of `batch` items each with `seq` tokens (`causal = false`, no RoPE).
+pub fn BiAttnBlock.forward_train_batch(
+    blk: BiAttnBlock,
+    batch: u64,
+    seq: u64,
+    mut cache: BiAttnBatchCache,
+    mut x_cur: [f32],
+    mut t1: [f32],
+    mut t2: [f32],
+    mut t3: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let d = blk.d_model
+    let nh = blk.n_heads
+    let hd = checked_head_dim(d, nh)?
+    let bt = batch * seq
+    let btd = bt * d
+    let btff = bt * blk.d_ff
+    for i in 0u64..btd { cache.x_in[i] = x_cur[i] }
+
+    blk.norm1.forward(x_cur, bt, mut cache.h1, mut cache.rstd1)?
+    blk.wq.forward(cache.h1, bt, .None, mut t1)?
+    blk.wk.forward(cache.h1, bt, .None, mut t2)?
+    blk.wv.forward(cache.h1, bt, .None, mut t3)?
+
+    split_heads_batch(t1, mut cache.q_heads, batch, seq, nh, hd)
+    split_heads_batch(t2, mut cache.k_heads, batch, seq, nh, hd)
+    split_heads_batch(t3, mut cache.v_heads, batch, seq, nh, hd)
+
+    marrow_core.Compute.fused_flash_attn_fwd(
+        batch * nh, seq, hd, false,
+        cache.q_heads, cache.k_heads, cache.v_heads,
+        mut cache.attn_heads, mut cache.attn_lse,
+    )?
+    merge_heads_batch(cache.attn_heads, mut cache.attn_merged, batch, seq, nh, hd)
+    blk.wo.forward(cache.attn_merged, bt, .None, mut t1)?
+    for i in 0u64..btd {
+        let v = x_cur[i] + t1[i]
+        cache.x_mid[i] = v
+        x_cur[i] = v
+    }
+
+    blk.norm2.forward(x_cur, bt, mut cache.h2, mut cache.rstd2)?
+    blk.w_gate.forward(cache.h2, bt, .None, mut cache.gate_pre)?
+    blk.w_up.forward(cache.h2, bt, .None, mut cache.up_pre)?
+    for i in 0u64..btff {
+        cache.swiglu_out[i] = marrow_core.eval_activation(.Silu, cache.gate_pre[i]) * cache.up_pre[i]
+    }
+    blk.w_down.forward(cache.swiglu_out, bt, .None, mut t1)?
+    for i in 0u64..btd { x_cur[i] = x_cur[i] + t1[i] }
+}
+
+/// Backward pass over a bucket of `batch` items each with `seq` tokens.
+pub fn BiAttnBlock.backward_batch(
+    mut blk: BiAttnBlock,
+    batch: u64,
+    seq: u64,
+    cache: BiAttnBatchCache,
+    mut dx_cur: [f32],
+    mut dx_next: [f32],
+    mut t1: [f32],
+    mut t2: [f32],
+    mut t3: [f32],
+    mut dq: [f32],
+    mut dk: [f32],
+    mut dv: [f32],
+    mut tff1: [f32],
+    mut tff2: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let d = blk.d_model
+    let nh = blk.n_heads
+    let hd = checked_head_dim(d, nh)?
+    let bt = batch * seq
+    let btd = bt * d
+    let btff = bt * blk.d_ff
+
+    for i in 0u64..btff { tff1[i] = 0.0f32 }
+    blk.w_down.backward(cache.swiglu_out, dx_cur, bt, mut tff1, true)?
+    for i in 0u64..btff {
+        let dy = tff1[i]
+        let gp = cache.gate_pre[i]
+        let up = cache.up_pre[i]
+        tff1[i] = dy * up * marrow_core.eval_activation_grad(.Silu, gp)
+        tff2[i] = dy * marrow_core.eval_activation(.Silu, gp)
+    }
+    for i in 0u64..btd { dx_next[i] = 0.0f32 }
+    blk.w_gate.backward(cache.h2, tff1, bt, mut dx_next, true)?
+    blk.w_up.backward(cache.h2, tff2, bt, mut dx_next, true)?
+    blk.norm2.backward(cache.x_mid, cache.rstd2, dx_next, bt, mut dx_cur)?
+
+    for i in 0u64..btd { t1[i] = 0.0f32 }
+    blk.wo.backward(cache.attn_merged, dx_cur, bt, mut t1, true)?
+    split_heads_batch(t1, mut t2, batch, seq, nh, hd)
+
+    for i in 0u64..btd { dq[i] = 0.0f32; dk[i] = 0.0f32; dv[i] = 0.0f32 }
+    marrow_core.Compute.fused_flash_attn_bwd(
+        batch * nh, seq, hd, false,
+        cache.q_heads, cache.k_heads, cache.v_heads,
+        cache.attn_heads, cache.attn_lse, t2,
+        mut dq, mut dk, mut dv,
+    )?
+    merge_heads_batch(dq, mut t1, batch, seq, nh, hd)
+    merge_heads_batch(dk, mut t2, batch, seq, nh, hd)
+    merge_heads_batch(dv, mut t3, batch, seq, nh, hd)
+
+    for i in 0u64..btd { dx_next[i] = 0.0f32 }
+    blk.wq.backward(cache.h1, t1, bt, mut dx_next, true)?
+    blk.wk.backward(cache.h1, t2, bt, mut dx_next, true)?
+    blk.wv.backward(cache.h1, t3, bt, mut dx_next, true)?
+    blk.norm1.backward(cache.x_in, cache.rstd1, dx_next, bt, mut dx_cur)?
+}
+
+/// Forward + backward for a length-bucketed batch of `batch` items all having `n_mods` modifiers.
+/// Accumulates weighted mean-loss gradients into `net` (leaving loss and gradients zero when no
+/// weight is positive, matching `accum_item_grad` normalized only when `sum_w > 0.0`). Exact parity
+/// with summing `accum_item_grad` holds when dropout is disabled (`dropout_p == 0`) or masks match
+/// identically; with `dropout_p > 0`, block-first vs item-first RNG mask order differs, though both
+/// remain valid stochastic estimators.
+pub fn ModSetQuantileNet.accum_bucket_grad(
+    mut net: ModSetQuantileNet,
+    batch: u64,
+    n_mods: u64,
+    num_x: [f32],
+    mod_ids: [u32],
+    mod_vals: [f32],
+    targets: [f32],
+    weights: [f32],
+    mut ws: ModSetBucketWorkspace,
+    mut rng: std.rand.Rng,
+) -> f32 needs { marrow_core.Compute } fails { marrow_core.Error } {
+    if batch == 0u64 || batch > ws.max_batch {
+        fail marrow_core.Error.InvalidShape { detail: "bucket batch size out of range" }
+    }
+    if n_mods > net.cfg.max_mods {
+        fail marrow_core.Error.InvalidShape { detail: "mod count exceeds max_mods" }
+    }
+    if num_x.len() < batch * net.cfg.n_num_features {
+        fail marrow_core.Error.BufferTooSmall { expected: batch * net.cfg.n_num_features, actual: num_x.len() }
+    }
+    if mod_ids.len() != batch * n_mods {
+        fail marrow_core.Error.ShapeMismatch { expected: batch * n_mods, got: mod_ids.len() }
+    }
+    if mod_vals.len() != batch * n_mods * net.cfg.mod_val_dim {
+        fail marrow_core.Error.ShapeMismatch { expected: batch * n_mods * net.cfg.mod_val_dim, got: mod_vals.len() }
+    }
+    if targets.len() != batch {
+        fail marrow_core.Error.ShapeMismatch { expected: batch, got: targets.len() }
+    }
+    if weights.len() != 0u64 && weights.len() != batch {
+        fail marrow_core.Error.ShapeMismatch { expected: batch, got: weights.len() }
+    }
+    for i in 0u64..mod_ids.len() {
+        let id = mod_ids[i].to_u64()
+        if id >= net.cfg.mod_vocab_size {
+            fail marrow_core.Error.IndexOutOfBounds { index: id, len: net.cfg.mod_vocab_size }
+        }
+    }
+    let d = net.cfg.d_model
+    let hdr_toks = net.cfg.header_tokens()
+    let seq = hdr_toks + n_mods
+    let b_mods = batch * n_mods
+    let bmd = b_mods * d
+
+    // 1. Batched header PLE embedding (+ optional dedicated [CLS] token)
+    net.header_emb.encoder.encode_batch(num_x, batch, mut ws.ple_buf)?
+    net.header_emb.proj.forward(ws.ple_buf, batch, .None, mut ws.header_pre)?
+    for i in 0u64..(batch * d) {
+        ws.header_out[i] = marrow_core.eval_activation(net.header_emb.act, ws.header_pre[i])
+    }
+    if net.cfg.use_cls_skip {
+        for b in 0u64..batch {
+            let s_off = b * d
+            let d_off = b * seq * d
+            for c in 0u64..d {
+                ws.x_cur[d_off + c] = net.cls_token.data[c]
+                ws.x_cur[d_off + d + c] = ws.header_out[s_off + c]
+            }
+        }
+    } else {
+        for b in 0u64..batch {
+            let s_off = b * d
+            let d_off = b * seq * d
+            for c in 0u64..d { ws.x_cur[d_off + c] = ws.header_out[s_off + c] }
+        }
+    }
+
+    // 2. Batched modifier token embeddings (additive or FiLM)
+    if n_mods > 0u64 {
+        net.mod_emb.forward(mod_ids, mut ws.mod_id_out)?
+        net.mod_val_proj.forward(mod_vals, b_mods, .None, mut ws.mod_val_out)?
+        if net.cfg.use_film {
+            net.mod_val_scale.forward(mod_vals, b_mods, .None, mut ws.mod_scale_pre)?
+            for i in 0u64..bmd {
+                ws.mod_scale_tanh[i] = marrow_core.eval_activation(.Tanh, ws.mod_scale_pre[i])
+            }
+            for b in 0u64..batch {
+                for j in 0u64..n_mods {
+                    let s_off = (b * n_mods + j) * d
+                    let d_off = (b * seq + hdr_toks + j) * d
+                    for c in 0u64..d {
+                        ws.x_cur[d_off + c] = ws.mod_id_out[s_off + c] * (1.0f32 + ws.mod_scale_tanh[s_off + c]) + ws.mod_val_out[s_off + c]
+                    }
+                }
+            }
+        } else {
+            for b in 0u64..batch {
+                for j in 0u64..n_mods {
+                    let s_off = (b * n_mods + j) * d
+                    let d_off = (b * seq + hdr_toks + j) * d
+                    for c in 0u64..d {
+                        ws.x_cur[d_off + c] = ws.mod_id_out[s_off + c] + ws.mod_val_out[s_off + c]
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Batched bidirectional set-attention blocks
+    for l in 0u64..net.attn_blocks.len() {
+        net.attn_blocks[l].forward_train_batch(
+            batch, seq, mut ws.layer_caches[l], mut ws.x_cur,
+            mut ws.tmp_td1, mut ws.tmp_td2, mut ws.tmp_td3,
+        )?
+    }
+
+    // 4. Extract CLS tokens + RMSNorm + zero-copy in-place TabM forward/loss/backward
+    net.tabm_head.ensure_train_batch(batch)
+    for b in 0u64..batch {
+        let s_off = b * seq * d
+        let d_off = b * d
+        for c in 0u64..d { ws.cls_pre[d_off + c] = ws.x_cur[s_off + c] }
+    }
+    net.cls_norm.forward(ws.cls_pre, batch, mut ws.cls_out, mut ws.cls_rstd)?
+
+    let loss: f32 = 0.0f32
+    if net.cfg.use_cls_skip {
+        let tin = 2u64 * d
+        for b in 0u64..batch {
+            let s_off = b * d
+            let d_off = b * tin
+            for c in 0u64..d {
+                ws.tabm_in_buf[d_off + c] = ws.cls_out[s_off + c]
+                ws.tabm_in_buf[d_off + d + c] = ws.header_out[s_off + c]
+            }
+        }
+        net.tabm_head.forward_raw_train(ws.tabm_in_buf, batch, mut rng)?
+        loss = net.tabm_head.compute_quantile_loss(targets, weights, batch)?
+        for i in 0u64..(batch * tin) { ws.d_tabm_in[i] = 0.0f32 }
+        net.tabm_head.backward_from_draw(batch, mut ws.d_tabm_in, true)?
+        for b in 0u64..batch {
+            let s_off = b * tin
+            let d_off = b * d
+            for c in 0u64..d { ws.d_cls[d_off + c] = ws.d_tabm_in[s_off + c] }
+        }
+    } else {
+        net.tabm_head.forward_raw_train(ws.cls_out, batch, mut rng)?
+        loss = net.tabm_head.compute_quantile_loss(targets, weights, batch)?
+        for i in 0u64..(batch * d) { ws.d_cls[i] = 0.0f32 }
+        net.tabm_head.backward_from_draw(batch, mut ws.d_cls, true)?
+    }
+
+    // 5. Backward through CLS norm -> dx_cur (reuse header_dout as scratch)
+    for i in 0u64..(batch * seq * d) { ws.dx_cur[i] = 0.0f32 }
+    for i in 0u64..(batch * d) { ws.header_dout[i] = 0.0f32 }
+    net.cls_norm.backward(ws.cls_pre, ws.cls_rstd, ws.d_cls, batch, mut ws.header_dout)?
+    for b in 0u64..batch {
+        let s_off = b * d
+        let d_off = b * seq * d
+        for c in 0u64..d { ws.dx_cur[d_off + c] = ws.header_dout[s_off + c] }
+    }
+
+    // 6. Backward through bidirectional attention blocks
+    let l_idx = net.attn_blocks.len()
+    while l_idx > 0u64 {
+        l_idx -= 1u64
+        net.attn_blocks[l_idx].backward_batch(
+            batch, seq, ws.layer_caches[l_idx], mut ws.dx_cur, mut ws.dx_next,
+            mut ws.tmp_td1, mut ws.tmp_td2, mut ws.tmp_td3,
+            mut ws.tmp_dq, mut ws.tmp_dk, mut ws.tmp_dv,
+            mut ws.tmp_tff1, mut ws.tmp_tff2,
+        )?
+    }
+
+    // 7. Backward into [CLS] token, header embedding, and modifier embeddings
+    if net.cfg.use_cls_skip {
+        let tin = 2u64 * d
+        for b in 0u64..batch {
+            let s_off = b * seq * d
+            let d_off = b * d
+            let t_off = b * tin
+            for c in 0u64..d {
+                net.cls_token.grad[c] = net.cls_token.grad[c] + ws.dx_cur[s_off + c]
+                ws.header_dout[d_off + c] = ws.dx_cur[s_off + d + c] + ws.d_tabm_in[t_off + d + c]
+            }
+        }
+    } else {
+        for b in 0u64..batch {
+            let s_off = b * seq * d
+            let d_off = b * d
+            for c in 0u64..d { ws.header_dout[d_off + c] = ws.dx_cur[s_off + c] }
+        }
+    }
+    for i in 0u64..(batch * d) {
+        ws.header_dpre[i] = ws.header_dout[i] * marrow_core.eval_activation_grad(net.header_emb.act, ws.header_pre[i])
+    }
+    let dummy_dx: [f32; 1] = [0.0f32]
+    net.header_emb.proj.backward(ws.ple_buf, ws.header_dpre, batch, mut dummy_dx, false)?
+
+    if n_mods > 0u64 {
+        for b in 0u64..batch {
+            for j in 0u64..n_mods {
+                let s_off = (b * seq + hdr_toks + j) * d
+                let d_off = (b * n_mods + j) * d
+                for c in 0u64..d { ws.tmp_td1[d_off + c] = ws.dx_cur[s_off + c] }
+            }
+        }
+        let d_mods = ws.tmp_td1[0u64..bmd]
+        if net.cfg.use_film {
+            for i in 0u64..bmd {
+                let g = d_mods[i]
+                let t = ws.mod_scale_tanh[i]
+                ws.d_mod_id[i] = g * (1.0f32 + t)
+                let dtanh = marrow_core.eval_activation_grad(.Tanh, ws.mod_scale_pre[i])
+                ws.d_mod_scale[i] = g * ws.mod_id_out[i] * dtanh
+            }
+            net.mod_emb.backward(mod_ids, ws.d_mod_id)?
+            net.mod_val_scale.backward(mod_vals, ws.d_mod_scale, b_mods, mut dummy_dx, false)?
+            net.mod_val_proj.backward(mod_vals, d_mods, b_mods, mut dummy_dx, false)?
+        } else {
+            net.mod_emb.backward(mod_ids, d_mods)?
+            net.mod_val_proj.backward(mod_vals, d_mods, b_mods, mut dummy_dx, false)?
+        }
+    }
+    loss
+}

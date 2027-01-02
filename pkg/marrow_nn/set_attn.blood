@@ -1,0 +1,757 @@
+/// Bidirectional Set-Attention block (causal=false, NO RoPE -> permutation invariant)
+/// and `ModSetQuantileNet` for unordered item modifiers + numeric header features.
+namespace marrow_nn
+
+/// Validates that `d_model` is a positive multiple of `n_heads` and returns `d_model / n_heads`.
+fn checked_head_dim(d_model: u64, n_heads: u64) -> u64 fails { marrow_core.Error } {
+    if d_model == 0u64 || n_heads == 0u64 || d_model % n_heads != 0u64 {
+        fail marrow_core.Error.InvalidShape {
+            detail: "d_model must be a positive multiple of n_heads",
+        }
+    }
+    d_model / n_heads
+}
+
+/// Bidirectional Transformer block without positional encoding (strictly permutation-invariant).
+pub struct BiAttnBlock {
+    pub d_model: u64
+    pub n_heads: u64
+    pub d_ff: u64
+    pub max_seq: u64
+    pub norm1: RmsNorm
+    pub wq: Linear
+    pub wk: Linear
+    pub wv: Linear
+    pub wo: Linear
+    pub norm2: RmsNorm
+    pub w_gate: Linear
+    pub w_up: Linear
+    pub w_down: Linear
+    // Pre-allocated training caches
+    pub x_in: Vec<f32>
+    pub h1: Vec<f32>
+    pub rstd1: Vec<f32>
+    pub q_heads: Vec<f32>
+    pub k_heads: Vec<f32>
+    pub v_heads: Vec<f32>
+    pub attn_heads: Vec<f32>
+    pub attn_lse: Vec<f32>
+    pub attn_merged: Vec<f32>
+    pub x_mid: Vec<f32>
+    pub h2: Vec<f32>
+    pub rstd2: Vec<f32>
+    pub gate_pre: Vec<f32>
+    pub up_pre: Vec<f32>
+    pub swiglu_out: Vec<f32>
+}
+
+pub fn BiAttnBlock.new(
+    d_model: u64,
+    n_heads: u64,
+    d_ff: u64,
+    max_seq: u64,
+    mut rng: std.rand.Rng,
+) -> BiAttnBlock {
+    let td = max_seq * d_model
+    let tff = max_seq * d_ff
+    BiAttnBlock {
+        d_model: d_model,
+        n_heads: n_heads,
+        d_ff: d_ff,
+        max_seq: max_seq,
+        norm1: RmsNorm.new(d_model, 1.0e-5f32),
+        wq: Linear.new(d_model, d_model, false, mut rng),
+        wk: Linear.new(d_model, d_model, false, mut rng),
+        wv: Linear.new(d_model, d_model, false, mut rng),
+        wo: Linear.new(d_model, d_model, false, mut rng),
+        norm2: RmsNorm.new(d_model, 1.0e-5f32),
+        w_gate: Linear.new(d_model, d_ff, false, mut rng),
+        w_up: Linear.new(d_model, d_ff, false, mut rng),
+        w_down: Linear.new(d_ff, d_model, false, mut rng),
+        x_in: Vec.filled<f32>(td, 0.0f32),
+        h1: Vec.filled<f32>(td, 0.0f32),
+        rstd1: Vec.filled<f32>(max_seq, 0.0f32),
+        q_heads: Vec.filled<f32>(td, 0.0f32),
+        k_heads: Vec.filled<f32>(td, 0.0f32),
+        v_heads: Vec.filled<f32>(td, 0.0f32),
+        attn_heads: Vec.filled<f32>(td, 0.0f32),
+        attn_lse: Vec.filled<f32>(n_heads * max_seq, 0.0f32),
+        attn_merged: Vec.filled<f32>(td, 0.0f32),
+        x_mid: Vec.filled<f32>(td, 0.0f32),
+        h2: Vec.filled<f32>(td, 0.0f32),
+        rstd2: Vec.filled<f32>(max_seq, 0.0f32),
+        gate_pre: Vec.filled<f32>(tff, 0.0f32),
+        up_pre: Vec.filled<f32>(tff, 0.0f32),
+        swiglu_out: Vec.filled<f32>(tff, 0.0f32),
+    }
+}
+
+priv fn split_heads_bi(src: [f32], mut dst: [f32], seq_len: u64, n_heads: u64, head_dim: u64) {
+    let d_model = n_heads * head_dim
+    for t in 0u64..seq_len {
+        for h in 0u64..n_heads {
+            let s_off = t * d_model + h * head_dim
+            let d_off = (h * seq_len + t) * head_dim
+            for d in 0u64..head_dim {
+                dst[d_off + d] = src[s_off + d]
+            }
+        }
+    }
+}
+
+priv fn merge_heads_bi(src: [f32], mut dst: [f32], seq_len: u64, n_heads: u64, head_dim: u64) {
+    let d_model = n_heads * head_dim
+    for t in 0u64..seq_len {
+        for h in 0u64..n_heads {
+            let s_off = (h * seq_len + t) * head_dim
+            let d_off = t * d_model + h * head_dim
+            for d in 0u64..head_dim {
+                dst[d_off + d] = src[s_off + d]
+            }
+        }
+    }
+}
+
+/// Training forward pass (`causal = false`, no RoPE).
+pub fn BiAttnBlock.forward_train(
+    mut blk: BiAttnBlock,
+    seq: u64,
+    mut x_cur: [f32],
+    mut tmp_td1: [f32],
+    mut tmp_td2: [f32],
+    mut tmp_td3: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let d = blk.d_model
+    let nh = blk.n_heads
+    let hd = checked_head_dim(d, nh)?
+    let ff = blk.d_ff
+    let td = seq * d
+    let tff = seq * ff
+    for i in 0u64..td { blk.x_in[i] = x_cur[i] }
+
+    blk.norm1.forward(x_cur, seq, mut blk.h1, mut blk.rstd1)?
+    blk.wq.forward(blk.h1, seq, .None, mut tmp_td1)?
+    blk.wk.forward(blk.h1, seq, .None, mut tmp_td2)?
+    blk.wv.forward(blk.h1, seq, .None, mut tmp_td3)?
+
+    split_heads_bi(tmp_td1, mut blk.q_heads, seq, nh, hd)
+    split_heads_bi(tmp_td2, mut blk.k_heads, seq, nh, hd)
+    split_heads_bi(tmp_td3, mut blk.v_heads, seq, nh, hd)
+
+    marrow_core.Compute.fused_flash_attn_fwd(
+        nh, seq, hd, false,
+        blk.q_heads, blk.k_heads, blk.v_heads,
+        mut blk.attn_heads, mut blk.attn_lse,
+    )?
+
+    merge_heads_bi(blk.attn_heads, mut blk.attn_merged, seq, nh, hd)
+    blk.wo.forward(blk.attn_merged, seq, .None, mut tmp_td1)?
+    for i in 0u64..td {
+        let v = x_cur[i] + tmp_td1[i]
+        blk.x_mid[i] = v
+        x_cur[i] = v
+    }
+
+    blk.norm2.forward(x_cur, seq, mut blk.h2, mut blk.rstd2)?
+    blk.w_gate.forward(blk.h2, seq, .None, mut blk.gate_pre)?
+    blk.w_up.forward(blk.h2, seq, .None, mut blk.up_pre)?
+    for i in 0u64..tff {
+        blk.swiglu_out[i] = marrow_core.eval_activation(.Silu, blk.gate_pre[i]) * blk.up_pre[i]
+    }
+    blk.w_down.forward(blk.swiglu_out, seq, .None, mut tmp_td1)?
+    for i in 0u64..td {
+        x_cur[i] = x_cur[i] + tmp_td1[i]
+    }
+}
+
+/// Immutable inference forward pass (`causal = false`, no RoPE).
+pub fn BiAttnBlock.forward_eval(
+    blk: BiAttnBlock,
+    seq: u64,
+    mut x_cur: [f32],
+    mut h: [f32],
+    mut rstd: [f32],
+    mut t1: [f32],
+    mut t2: [f32],
+    mut t3: [f32],
+    mut qh: [f32],
+    mut kh: [f32],
+    mut vh: [f32],
+    mut ah: [f32],
+    mut lse: [f32],
+    mut gate: [f32],
+    mut up: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let d = blk.d_model
+    let nh = blk.n_heads
+    let hd = checked_head_dim(d, nh)?
+    let ff = blk.d_ff
+    let td = seq * d
+    let tff = seq * ff
+
+    blk.norm1.forward(x_cur, seq, mut h, mut rstd)?
+    blk.wq.forward(h, seq, .None, mut t1)?
+    blk.wk.forward(h, seq, .None, mut t2)?
+    blk.wv.forward(h, seq, .None, mut t3)?
+
+    split_heads_bi(t1, mut qh, seq, nh, hd)
+    split_heads_bi(t2, mut kh, seq, nh, hd)
+    split_heads_bi(t3, mut vh, seq, nh, hd)
+
+    marrow_core.Compute.fused_flash_attn_fwd(nh, seq, hd, false, qh, kh, vh, mut ah, mut lse)?
+    merge_heads_bi(ah, mut t2, seq, nh, hd)
+    blk.wo.forward(t2, seq, .None, mut t1)?
+    for i in 0u64..td { x_cur[i] = x_cur[i] + t1[i] }
+
+    blk.norm2.forward(x_cur, seq, mut h, mut rstd)?
+    blk.w_gate.forward(h, seq, .None, mut gate)?
+    blk.w_up.forward(h, seq, .None, mut up)?
+    for i in 0u64..tff {
+        gate[i] = marrow_core.eval_activation(.Silu, gate[i]) * up[i]
+    }
+    blk.w_down.forward(gate, seq, .None, mut t1)?
+    for i in 0u64..td { x_cur[i] = x_cur[i] + t1[i] }
+}
+
+/// Backward pass through `BiAttnBlock` (`causal = false`, no RoPE).
+pub fn BiAttnBlock.backward(
+    mut blk: BiAttnBlock,
+    seq: u64,
+    mut dx_cur: [f32],
+    mut dx_next: [f32],
+    mut tmp_td1: [f32],
+    mut tmp_td2: [f32],
+    mut tmp_td3: [f32],
+    mut tmp_dq: [f32],
+    mut tmp_dk: [f32],
+    mut tmp_dv: [f32],
+    mut tmp_tff1: [f32],
+    mut tmp_tff2: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let d = blk.d_model
+    let nh = blk.n_heads
+    let hd = checked_head_dim(d, nh)?
+    let ff = blk.d_ff
+    let td = seq * d
+    let tff = seq * ff
+
+    for i in 0u64..tff { tmp_tff1[i] = 0.0f32 }
+    blk.w_down.backward(blk.swiglu_out, dx_cur, seq, mut tmp_tff1, true)?
+    for i in 0u64..tff {
+        let dy = tmp_tff1[i]
+        let g_pre = blk.gate_pre[i]
+        let u_pre = blk.up_pre[i]
+        tmp_tff1[i] = dy * u_pre * marrow_core.eval_activation_grad(.Silu, g_pre)
+        tmp_tff2[i] = dy * marrow_core.eval_activation(.Silu, g_pre)
+    }
+    for i in 0u64..td { dx_next[i] = 0.0f32 }
+    blk.w_gate.backward(blk.h2, tmp_tff1, seq, mut dx_next, true)?
+    blk.w_up.backward(blk.h2, tmp_tff2, seq, mut dx_next, true)?
+    blk.norm2.backward(blk.x_mid, blk.rstd2, dx_next, seq, mut dx_cur)?
+
+    for i in 0u64..td { tmp_td1[i] = 0.0f32 }
+    blk.wo.backward(blk.attn_merged, dx_cur, seq, mut tmp_td1, true)?
+    split_heads_bi(tmp_td1, mut tmp_td2, seq, nh, hd)
+
+    for i in 0u64..td { tmp_dq[i] = 0.0f32; tmp_dk[i] = 0.0f32; tmp_dv[i] = 0.0f32 }
+    marrow_core.Compute.fused_flash_attn_bwd(
+        nh, seq, hd, false,
+        blk.q_heads, blk.k_heads, blk.v_heads,
+        blk.attn_heads, blk.attn_lse, tmp_td2,
+        mut tmp_dq, mut tmp_dk, mut tmp_dv,
+    )?
+
+    merge_heads_bi(tmp_dq, mut tmp_td1, seq, nh, hd)
+    merge_heads_bi(tmp_dk, mut tmp_td2, seq, nh, hd)
+    merge_heads_bi(tmp_dv, mut tmp_td3, seq, nh, hd)
+
+    for i in 0u64..td { dx_next[i] = 0.0f32 }
+    blk.wq.backward(blk.h1, tmp_td1, seq, mut dx_next, true)?
+    blk.wk.backward(blk.h1, tmp_td2, seq, mut dx_next, true)?
+    blk.wv.backward(blk.h1, tmp_td3, seq, mut dx_next, true)?
+    blk.norm1.backward(blk.x_in, blk.rstd1, dx_next, seq, mut dx_cur)?
+}
+
+pub fn BiAttnBlock.zero_grad(mut blk: BiAttnBlock) {
+    blk.norm1.zero_grad()
+    blk.wq.zero_grad()
+    blk.wk.zero_grad()
+    blk.wv.zero_grad()
+    blk.wo.zero_grad()
+    blk.norm2.zero_grad()
+    blk.w_gate.zero_grad()
+    blk.w_up.zero_grad()
+    blk.w_down.zero_grad()
+}
+
+pub fn BiAttnBlock.step(
+    mut blk: BiAttnBlock,
+    opt: OptimConfig,
+    lr: f32,
+    step_num: u64,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    blk.norm1.step(opt, lr, step_num)?
+    blk.wq.step(opt, lr, step_num)?
+    blk.wk.step(opt, lr, step_num)?
+    blk.wv.step(opt, lr, step_num)?
+    blk.wo.step(opt, lr, step_num)?
+    blk.norm2.step(opt, lr, step_num)?
+    blk.w_gate.step(opt, lr, step_num)?
+    blk.w_up.step(opt, lr, step_num)?
+    blk.w_down.step(opt, lr, step_num)?
+}
+
+pub fn BiAttnBlock.numel(blk: BiAttnBlock) -> u64 {
+    blk.norm1.gamma.numel() + blk.wq.numel() + blk.wk.numel() + blk.wv.numel() + blk.wo.numel() +
+    blk.norm2.gamma.numel() + blk.w_gate.numel() + blk.w_up.numel() + blk.w_down.numel()
+}
+
+pub fn BiAttnBlock.grad_sq_norm(blk: BiAttnBlock) -> f64 {
+    blk.norm1.gamma.grad_sq_norm() + blk.wq.w.grad_sq_norm() + blk.wk.w.grad_sq_norm() +
+    blk.wv.w.grad_sq_norm() + blk.wo.w.grad_sq_norm() + blk.norm2.gamma.grad_sq_norm() +
+    blk.w_gate.w.grad_sq_norm() + blk.w_up.w.grad_sq_norm() + blk.w_down.w.grad_sq_norm()
+}
+
+pub fn BiAttnBlock.scale_grad(mut blk: BiAttnBlock, sc: f32) {
+    blk.norm1.gamma.scale_grad(sc)
+    blk.wq.w.scale_grad(sc)
+    blk.wk.w.scale_grad(sc)
+    blk.wv.w.scale_grad(sc)
+    blk.wo.w.scale_grad(sc)
+    blk.norm2.gamma.scale_grad(sc)
+    blk.w_gate.w.scale_grad(sc)
+    blk.w_up.w.scale_grad(sc)
+    blk.w_down.w.scale_grad(sc)
+}
+
+/// Configuration for `ModSetQuantileNet`.
+@derive(std.Eq, std.Show)
+pub struct ModSetConfig {
+    pub n_num_features: u64
+    pub num_ple_bins: u64
+    pub mod_vocab_size: u64
+    pub mod_val_dim: u64
+    pub max_mods: u64
+    pub d_model: u64
+    pub n_heads: u64
+    pub d_ff: u64
+    pub n_attn_layers: u64
+    pub k_ensemble: u64
+    pub n_tabm_blocks: u64
+    pub dropout_p: f32
+    pub q_cfg: QuantileConfig
+    pub use_film: bool = false
+    pub use_cls_skip: bool = false
+    pub rademacher_init: bool = false
+}
+
+pub fn ModSetConfig.duplicate(c: ModSetConfig) -> ModSetConfig {
+    ModSetConfig {
+        n_num_features: c.n_num_features,
+        num_ple_bins: c.num_ple_bins,
+        mod_vocab_size: c.mod_vocab_size,
+        mod_val_dim: c.mod_val_dim,
+        max_mods: c.max_mods,
+        d_model: c.d_model,
+        n_heads: c.n_heads,
+        d_ff: c.d_ff,
+        n_attn_layers: c.n_attn_layers,
+        k_ensemble: c.k_ensemble,
+        n_tabm_blocks: c.n_tabm_blocks,
+        dropout_p: c.dropout_p,
+        q_cfg: c.q_cfg,
+        use_film: c.use_film,
+        use_cls_skip: c.use_cls_skip,
+        rademacher_init: c.rademacher_init,
+    }
+}
+
+pub fn ModSetConfig.header_tokens(c: ModSetConfig) -> u64 {
+    if c.use_cls_skip { 2u64 } else { 1u64 }
+}
+
+pub fn ModSetConfig.max_seq(c: ModSetConfig) -> u64 {
+    c.header_tokens() + c.max_mods
+}
+
+pub fn ModSetConfig.tabm_in_dim(c: ModSetConfig) -> u64 {
+    if c.use_cls_skip { 2u64 * c.d_model } else { c.d_model }
+}
+
+/// Exact leave-one-out counterfactual attribution for a single set element.
+@derive(Copy, std.Show)
+pub struct ModAttribution {
+    pub mod_index: u64
+    pub mod_id: u32
+    pub log_delta: f32
+    pub exp_delta: f32
+}
+
+/// End-to-end PLE + Bidirectional Set Attention + TabM Quantile Regressor.
+pub struct ModSetQuantileNet {
+    pub cfg: ModSetConfig
+    pub header_emb: PleEmbedding
+    pub mod_emb: Embedding
+    pub mod_val_proj: Linear
+    pub mod_val_scale: Linear
+    pub cls_token: Param
+    pub attn_blocks: Vec<BiAttnBlock>
+    pub cls_norm: RmsNorm
+    pub tabm_head: TabMQuantileNet
+    // Pre-allocated single-item scratch buffers (ragged mod counts without padding waste)
+    pub x_cur: Vec<f32>
+    pub header_save: Vec<f32>
+    pub cls_pre: Vec<f32>
+    pub cls_out: Vec<f32>
+    pub cls_rstd: Vec<f32>
+    pub tabm_in_buf: Vec<f32>
+    pub d_tabm_in: Vec<f32>
+    pub mod_id_buf: Vec<f32>
+    pub mod_val_out: Vec<f32>
+    pub mod_scale_pre: Vec<f32>
+    pub mod_scale_tanh: Vec<f32>
+    pub d_mod_id: Vec<f32>
+    pub d_mod_scale: Vec<f32>
+    pub dx_cur: Vec<f32>
+    pub dx_next: Vec<f32>
+    pub d_cls: Vec<f32>
+    pub tmp_td1: Vec<f32>
+    pub tmp_td2: Vec<f32>
+    pub tmp_td3: Vec<f32>
+    pub tmp_dq: Vec<f32>
+    pub tmp_dk: Vec<f32>
+    pub tmp_dv: Vec<f32>
+    pub tmp_tff1: Vec<f32>
+    pub tmp_tff2: Vec<f32>
+}
+
+pub fn ModSetQuantileNet.new(
+    cfg: ModSetConfig,
+    move header_encoder: PleEncoder,
+    seed: u64,
+) -> ModSetQuantileNet {
+    let rng = std.rand.seeded(seed)
+    let max_seq = cfg.max_seq()
+    let d = cfg.d_model
+    let td = max_seq * d
+    let tff = max_seq * cfg.d_ff
+    let md = cfg.max_mods * d
+    let tin = cfg.tabm_in_dim()
+
+    let header_emb = PleEmbedding.new(move header_encoder, d, 1u64, .Silu, mut rng)
+    let mod_emb = Embedding.new(cfg.mod_vocab_size, d, mut rng)
+    let mod_val_proj = Linear.new(cfg.mod_val_dim, d, true, mut rng)
+    let mod_val_scale = if cfg.use_film {
+        let sc = Linear.new(cfg.mod_val_dim, d, true, mut rng)
+        for i in 0u64..sc.w.data.len() { sc.w.data[i] = sc.w.data[i] * 0.05f32 }
+        move sc
+    } else {
+        Linear {
+            in_features: 0u64, out_features: 0u64, has_bias: false,
+            w: Param.zeros(marrow_core.Shape.d2(0u64, 0u64)),
+            b: Param.zeros(marrow_core.Shape.d1(0u64)),
+        }
+    }
+    let cls_token = if cfg.use_cls_skip {
+        let ct = marrow_core.Tensor.randn(marrow_core.Shape.d1(d), 0.0f32, 0.02f32, mut rng)
+        Param.from_tensor(move ct)
+    } else {
+        Param.zeros(marrow_core.Shape.d1(0u64))
+    }
+    let attn_blocks: Vec<BiAttnBlock> = Vec.with_capacity<BiAttnBlock>(cfg.n_attn_layers)
+    for _l in 0u64..cfg.n_attn_layers {
+        attn_blocks.push(BiAttnBlock.new(d, cfg.n_heads, cfg.d_ff, max_seq, mut rng))
+    }
+    let cls_norm = RmsNorm.new(d, 1.0e-5f32)
+    let tabm_cfg = TabMConfig {
+        d_in: tin,
+        d_hidden: d,
+        n_blocks: cfg.n_tabm_blocks,
+        k_heads: cfg.k_ensemble,
+        dropout_p: cfg.dropout_p,
+        max_batch: 1u64,
+        q_cfg: cfg.q_cfg,
+        rademacher_init: cfg.rademacher_init,
+    }
+    let tabm_head = TabMQuantileNet.new(tabm_cfg, seed ^ 0x9E3779B97F4A7C15u64)
+
+    ModSetQuantileNet {
+        cfg: cfg.duplicate(),
+        header_emb: move header_emb,
+        mod_emb: move mod_emb,
+        mod_val_proj: move mod_val_proj,
+        mod_val_scale: move mod_val_scale,
+        cls_token: move cls_token,
+        attn_blocks: move attn_blocks,
+        cls_norm: move cls_norm,
+        tabm_head: move tabm_head,
+        x_cur: Vec.filled<f32>(td, 0.0f32),
+        header_save: Vec.filled<f32>(d, 0.0f32),
+        cls_pre: Vec.filled<f32>(d, 0.0f32),
+        cls_out: Vec.filled<f32>(d, 0.0f32),
+        cls_rstd: Vec.filled<f32>(1u64, 0.0f32),
+        tabm_in_buf: Vec.filled<f32>(tin, 0.0f32),
+        d_tabm_in: Vec.filled<f32>(tin, 0.0f32),
+        mod_id_buf: Vec.filled<f32>(md, 0.0f32),
+        mod_val_out: Vec.filled<f32>(md, 0.0f32),
+        mod_scale_pre: Vec.filled<f32>(if cfg.use_film { md } else { 0u64 }, 0.0f32),
+        mod_scale_tanh: Vec.filled<f32>(if cfg.use_film { md } else { 0u64 }, 0.0f32),
+        d_mod_id: Vec.filled<f32>(if cfg.use_film { md } else { 0u64 }, 0.0f32),
+        d_mod_scale: Vec.filled<f32>(if cfg.use_film { md } else { 0u64 }, 0.0f32),
+        dx_cur: Vec.filled<f32>(td, 0.0f32),
+        dx_next: Vec.filled<f32>(td, 0.0f32),
+        d_cls: Vec.filled<f32>(d, 0.0f32),
+        tmp_td1: Vec.filled<f32>(td, 0.0f32),
+        tmp_td2: Vec.filled<f32>(td, 0.0f32),
+        tmp_td3: Vec.filled<f32>(td, 0.0f32),
+        tmp_dq: Vec.filled<f32>(td, 0.0f32),
+        tmp_dk: Vec.filled<f32>(td, 0.0f32),
+        tmp_dv: Vec.filled<f32>(td, 0.0f32),
+        tmp_tff1: Vec.filled<f32>(tff, 0.0f32),
+        tmp_tff2: Vec.filled<f32>(tff, 0.0f32),
+    }
+}
+
+pub fn ModSetQuantileNet.zero_grad(mut net: ModSetQuantileNet) {
+    net.header_emb.zero_grad()
+    net.mod_emb.zero_grad()
+    net.mod_val_proj.zero_grad()
+    if net.cfg.use_film { net.mod_val_scale.zero_grad() }
+    if net.cfg.use_cls_skip { net.cls_token.zero_grad() }
+    for l in 0u64..net.attn_blocks.len() {
+        net.attn_blocks[l].zero_grad()
+    }
+    net.cls_norm.zero_grad()
+    net.tabm_head.zero_grad()
+}
+
+pub fn ModSetQuantileNet.grad_sq_norm(net: ModSetQuantileNet) -> f64 {
+    let sq = net.header_emb.grad_sq_norm() + net.mod_emb.weight.grad_sq_norm() +
+        net.mod_val_proj.w.grad_sq_norm() + net.mod_val_proj.b.grad_sq_norm() +
+        net.cls_norm.gamma.grad_sq_norm() + net.tabm_head.grad_sq_norm()
+    if net.cfg.use_film {
+        sq = sq + net.mod_val_scale.w.grad_sq_norm() + net.mod_val_scale.b.grad_sq_norm()
+    }
+    if net.cfg.use_cls_skip {
+        sq = sq + net.cls_token.grad_sq_norm()
+    }
+    for l in 0u64..net.attn_blocks.len() {
+        sq = sq + net.attn_blocks[l].grad_sq_norm()
+    }
+    sq
+}
+
+pub fn ModSetQuantileNet.scale_grad(mut net: ModSetQuantileNet, sc: f32) {
+    net.header_emb.scale_grad(sc)
+    net.mod_emb.weight.scale_grad(sc)
+    net.mod_val_proj.w.scale_grad(sc)
+    net.mod_val_proj.b.scale_grad(sc)
+    if net.cfg.use_film {
+        net.mod_val_scale.w.scale_grad(sc)
+        net.mod_val_scale.b.scale_grad(sc)
+    }
+    if net.cfg.use_cls_skip { net.cls_token.scale_grad(sc) }
+    for l in 0u64..net.attn_blocks.len() {
+        net.attn_blocks[l].scale_grad(sc)
+    }
+    net.cls_norm.gamma.scale_grad(sc)
+    net.tabm_head.scale_grad(sc)
+}
+
+pub fn ModSetQuantileNet.step(
+    mut net: ModSetQuantileNet,
+    opt: OptimConfig,
+    lr: f32,
+    step_num: u64,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    net.header_emb.step(opt, lr, step_num)?
+    net.mod_emb.step(opt, lr, step_num)?
+    net.mod_val_proj.step(opt, lr, step_num)?
+    if net.cfg.use_film { net.mod_val_scale.step(opt, lr, step_num)? }
+    if net.cfg.use_cls_skip { step_param(mut net.cls_token, opt, lr, step_num, false)? }
+    for l in 0u64..net.attn_blocks.len() {
+        net.attn_blocks[l].step(opt, lr, step_num)?
+    }
+    net.cls_norm.step(opt, lr, step_num)?
+    net.tabm_head.step(opt, lr, step_num)?
+}
+
+pub fn ModSetQuantileNet.numel(net: ModSetQuantileNet) -> u64 {
+    let total = net.header_emb.numel() + net.mod_emb.weight.numel() +
+        net.mod_val_proj.numel() + net.cls_norm.gamma.numel() + net.tabm_head.numel()
+    if net.cfg.use_film { total += net.mod_val_scale.numel() }
+    if net.cfg.use_cls_skip { total += net.cls_token.numel() }
+    for l in 0u64..net.attn_blocks.len() {
+        total += net.attn_blocks[l].numel()
+    }
+    total
+}
+
+/// Forward + backward for one item, ACCUMULATING `max(weight, 0) * grad` (no `zero_grad`, no `step`)
+/// and returning `max(weight, 0) * loss`. To normalize nonuniformly weighted batches, guard with
+/// `if sum_w > 0.0` before dividing the summed loss by `sum_w` and calling `scale_grad(1.0 / sum_w)`
+/// (leaving loss and gradients zero when no weight is positive). Exact parity with
+/// `accum_bucket_grad` holds when dropout is disabled (`dropout_p == 0`) or masks match identically;
+/// with `dropout_p > 0`, item-first vs block-first RNG mask order differs, though both remain valid
+/// stochastic estimators.
+pub fn ModSetQuantileNet.accum_item_grad(
+    mut net: ModSetQuantileNet,
+    num_x: [f32],
+    mod_ids: [u32],
+    mod_vals: [f32],
+    target: f32,
+    weight: f32,
+    mut rng: std.rand.Rng,
+) -> f32 needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let n_mods = mod_ids.len()
+    if n_mods > net.cfg.max_mods {
+        fail marrow_core.Error.InvalidShape { detail: "mod count exceeds max_mods" }
+    }
+    if mod_vals.len() != n_mods * net.cfg.mod_val_dim {
+        fail marrow_core.Error.ShapeMismatch {
+            expected: n_mods * net.cfg.mod_val_dim,
+            got: mod_vals.len(),
+        }
+    }
+    let d = net.cfg.d_model
+    let hdr_toks = net.cfg.header_tokens()
+    let mod_off = hdr_toks * d
+    let seq = hdr_toks + n_mods
+    let td = seq * d
+    let md = n_mods * d
+
+    // Header / CLS tokens
+    if net.cfg.use_cls_skip {
+        for c in 0u64..d { net.x_cur[c] = net.cls_token.data[c] }
+        net.header_emb.forward(num_x, 1u64, mut net.header_save)?
+        for c in 0u64..d { net.x_cur[d + c] = net.header_save[c] }
+    } else {
+        net.header_emb.forward(num_x, 1u64, mut net.x_cur)?
+    }
+
+    // Modifier tokens: additive or FiLM (`e * (1 + tanh(scale(v))) + shift(v)`)
+    if n_mods > 0u64 {
+        net.mod_emb.forward(mod_ids, mut net.mod_id_buf)?
+        net.mod_val_proj.forward(mod_vals, n_mods, .None, mut net.mod_val_out)?
+        if net.cfg.use_film {
+            net.mod_val_scale.forward(mod_vals, n_mods, .None, mut net.mod_scale_pre)?
+            for i in 0u64..md {
+                let t = marrow_core.eval_activation(.Tanh, net.mod_scale_pre[i])
+                net.mod_scale_tanh[i] = t
+                net.x_cur[mod_off + i] = net.mod_id_buf[i] * (1.0f32 + t) + net.mod_val_out[i]
+            }
+        } else {
+            for i in 0u64..md {
+                net.x_cur[mod_off + i] = net.mod_id_buf[i] + net.mod_val_out[i]
+            }
+        }
+    }
+
+    for l in 0u64..net.attn_blocks.len() {
+        net.attn_blocks[l].forward_train(
+            seq, mut net.x_cur, mut net.tmp_td1, mut net.tmp_td2, mut net.tmp_td3,
+        )?
+    }
+
+    for c in 0u64..d { net.cls_pre[c] = net.x_cur[c] }
+    net.cls_norm.forward(net.cls_pre, 1u64, mut net.cls_out, mut net.cls_rstd)?
+
+    if net.cfg.use_cls_skip {
+        for c in 0u64..d {
+            net.tabm_in_buf[c] = net.cls_out[c]
+            net.tabm_in_buf[d + c] = net.header_save[c]
+        }
+        net.tabm_head.forward_raw_train(net.tabm_in_buf, 1u64, mut rng)?
+    } else {
+        net.tabm_head.forward_raw_train(net.cls_out, 1u64, mut rng)?
+    }
+    let w_pos = if weight > 0.0f32 { weight } else { 0.0f32 }
+    let t_arr: [f32; 1] = [target]
+    let w_arr: [f32; 1] = [w_pos]
+    let raw_loss = net.tabm_head.compute_quantile_loss(t_arr, w_arr, 1u64)?
+    if w_pos > 0.0f32 && w_pos != 1.0f32 {
+        let draw_n = net.cfg.k_ensemble * 3u64
+        for i in 0u64..draw_n {
+            net.tabm_head.draw[i] = net.tabm_head.draw[i] * w_pos
+        }
+    }
+    let loss = raw_loss * w_pos
+
+    // Backward through TabM head -> d_cls (+ optional header skip)
+    if net.cfg.use_cls_skip {
+        for c in 0u64..(2u64 * d) { net.d_tabm_in[c] = 0.0f32 }
+        net.tabm_head.backward_from_draw(1u64, mut net.d_tabm_in, true)?
+        for c in 0u64..d { net.d_cls[c] = net.d_tabm_in[c] }
+    } else {
+        for c in 0u64..d { net.d_cls[c] = 0.0f32 }
+        net.tabm_head.backward_from_draw(1u64, mut net.d_cls, true)?
+    }
+    for i in 0u64..td { net.dx_cur[i] = 0.0f32 }
+    net.cls_norm.backward(net.cls_pre, net.cls_rstd, net.d_cls, 1u64, mut net.dx_cur)?
+
+    let l_idx = net.attn_blocks.len()
+    while l_idx > 0u64 {
+        l_idx -= 1u64
+        net.attn_blocks[l_idx].backward(
+            seq, mut net.dx_cur, mut net.dx_next,
+            mut net.tmp_td1, mut net.tmp_td2, mut net.tmp_td3,
+            mut net.tmp_dq, mut net.tmp_dk, mut net.tmp_dv,
+            mut net.tmp_tff1, mut net.tmp_tff2,
+        )?
+    }
+
+    if net.cfg.use_cls_skip {
+        for c in 0u64..d {
+            net.cls_token.grad[c] = net.cls_token.grad[c] + net.dx_cur[c]
+            net.d_cls[c] = net.dx_cur[d + c] + net.d_tabm_in[d + c]
+        }
+        net.header_emb.backward(net.d_cls, 1u64)?
+    } else {
+        net.header_emb.backward(net.dx_cur.slice(0u64, d), 1u64)?
+    }
+    if n_mods > 0u64 {
+        let d_mods = net.dx_cur.slice(mod_off, td)
+        let dummy_dx: [f32; 1] = [0.0f32]
+        if net.cfg.use_film {
+            for i in 0u64..md {
+                let g = d_mods[i]
+                let t = net.mod_scale_tanh[i]
+                net.d_mod_id[i] = g * (1.0f32 + t)
+                let dtanh = marrow_core.eval_activation_grad(.Tanh, net.mod_scale_pre[i])
+                net.d_mod_scale[i] = g * net.mod_id_buf[i] * dtanh
+            }
+            net.mod_emb.backward(mod_ids, net.d_mod_id)?
+            net.mod_val_scale.backward(mod_vals, net.d_mod_scale, n_mods, mut dummy_dx, false)?
+            net.mod_val_proj.backward(mod_vals, d_mods, n_mods, mut dummy_dx, false)?
+        } else {
+            net.mod_emb.backward(mod_ids, d_mods)?
+            net.mod_val_proj.backward(mod_vals, d_mods, n_mods, mut dummy_dx, false)?
+        }
+    }
+    loss
+}
+
+/// Convenience single-item training step (`zero_grad` -> `accum` -> clip -> `step`).
+pub fn ModSetQuantileNet.train_step_item(
+    mut net: ModSetQuantileNet,
+    num_x: [f32],
+    mod_ids: [u32],
+    mod_vals: [f32],
+    target: f32,
+    weight: f32,
+    opt: OptimConfig,
+    lr: f32,
+    step_num: u64,
+    mut rng: std.rand.Rng,
+) -> f32 needs { marrow_core.Compute } fails { marrow_core.Error } {
+    net.zero_grad()
+    let loss = net.accum_item_grad(num_x, mod_ids, mod_vals, target, weight, mut rng)?
+    if opt.grad_clip > 0.0f32 {
+        let gnorm = std.f64.sqrt(net.grad_sq_norm()).to_f32()
+        if gnorm > opt.grad_clip {
+            net.scale_grad(opt.grad_clip / (gnorm + 1.0e-6f32))
+        }
+    }
+    net.step(opt, lr, step_num)?
+    loss
+}

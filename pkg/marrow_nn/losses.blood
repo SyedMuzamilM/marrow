@@ -1,0 +1,488 @@
+/// Tabular regression losses, non-crossing 3-quantile head, CQR calibration,
+/// and reliability classification for uncertainty-aware regression.
+namespace marrow_nn
+
+/// Numerically stable logistic sigmoid `1 / (1 + exp(-x))`.
+pub fn sigmoid(x: f32) -> f32 {
+    if x >= 0.0f32 {
+        if x > 88.0f32 { return 1.0f32 }
+        let e = std.f32.exp(-x)
+        1.0f32 / (1.0f32 + e)
+    } else {
+        if x < -88.0f32 { return 0.0f32 }
+        let e = std.f32.exp(x)
+        e / (1.0f32 + e)
+    }
+}
+
+/// Numerically stable softplus `ln(1 + exp(x))`.
+pub fn softplus(x: f32) -> f32 {
+    if x > 20.0f32 {
+        x
+    } else if x < -20.0f32 {
+        std.f32.exp(x)
+    } else {
+        std.f32.ln(1.0f32 + std.f32.exp(x))
+    }
+}
+
+/// Derivative of `softplus(x)` with respect to `x`.
+pub fn softplus_grad(x: f32) -> f32 {
+    sigmoid(x)
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn validate_weighted_targets(
+    pred_len: u64,
+    target_len: u64,
+    weights_len: u64,
+    dpred_len: u64,
+) fails { marrow_core.Error } {
+    if pred_len != target_len {
+        fail marrow_core.Error.ShapeMismatch { expected: pred_len, got: target_len }
+    }
+    if weights_len != 0u64 && weights_len != pred_len {
+        fail marrow_core.Error.ShapeMismatch { expected: pred_len, got: weights_len }
+    }
+    if dpred_len < pred_len {
+        fail marrow_core.Error.BufferTooSmall { expected: pred_len, actual: dpred_len }
+    }
+}
+
+priv fn sum_positive_weights(n: u64, weights: [f32]) -> f64 {
+    if weights.len() == 0u64 {
+        return n.to_f64()
+    }
+    let total: f64 = 0.0
+    for i in 0u64..n {
+        let w = weights[i]
+        if w > 0.0f32 {
+            total = total + w.to_f64()
+        }
+    }
+    total
+}
+
+/// Weighted mean Huber loss and gradient w.r.t. `pred`.
+/// Pass an empty `weights` slice for uniform unit weights.
+pub fn huber_loss(
+    pred: [f32],
+    target: [f32],
+    weights: [f32],
+    delta: f32,
+    mut dpred: [f32],
+) -> f32 fails { marrow_core.Error } {
+    let n = pred.len()
+    validate_weighted_targets(n, target.len(), weights.len(), dpred.len())?
+    if delta <= 0.0f32 {
+        fail marrow_core.Error.InvalidShape { detail: "huber_loss delta must be > 0" }
+    }
+    if n == 0u64 { return 0.0f32 }
+
+    let sum_w = sum_positive_weights(n, weights)
+    if sum_w <= 0.0 {
+        for i in 0u64..n { dpred[i] = 0.0f32 }
+        return 0.0f32
+    }
+    let has_w = weights.len() != 0u64
+    let loss_sum: f64 = 0.0
+
+    for i in 0u64..n {
+        let w = if has_w {
+            if weights[i] > 0.0f32 { weights[i] } else { 0.0f32 }
+        } else {
+            1.0f32
+        }
+        let wn = (w.to_f64() / sum_w).to_f32()
+        let e = pred[i] - target[i]
+        let ae = abs_f32(e)
+        if ae <= delta {
+            loss_sum = loss_sum + (w.to_f64() * 0.5 * e.to_f64() * e.to_f64())
+            dpred[i] = e * wn
+        } else {
+            loss_sum = loss_sum + w.to_f64() * delta.to_f64() * (ae.to_f64() - 0.5 * delta.to_f64())
+            let g = if e > 0.0f32 { delta } else { -delta }
+            dpred[i] = g * wn
+        }
+    }
+    (loss_sum / sum_w).to_f32()
+}
+
+/// Weighted mean pinball (quantile) loss for quantile level `tau` in `(0, 1)`.
+/// Pass an empty `weights` slice for uniform unit weights.
+pub fn pinball_loss(
+    pred: [f32],
+    target: [f32],
+    weights: [f32],
+    tau: f32,
+    mut dpred: [f32],
+) -> f32 fails { marrow_core.Error } {
+    let n = pred.len()
+    validate_weighted_targets(n, target.len(), weights.len(), dpred.len())?
+    if tau <= 0.0f32 || tau >= 1.0f32 {
+        fail marrow_core.Error.InvalidShape { detail: "pinball_loss tau must be in (0, 1)" }
+    }
+    if n == 0u64 { return 0.0f32 }
+
+    let sum_w = sum_positive_weights(n, weights)
+    if sum_w <= 0.0 {
+        for i in 0u64..n { dpred[i] = 0.0f32 }
+        return 0.0f32
+    }
+    let has_w = weights.len() != 0u64
+    let loss_sum: f64 = 0.0
+
+    for i in 0u64..n {
+        let w = if has_w {
+            if weights[i] > 0.0f32 { weights[i] } else { 0.0f32 }
+        } else {
+            1.0f32
+        }
+        let wn = (w.to_f64() / sum_w).to_f32()
+        let e = target[i] - pred[i]
+        if e > 0.0f32 {
+            loss_sum = loss_sum + w.to_f64() * tau.to_f64() * e.to_f64()
+            dpred[i] = -tau * wn
+        } else if e < 0.0f32 {
+            loss_sum = loss_sum + w.to_f64() * (tau.to_f64() - 1.0) * e.to_f64()
+            dpred[i] = (1.0f32 - tau) * wn
+        } else {
+            dpred[i] = 0.0f32
+        }
+    }
+    (loss_sum / sum_w).to_f32()
+}
+
+/// Quantile levels `(tau_lo, tau_mid, tau_hi)` and training options for the 3-quantile head.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct QuantileConfig {
+    pub tau_lo: f32
+    pub tau_mid: f32
+    pub tau_hi: f32
+    pub smooth_delta: f32 = 0.0f32
+    pub decouple_mid: bool = false
+    pub mid_weight: f32 = 1.0f32
+}
+
+pub fn QuantileConfig.default_20_50_80() -> QuantileConfig {
+    QuantileConfig {
+        tau_lo: 0.2f32,
+        tau_mid: 0.5f32,
+        tau_hi: 0.8f32,
+        smooth_delta: 0.0f32,
+        decouple_mid: false,
+        mid_weight: 1.0f32,
+    }
+}
+
+pub fn QuantileConfig.calibrated_20_50_80() -> QuantileConfig {
+    QuantileConfig {
+        tau_lo: 0.2f32,
+        tau_mid: 0.5f32,
+        tau_hi: 0.8f32,
+        smooth_delta: 0.05f32,
+        decouple_mid: true,
+        mid_weight: 2.0f32,
+    }
+}
+
+/// Maps `[raw_mid, raw_dlo, raw_dhi]` rows into non-crossing `[q_lo, q_mid, q_hi]` rows:
+/// `q_lo = raw_mid - softplus(raw_dlo) <= q_mid = raw_mid <= q_hi = raw_mid + softplus(raw_dhi)`.
+pub fn quantile_head3_forward(raw: [f32], m: u64, mut q_out: [f32]) fails { marrow_core.Error } {
+    let need = m * 3u64
+    if raw.len() < need {
+        fail marrow_core.Error.BufferTooSmall { expected: need, actual: raw.len() }
+    }
+    if q_out.len() < need {
+        fail marrow_core.Error.BufferTooSmall { expected: need, actual: q_out.len() }
+    }
+    for r in 0u64..m {
+        let off = r * 3u64
+        let raw_mid = raw[off]
+        let raw_dlo = raw[off + 1u64]
+        let raw_dhi = raw[off + 2u64]
+        q_out[off] = raw_mid - softplus(raw_dlo)
+        q_out[off + 1u64] = raw_mid
+        q_out[off + 2u64] = raw_mid + softplus(raw_dhi)
+    }
+}
+
+/// C^1 Huber-smoothed asymmetric pinball loss & gradient w.r.t. `pred`.
+/// Reduces to exact pinball loss when `delta <= 0`.
+pub fn smooth_pinball_elem_grad(pred: f32, target: f32, tau: f32, delta: f32) -> (f64, f32) {
+    let e = target - pred
+    if delta <= 0.0f32 {
+        if e > 0.0f32 {
+            return (tau.to_f64() * e.to_f64(), -tau)
+        } else if e < 0.0f32 {
+            return ((tau.to_f64() - 1.0) * e.to_f64(), 1.0f32 - tau)
+        } else {
+            return (0.0, 0.0f32)
+        }
+    }
+    let d64 = delta.to_f64()
+    let e64 = e.to_f64()
+    let t64 = tau.to_f64()
+    if e >= delta {
+        (t64 * (e64 - 0.5 * d64), -tau)
+    } else if e >= 0.0f32 {
+        (t64 * e64 * e64 / (2.0 * d64), -tau * (e / delta))
+    } else if e > -delta {
+        let ot64 = 1.0 - t64
+        (ot64 * e64 * e64 / (2.0 * d64), -(1.0f32 - tau) * (e / delta))
+    } else {
+        let ot64 = 1.0 - t64
+        (ot64 * (-e64 - 0.5 * d64), 1.0f32 - tau)
+    }
+}
+
+/// Forward + summed mean weighted pinball loss + exact backward through `quantile_head3_forward`.
+pub fn quantile_head3_loss_backward(
+    raw: [f32],
+    target: [f32],
+    weights: [f32],
+    m: u64,
+    cfg: QuantileConfig,
+    mut q_out: [f32],
+    mut draw: [f32],
+) -> f32 fails { marrow_core.Error } {
+    let need = m * 3u64
+    if raw.len() < need {
+        fail marrow_core.Error.BufferTooSmall { expected: need, actual: raw.len() }
+    }
+    if q_out.len() < need {
+        fail marrow_core.Error.BufferTooSmall { expected: need, actual: q_out.len() }
+    }
+    if draw.len() < need {
+        fail marrow_core.Error.BufferTooSmall { expected: need, actual: draw.len() }
+    }
+    if target.len() != m {
+        fail marrow_core.Error.ShapeMismatch { expected: m, got: target.len() }
+    }
+    if weights.len() != 0u64 && weights.len() != m {
+        fail marrow_core.Error.ShapeMismatch { expected: m, got: weights.len() }
+    }
+    if !(cfg.tau_lo > 0.0f32 && cfg.tau_lo < cfg.tau_mid &&
+         cfg.tau_mid < cfg.tau_hi && cfg.tau_hi < 1.0f32) {
+        fail marrow_core.Error.InvalidShape {
+            detail: "quantile tau values must satisfy 0 < tau_lo < tau_mid < tau_hi < 1",
+        }
+    }
+    if m == 0u64 { return 0.0f32 }
+
+    quantile_head3_forward(raw, m, mut q_out)?
+
+    let sum_w = sum_positive_weights(m, weights)
+    if sum_w <= 0.0 {
+        for i in 0u64..need { draw[i] = 0.0f32 }
+        return 0.0f32
+    }
+    let has_w = weights.len() != 0u64
+    let loss_sum: f64 = 0.0
+
+    for r in 0u64..m {
+        let off = r * 3u64
+        let w = if has_w {
+            if weights[r] > 0.0f32 { weights[r] } else { 0.0f32 }
+        } else {
+            1.0f32
+        }
+        let ws = (w.to_f64() / sum_w).to_f32()
+        let y = target[r]
+
+        let (l_lo, g_lo_raw) = smooth_pinball_elem_grad(q_out[off], y, cfg.tau_lo, cfg.smooth_delta)
+        let (l_mid, g_mid_raw) = smooth_pinball_elem_grad(q_out[off + 1u64], y, cfg.tau_mid, cfg.smooth_delta)
+        let (l_hi, g_hi_raw) = smooth_pinball_elem_grad(q_out[off + 2u64], y, cfg.tau_hi, cfg.smooth_delta)
+
+        let mw = cfg.mid_weight
+        loss_sum = loss_sum + w.to_f64() * (l_lo + mw.to_f64() * l_mid + l_hi)
+
+        let dq_lo = g_lo_raw * ws
+        let dq_mid = g_mid_raw * ws * mw
+        let dq_hi = g_hi_raw * ws
+
+        let raw_dlo = raw[off + 1u64]
+        let raw_dhi = raw[off + 2u64]
+        draw[off] = if cfg.decouple_mid { dq_mid } else { dq_lo + dq_mid + dq_hi }
+        draw[off + 1u64] = -dq_lo * softplus_grad(raw_dlo)
+        draw[off + 2u64] = dq_hi * softplus_grad(raw_dhi)
+    }
+    (loss_sum / sum_w).to_f32()
+}
+
+/// Shell sort ascending for small-to-medium float slices (zero recursion, zero extra heap).
+pub fn sort_f32_asc(mut xs: [f32]) {
+    let n = xs.len()
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp = xs[i]
+            let j = i
+            while j >= gap && xs[j - gap] > tmp {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = tmp
+        }
+        gap = gap / 2u64
+    }
+}
+
+/// Conformalized Quantile Regression (CQR / locally-scaled CQR-r) interval calibrator.
+@derive(std.Eq, std.Show, Copy)
+pub struct CqrCalibrator {
+    pub alpha: f32
+    pub q_hat: f32
+    pub sample_count: u64
+    pub scaled: bool = false
+    pub min_spread: f32 = 0.05f32
+}
+
+pub fn CqrCalibrator.identity(alpha: f32) -> CqrCalibrator {
+    CqrCalibrator { alpha: alpha, q_hat: 0.0f32, sample_count: 0u64, scaled: false, min_spread: 0.05f32 }
+}
+
+priv fn cqr_order_statistic(sorted_scores: [f32], alpha: f32) -> f32 {
+    let n = sorted_scores.len()
+    let q_pos = std.f64.ceil((n + 1u64).to_f64() * (1.0 - alpha.to_f64()))
+    if q_pos <= 1.0 {
+        sorted_scores[0u64]
+    } else {
+        let raw_idx = (q_pos - 1.0).to_u64()
+        if raw_idx >= n { std.f32.INFINITY } else { sorted_scores[raw_idx] }
+    }
+}
+
+/// Fits finite-sample additive CQR offset `q_hat` so `[q_lo - q_hat, q_hi + q_hat]` achieves
+/// target coverage `>= 1 - alpha` on exchangeable holdout samples (returns `+inf` when `alpha < 1 / (n + 1)`).
+pub fn CqrCalibrator.fit(
+    q_lo: [f32],
+    q_hi: [f32],
+    target: [f32],
+    alpha: f32,
+) -> CqrCalibrator fails { marrow_core.Error } {
+    let n = target.len()
+    if q_lo.len() != n {
+        fail marrow_core.Error.ShapeMismatch { expected: n, got: q_lo.len() }
+    }
+    if q_hi.len() != n {
+        fail marrow_core.Error.ShapeMismatch { expected: n, got: q_hi.len() }
+    }
+    if n == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "CqrCalibrator.fit requires non-empty calibration set" }
+    }
+    if !(alpha > 0.0f32 && alpha < 1.0f32) {
+        fail marrow_core.Error.InvalidShape { detail: "CqrCalibrator alpha must be in (0, 1)" }
+    }
+
+    let scores: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let s_lo = q_lo[i] - target[i]
+        let s_hi = target[i] - q_hi[i]
+        scores.push(if s_lo > s_hi { s_lo } else { s_hi })
+    }
+    sort_f32_asc(mut scores)
+    CqrCalibrator { alpha: alpha, q_hat: cqr_order_statistic(scores, alpha), sample_count: n, scaled: false, min_spread: 0.05f32 }
+}
+
+/// Fits finite-sample locally-scaled CQR-r offset `q_hat` using conformity scores
+/// `E_i = max(q_lo_i - y_i, y_i - q_hi_i) / max(q_hi_i - q_lo_i, min_spread)`
+/// (returns `+inf` when `alpha < 1 / (n + 1)`).
+pub fn CqrCalibrator.fit_scaled(
+    q_lo: [f32],
+    q_hi: [f32],
+    target: [f32],
+    alpha: f32,
+    min_spread: f32,
+) -> CqrCalibrator fails { marrow_core.Error } {
+    let n = target.len()
+    if q_lo.len() != n {
+        fail marrow_core.Error.ShapeMismatch { expected: n, got: q_lo.len() }
+    }
+    if q_hi.len() != n {
+        fail marrow_core.Error.ShapeMismatch { expected: n, got: q_hi.len() }
+    }
+    if n == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "CqrCalibrator.fit_scaled requires non-empty calibration set" }
+    }
+    if !(alpha > 0.0f32 && alpha < 1.0f32) {
+        fail marrow_core.Error.InvalidShape { detail: "CqrCalibrator alpha must be in (0, 1)" }
+    }
+    let eps = if min_spread > 1.0e-4f32 { min_spread } else { 1.0e-4f32 }
+    let scores: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let raw_s = q_hi[i] - q_lo[i]
+        let denom = if raw_s > eps { raw_s } else { eps }
+        let s_lo = q_lo[i] - target[i]
+        let s_hi = target[i] - q_hi[i]
+        let num = if s_lo > s_hi { s_lo } else { s_hi }
+        scores.push(num / denom)
+    }
+    sort_f32_asc(mut scores)
+    CqrCalibrator { alpha: alpha, q_hat: cqr_order_statistic(scores, alpha), sample_count: n, scaled: true, min_spread: eps }
+}
+
+/// Applies the calibrated additive or locally-scaled offset to raw `[q_lo, q_hi]` bounds, preserving `lo <= hi`.
+pub fn CqrCalibrator.apply(cal: CqrCalibrator, q_lo: f32, q_hi: f32) -> (f32, f32) {
+    let margin = if cal.scaled {
+        let raw_s = q_hi - q_lo
+        let eps = if cal.min_spread > 1.0e-4f32 { cal.min_spread } else { 1.0e-4f32 }
+        let denom = if raw_s > eps { raw_s } else { eps }
+        cal.q_hat * denom
+    } else {
+        cal.q_hat
+    }
+    let lo = q_lo - margin
+    let hi = q_hi + margin
+    if lo > hi {
+        let mid = 0.5f32 * (lo + hi)
+        (mid, mid)
+    } else {
+        (lo, hi)
+    }
+}
+
+/// Qualitative reliability tier combining aleatoric spread and epistemic disagreement.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum Reliability {
+    High,
+    Moderate,
+    Low,
+}
+
+/// Log-scale thresholds for classifying prediction reliability.
+@derive(Copy)
+pub struct ReliabilityThresholds {
+    pub high_max_spread: f32
+    pub moderate_max_spread: f32
+    pub high_max_epistemic: f32
+    pub moderate_max_epistemic: f32
+}
+
+pub fn ReliabilityThresholds.default_log_scale() -> ReliabilityThresholds {
+    ReliabilityThresholds {
+        high_max_spread: 0.45f32,
+        moderate_max_spread: 0.90f32,
+        high_max_epistemic: 0.15f32,
+        moderate_max_epistemic: 0.35f32,
+    }
+}
+
+/// Classifies prediction reliability from calibrated interval spread (`q_hi - q_lo`)
+/// and ensemble epistemic standard deviation across heads.
+pub fn classify_reliability(
+    spread: f32,
+    epistemic_std: f32,
+    th: ReliabilityThresholds,
+) -> Reliability {
+    if spread <= th.high_max_spread && epistemic_std <= th.high_max_epistemic {
+        .High
+    } else if spread <= th.moderate_max_spread && epistemic_std <= th.moderate_max_epistemic {
+        .Moderate
+    } else {
+        .Low
+    }
+}

@@ -1,0 +1,950 @@
+/// TabM Rank-1 BatchEnsemble layers (Gorishniy et al. ICLR 2025) and
+/// non-crossing 3-quantile prediction head with epistemic + aleatoric uncertainty.
+namespace marrow_nn
+
+/// Shared linear projection wrapped with `k_heads` rank-1 adapter vectors:
+/// `y[i, h, c] = ( (x[i, h, :] * r[h, :]) @ W^T + b ) * s[h, c] + head_b[h, c]`.
+pub struct TabMLinear {
+    pub in_features: u64
+    pub out_features: u64
+    pub k_heads: u64
+    pub linear: Linear
+    pub r: Param
+    pub s: Param
+    pub head_b: Param
+}
+
+pub fn TabMLinear.new_with_init(
+    in_features: u64,
+    out_features: u64,
+    k_heads: u64,
+    rademacher_r: bool,
+    mut rng: std.rand.Rng,
+) -> TabMLinear {
+    let r_t = if rademacher_r {
+        let n = k_heads * in_features
+        let rv: Vec<f32> = Vec.with_capacity<f32>(n)
+        for _i in 0u64..n {
+            rv.push(if rng.unit_f32() < 0.5f32 { -1.0f32 } else { 1.0f32 })
+        }
+        marrow_core.Tensor { shape: marrow_core.Shape.d2(k_heads, in_features), data: move rv }
+    } else {
+        marrow_core.Tensor.randn(
+            marrow_core.Shape.d2(k_heads, in_features),
+            1.0f32,
+            0.1f32,
+            mut rng,
+        )
+    }
+    let s_t = marrow_core.Tensor.randn(
+        marrow_core.Shape.d2(k_heads, out_features),
+        1.0f32,
+        0.1f32,
+        mut rng,
+    )
+    TabMLinear {
+        in_features: in_features,
+        out_features: out_features,
+        k_heads: k_heads,
+        linear: Linear.new(in_features, out_features, true, mut rng),
+        r: Param.from_tensor(move r_t),
+        s: Param.from_tensor(move s_t),
+        head_b: Param.zeros(marrow_core.Shape.d2(k_heads, out_features)),
+    }
+}
+
+pub fn TabMLinear.new(
+    in_features: u64,
+    out_features: u64,
+    k_heads: u64,
+    mut rng: std.rand.Rng,
+) -> TabMLinear {
+    TabMLinear.new_with_init(in_features, out_features, k_heads, false, mut rng)
+}
+
+/// Forward pass over flattened `[m * k_heads, in_features]` -> `[m * k_heads, out_features]`.
+/// Saves `x_scaled` and `y_lin` for exact backward computation.
+pub fn TabMLinear.forward(
+    l: TabMLinear,
+    x: [f32],
+    m: u64,
+    mut x_scaled: [f32],
+    mut y_lin: [f32],
+    mut out: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let rows = m * l.k_heads
+    let inf = l.in_features
+    let outf = l.out_features
+    let kh = l.k_heads
+    if x.len() < rows * inf {
+        fail marrow_core.Error.BufferTooSmall { expected: rows * inf, actual: x.len() }
+    }
+    if x_scaled.len() < rows * inf {
+        fail marrow_core.Error.BufferTooSmall { expected: rows * inf, actual: x_scaled.len() }
+    }
+    if y_lin.len() < rows * outf {
+        fail marrow_core.Error.BufferTooSmall { expected: rows * outf, actual: y_lin.len() }
+    }
+    if out.len() < rows * outf {
+        fail marrow_core.Error.BufferTooSmall { expected: rows * outf, actual: out.len() }
+    }
+    for i in 0u64..m {
+        let base_r = i * kh
+        for h in 0u64..kh {
+            let x_off = (base_r + h) * inf
+            let r_off = h * inf
+            let j: u64 = 0u64
+            while j + 8u64 <= inf {
+                let vx = std.simd.f32x8.load_slice(x, x_off + j)
+                let vr = std.simd.f32x8.load_slice(l.r.data, r_off + j)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(vx, vr), mut x_scaled, x_off + j)
+                j += 8u64
+            }
+            while j < inf {
+                x_scaled[x_off + j] = x[x_off + j] * l.r.data[r_off + j]
+                j += 1u64
+            }
+        }
+    }
+    l.linear.forward(x_scaled, rows, .None, mut y_lin)?
+    for i in 0u64..m {
+        let base_r = i * kh
+        for h in 0u64..kh {
+            let y_off = (base_r + h) * outf
+            let s_off = h * outf
+            let c: u64 = 0u64
+            while c + 8u64 <= outf {
+                let vy = std.simd.f32x8.load_slice(y_lin, y_off + c)
+                let vs = std.simd.f32x8.load_slice(l.s.data, s_off + c)
+                let vb = std.simd.f32x8.load_slice(l.head_b.data, s_off + c)
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(vy, vs, vb), mut out, y_off + c)
+                c += 8u64
+            }
+            while c < outf {
+                out[y_off + c] = y_lin[y_off + c] * l.s.data[s_off + c] + l.head_b.data[s_off + c]
+                c += 1u64
+            }
+        }
+    }
+}
+
+/// Backward pass accumulating `W.grad`, `b.grad`, `r.grad`, `s.grad`, `head_b.grad`,
+/// and optionally adding into `dx[m * k_heads, in_features]`.
+pub fn TabMLinear.backward(
+    mut l: TabMLinear,
+    x: [f32],
+    x_scaled: [f32],
+    y_lin: [f32],
+    dout: [f32],
+    m: u64,
+    mut dy_lin: [f32],
+    mut dx_scaled: [f32],
+    mut dx: [f32],
+    compute_dx: bool,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let rows = m * l.k_heads
+    let inf = l.in_features
+    let outf = l.out_features
+    let kh = l.k_heads
+    for i in 0u64..m {
+        let base_r = i * kh
+        for h in 0u64..kh {
+            let y_off = (base_r + h) * outf
+            let s_off = h * outf
+            let c: u64 = 0u64
+            while c + 8u64 <= outf {
+                let vg = std.simd.f32x8.load_slice(dout, y_off + c)
+                let vy = std.simd.f32x8.load_slice(y_lin, y_off + c)
+                let vs = std.simd.f32x8.load_slice(l.s.data, s_off + c)
+                let vhb = std.simd.f32x8.load_slice(l.head_b.grad, s_off + c)
+                let vsg = std.simd.f32x8.load_slice(l.s.grad, s_off + c)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(vhb, vg), mut l.head_b.grad, s_off + c)
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(vg, vy, vsg), mut l.s.grad, s_off + c)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(vg, vs), mut dy_lin, y_off + c)
+                c += 8u64
+            }
+            while c < outf {
+                let g = dout[y_off + c]
+                l.head_b.grad[s_off + c] = l.head_b.grad[s_off + c] + g
+                l.s.grad[s_off + c] = l.s.grad[s_off + c] + g * y_lin[y_off + c]
+                dy_lin[y_off + c] = g * l.s.data[s_off + c]
+                c += 1u64
+            }
+        }
+    }
+    for i in 0u64..(rows * inf) {
+        dx_scaled[i] = 0.0f32
+    }
+    l.linear.backward(x_scaled, dy_lin, rows, mut dx_scaled, true)?
+    for i in 0u64..m {
+        let base_r = i * kh
+        for h in 0u64..kh {
+            let x_off = (base_r + h) * inf
+            let r_off = h * inf
+            let j: u64 = 0u64
+            while j + 8u64 <= inf {
+                let vg = std.simd.f32x8.load_slice(dx_scaled, x_off + j)
+                let vx = std.simd.f32x8.load_slice(x, x_off + j)
+                let vrg = std.simd.f32x8.load_slice(l.r.grad, r_off + j)
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(vg, vx, vrg), mut l.r.grad, r_off + j)
+                if compute_dx {
+                    let vr = std.simd.f32x8.load_slice(l.r.data, r_off + j)
+                    let vdx = std.simd.f32x8.load_slice(dx, x_off + j)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.fma(vg, vr, vdx), mut dx, x_off + j)
+                }
+                j += 8u64
+            }
+            while j < inf {
+                let g = dx_scaled[x_off + j]
+                l.r.grad[r_off + j] = l.r.grad[r_off + j] + g * x[x_off + j]
+                if compute_dx {
+                    dx[x_off + j] = dx[x_off + j] + g * l.r.data[r_off + j]
+                }
+                j += 1u64
+            }
+        }
+    }
+}
+
+pub fn TabMLinear.zero_grad(mut l: TabMLinear) {
+    l.linear.zero_grad()
+    l.r.zero_grad()
+    l.s.zero_grad()
+    l.head_b.zero_grad()
+}
+
+pub fn TabMLinear.step(
+    mut l: TabMLinear,
+    cfg: OptimConfig,
+    lr: f32,
+    step_num: u64,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    l.linear.step(cfg, lr, step_num)?
+    step_param(mut l.r, cfg, lr, step_num, false)?
+    step_param(mut l.s, cfg, lr, step_num, false)?
+    step_param(mut l.head_b, cfg, lr, step_num, false)?
+}
+
+pub fn TabMLinear.numel(l: TabMLinear) -> u64 {
+    l.linear.numel() + l.r.numel() + l.s.numel() + l.head_b.numel()
+}
+
+pub fn TabMLinear.grad_sq_norm(l: TabMLinear) -> f64 {
+    l.linear.w.grad_sq_norm() + l.linear.b.grad_sq_norm() +
+    l.r.grad_sq_norm() + l.s.grad_sq_norm() + l.head_b.grad_sq_norm()
+}
+
+pub fn TabMLinear.scale_grad(mut l: TabMLinear, sc: f32) {
+    l.linear.w.scale_grad(sc)
+    l.linear.b.scale_grad(sc)
+    l.r.scale_grad(sc)
+    l.s.scale_grad(sc)
+    l.head_b.scale_grad(sc)
+}
+
+/// Residual TabM block: `x + Dropout(SiLU(TabMLinear(RmsNorm(x))))`.
+pub struct TabMBlock {
+    pub norm: RmsNorm
+    pub fc: TabMLinear
+    pub drop: Dropout
+    pub x_in: Vec<f32>
+    pub h_norm: Vec<f32>
+    pub rstd: Vec<f32>
+    pub x_scaled: Vec<f32>
+    pub y_lin: Vec<f32>
+    pub pre_act: Vec<f32>
+    pub act_out: Vec<f32>
+}
+
+pub fn TabMBlock.new_with_init(
+    d_hidden: u64,
+    k_heads: u64,
+    dropout_p: f32,
+    max_batch: u64,
+    rademacher_r: bool,
+    mut rng: std.rand.Rng,
+) -> TabMBlock {
+    let cap = max_batch * k_heads * d_hidden
+    TabMBlock {
+        norm: RmsNorm.new(d_hidden, 1.0e-5f32),
+        fc: TabMLinear.new_with_init(d_hidden, d_hidden, k_heads, rademacher_r, mut rng),
+        drop: Dropout.new(dropout_p, cap),
+        x_in: Vec.filled<f32>(cap, 0.0f32),
+        h_norm: Vec.filled<f32>(cap, 0.0f32),
+        rstd: Vec.filled<f32>(max_batch * k_heads, 0.0f32),
+        x_scaled: Vec.filled<f32>(cap, 0.0f32),
+        y_lin: Vec.filled<f32>(cap, 0.0f32),
+        pre_act: Vec.filled<f32>(cap, 0.0f32),
+        act_out: Vec.filled<f32>(cap, 0.0f32),
+    }
+}
+
+pub fn TabMBlock.new(
+    d_hidden: u64,
+    k_heads: u64,
+    dropout_p: f32,
+    max_batch: u64,
+    mut rng: std.rand.Rng,
+) -> TabMBlock {
+    TabMBlock.new_with_init(d_hidden, k_heads, dropout_p, max_batch, false, mut rng)
+}
+
+pub fn TabMBlock.ensure_batch(mut blk: TabMBlock, max_batch: u64) {
+    let cap = max_batch * blk.fc.k_heads * blk.fc.in_features
+    if blk.x_in.len() >= cap { return }
+    let r_cap = max_batch * blk.fc.k_heads
+    blk.drop.mask = Vec.filled<f32>(cap, 1.0f32)
+    blk.x_in = Vec.filled<f32>(cap, 0.0f32)
+    blk.h_norm = Vec.filled<f32>(cap, 0.0f32)
+    blk.rstd = Vec.filled<f32>(r_cap, 0.0f32)
+    blk.x_scaled = Vec.filled<f32>(cap, 0.0f32)
+    blk.y_lin = Vec.filled<f32>(cap, 0.0f32)
+    blk.pre_act = Vec.filled<f32>(cap, 0.0f32)
+    blk.act_out = Vec.filled<f32>(cap, 0.0f32)
+}
+
+pub fn TabMBlock.forward_train(
+    mut blk: TabMBlock,
+    m: u64,
+    mut rng: std.rand.Rng,
+    mut x_cur: [f32],
+    mut drop_out: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let rows = m * blk.fc.k_heads
+    let n = rows * blk.fc.in_features
+    for i in 0u64..n { blk.x_in[i] = x_cur[i] }
+    blk.norm.forward(x_cur, rows, mut blk.h_norm, mut blk.rstd)?
+    blk.fc.forward(blk.h_norm, m, mut blk.x_scaled, mut blk.y_lin, mut blk.pre_act)?
+    for i in 0u64..n {
+        blk.act_out[i] = marrow_core.eval_activation(.Silu, blk.pre_act[i])
+    }
+    blk.drop.forward(blk.act_out, n, true, mut rng, mut drop_out)?
+    for i in 0u64..n {
+        x_cur[i] = x_cur[i] + drop_out[i]
+    }
+}
+
+pub fn TabMBlock.forward_eval(
+    blk: TabMBlock,
+    x_in: [f32],
+    m: u64,
+    mut h_norm: [f32],
+    mut rstd: [f32],
+    mut x_scaled: [f32],
+    mut y_lin: [f32],
+    mut pre_act: [f32],
+    mut out: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let rows = m * blk.fc.k_heads
+    let n = rows * blk.fc.in_features
+    blk.norm.forward(x_in, rows, mut h_norm, mut rstd)?
+    blk.fc.forward(h_norm, m, mut x_scaled, mut y_lin, mut pre_act)?
+    for i in 0u64..n {
+        out[i] = x_in[i] + marrow_core.eval_activation(.Silu, pre_act[i])
+    }
+}
+
+pub fn TabMBlock.backward(
+    mut blk: TabMBlock,
+    m: u64,
+    mut dx_cur: [f32],
+    mut d_act: [f32],
+    mut dy_lin: [f32],
+    mut dx_scaled: [f32],
+    mut d_norm: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let rows = m * blk.fc.k_heads
+    let n = rows * blk.fc.in_features
+    blk.drop.backward(dx_cur, n, true, mut d_act)?
+    for i in 0u64..n {
+        d_act[i] = d_act[i] * marrow_core.eval_activation_grad(.Silu, blk.pre_act[i])
+        d_norm[i] = 0.0f32
+    }
+    blk.fc.backward(
+        blk.h_norm, blk.x_scaled, blk.y_lin, d_act, m,
+        mut dy_lin, mut dx_scaled, mut d_norm, true,
+    )?
+    blk.norm.backward(blk.x_in, blk.rstd, d_norm, rows, mut dx_cur)?
+}
+
+pub fn TabMBlock.zero_grad(mut blk: TabMBlock) {
+    blk.norm.zero_grad()
+    blk.fc.zero_grad()
+}
+
+pub fn TabMBlock.step(
+    mut blk: TabMBlock,
+    cfg: OptimConfig,
+    lr: f32,
+    step_num: u64,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    blk.norm.step(cfg, lr, step_num)?
+    blk.fc.step(cfg, lr, step_num)?
+}
+
+pub fn TabMBlock.numel(blk: TabMBlock) -> u64 {
+    blk.norm.gamma.numel() + blk.fc.numel()
+}
+
+pub fn TabMBlock.grad_sq_norm(blk: TabMBlock) -> f64 {
+    blk.norm.gamma.grad_sq_norm() + blk.fc.grad_sq_norm()
+}
+
+pub fn TabMBlock.scale_grad(mut blk: TabMBlock, sc: f32) {
+    blk.norm.gamma.scale_grad(sc)
+    blk.fc.scale_grad(sc)
+}
+
+/// Calibrated quantile prediction with aleatoric spread and epistemic disagreement.
+@derive(Copy, std.Show)
+pub struct QuantilePrediction {
+    pub q_lo: f32
+    pub q_mid: f32
+    pub q_hi: f32
+    pub epistemic_std: f32
+    pub aleatoric_spread: f32
+    pub reliability: Reliability
+}
+
+/// Hyperparameters for `TabMQuantileNet`.
+@derive(std.Eq, std.Show)
+pub struct TabMConfig {
+    pub d_in: u64
+    pub d_hidden: u64
+    pub n_blocks: u64
+    pub k_heads: u64
+    pub dropout_p: f32
+    pub max_batch: u64
+    pub q_cfg: QuantileConfig
+    pub rademacher_init: bool = false
+}
+
+pub fn TabMConfig.duplicate(c: TabMConfig) -> TabMConfig {
+    TabMConfig {
+        d_in: c.d_in,
+        d_hidden: c.d_hidden,
+        n_blocks: c.n_blocks,
+        k_heads: c.k_heads,
+        dropout_p: c.dropout_p,
+        max_batch: c.max_batch,
+        q_cfg: c.q_cfg,
+        rademacher_init: c.rademacher_init,
+    }
+}
+
+/// Ensemble tabular quantile regressor with optional PLE preprocessing and CQR calibration.
+pub struct TabMQuantileNet {
+    pub cfg: TabMConfig
+    pub has_ple: bool
+    pub encoder: PleEncoder
+    pub in_proj: TabMLinear
+    pub blocks: Vec<TabMBlock>
+    pub final_norm: RmsNorm
+    pub head: TabMLinear
+    pub calibrator: CqrCalibrator
+    pub thresholds: ReliabilityThresholds
+    // Pre-allocated training scratch (0 allocs/step)
+    pub in_enc_buf: Vec<f32>
+    pub x_bcast: Vec<f32>
+    pub in_scaled: Vec<f32>
+    pub in_ylin: Vec<f32>
+    pub in_pre: Vec<f32>
+    pub x_cur: Vec<f32>
+    pub x_final: Vec<f32>
+    pub final_rstd: Vec<f32>
+    pub head_scaled: Vec<f32>
+    pub head_ylin: Vec<f32>
+    pub raw_out: Vec<f32>
+    pub q_out: Vec<f32>
+    pub draw: Vec<f32>
+    pub targets_k: Vec<f32>
+    pub weights_k: Vec<f32>
+    pub tmp_h1: Vec<f32>
+    pub tmp_h2: Vec<f32>
+    pub tmp_h3: Vec<f32>
+    pub tmp_h4: Vec<f32>
+    pub tmp_h5: Vec<f32>
+    pub tmp_3: Vec<f32>
+    pub tmp_in_dx: Vec<f32>
+    pub dx_bcast: Vec<f32>
+}
+
+priv fn empty_ple_encoder() -> PleEncoder {
+    PleEncoder {
+        n_features: 0u64,
+        bin_offsets: [0u64],
+        edges: [],
+        edge_offsets: [0u64],
+        total_bins: 0u64,
+    }
+}
+
+priv fn build_tabm_net(
+    cfg: TabMConfig,
+    has_ple: bool,
+    move encoder: PleEncoder,
+    seed: u64,
+) -> TabMQuantileNet {
+    let rng = std.rand.seeded(seed)
+    let eff_in = if has_ple { encoder.total_bins } else { cfg.d_in }
+    let kh = cfg.k_heads
+    let mb = cfg.max_batch
+    let dh = cfg.d_hidden
+    let rows_cap = mb * kh
+    let blocks: Vec<TabMBlock> = Vec.with_capacity<TabMBlock>(cfg.n_blocks)
+    for _b in 0u64..cfg.n_blocks {
+        blocks.push(TabMBlock.new_with_init(dh, kh, cfg.dropout_p, mb, cfg.rademacher_init, mut rng))
+    }
+    TabMQuantileNet {
+        cfg: cfg.duplicate(),
+        has_ple: has_ple,
+        encoder: move encoder,
+        in_proj: TabMLinear.new_with_init(eff_in, dh, kh, cfg.rademacher_init, mut rng),
+        blocks: move blocks,
+        final_norm: RmsNorm.new(dh, 1.0e-5f32),
+        head: TabMLinear.new(dh, 3u64, kh, mut rng),
+        calibrator: CqrCalibrator.identity(0.4f32),
+        thresholds: ReliabilityThresholds.default_log_scale(),
+        in_enc_buf: Vec.filled<f32>(mb * eff_in, 0.0f32),
+        x_bcast: Vec.filled<f32>(rows_cap * eff_in, 0.0f32),
+        in_scaled: Vec.filled<f32>(rows_cap * eff_in, 0.0f32),
+        in_ylin: Vec.filled<f32>(rows_cap * dh, 0.0f32),
+        in_pre: Vec.filled<f32>(rows_cap * dh, 0.0f32),
+        x_cur: Vec.filled<f32>(rows_cap * dh, 0.0f32),
+        x_final: Vec.filled<f32>(rows_cap * dh, 0.0f32),
+        final_rstd: Vec.filled<f32>(rows_cap, 0.0f32),
+        head_scaled: Vec.filled<f32>(rows_cap * dh, 0.0f32),
+        head_ylin: Vec.filled<f32>(rows_cap * 3u64, 0.0f32),
+        raw_out: Vec.filled<f32>(rows_cap * 3u64, 0.0f32),
+        q_out: Vec.filled<f32>(rows_cap * 3u64, 0.0f32),
+        draw: Vec.filled<f32>(rows_cap * 3u64, 0.0f32),
+        targets_k: Vec.filled<f32>(rows_cap, 0.0f32),
+        weights_k: Vec.filled<f32>(rows_cap, 0.0f32),
+        tmp_h1: Vec.filled<f32>(rows_cap * dh, 0.0f32),
+        tmp_h2: Vec.filled<f32>(rows_cap * dh, 0.0f32),
+        tmp_h3: Vec.filled<f32>(rows_cap * dh, 0.0f32),
+        tmp_h4: Vec.filled<f32>(rows_cap * dh, 0.0f32),
+        tmp_h5: Vec.filled<f32>(rows_cap * dh, 0.0f32),
+        tmp_3: Vec.filled<f32>(rows_cap * 3u64, 0.0f32),
+        tmp_in_dx: Vec.filled<f32>(rows_cap * eff_in, 0.0f32),
+        dx_bcast: Vec.filled<f32>(rows_cap * eff_in, 0.0f32),
+    }
+}
+
+pub fn TabMQuantileNet.new(cfg: TabMConfig, seed: u64) -> TabMQuantileNet {
+    build_tabm_net(cfg, false, empty_ple_encoder(), seed)
+}
+
+pub fn TabMQuantileNet.new_with_ple(
+    cfg: TabMConfig,
+    move encoder: PleEncoder,
+    seed: u64,
+) -> TabMQuantileNet {
+    build_tabm_net(cfg, true, move encoder, seed)
+}
+
+/// Resizes internal training scratch buffers (in place, zero weight loss) to hold `max_batch`.
+pub fn TabMQuantileNet.ensure_train_batch(mut net: TabMQuantileNet, max_batch: u64) {
+    if max_batch <= net.cfg.max_batch { return }
+    let kh = net.cfg.k_heads
+    let eff_in = net.in_proj.in_features
+    let dh = net.cfg.d_hidden
+    let rows_cap = max_batch * kh
+    net.cfg.max_batch = max_batch
+    for b in 0u64..net.blocks.len() {
+        net.blocks[b].ensure_batch(max_batch)
+    }
+    net.in_enc_buf = Vec.filled<f32>(max_batch * eff_in, 0.0f32)
+    net.x_bcast = Vec.filled<f32>(rows_cap * eff_in, 0.0f32)
+    net.in_scaled = Vec.filled<f32>(rows_cap * eff_in, 0.0f32)
+    net.in_ylin = Vec.filled<f32>(rows_cap * dh, 0.0f32)
+    net.in_pre = Vec.filled<f32>(rows_cap * dh, 0.0f32)
+    net.x_cur = Vec.filled<f32>(rows_cap * dh, 0.0f32)
+    net.x_final = Vec.filled<f32>(rows_cap * dh, 0.0f32)
+    net.final_rstd = Vec.filled<f32>(rows_cap, 0.0f32)
+    net.head_scaled = Vec.filled<f32>(rows_cap * dh, 0.0f32)
+    net.head_ylin = Vec.filled<f32>(rows_cap * 3u64, 0.0f32)
+    net.raw_out = Vec.filled<f32>(rows_cap * 3u64, 0.0f32)
+    net.q_out = Vec.filled<f32>(rows_cap * 3u64, 0.0f32)
+    net.draw = Vec.filled<f32>(rows_cap * 3u64, 0.0f32)
+    net.targets_k = Vec.filled<f32>(rows_cap, 0.0f32)
+    net.weights_k = Vec.filled<f32>(rows_cap, 0.0f32)
+    net.tmp_h1 = Vec.filled<f32>(rows_cap * dh, 0.0f32)
+    net.tmp_h2 = Vec.filled<f32>(rows_cap * dh, 0.0f32)
+    net.tmp_h3 = Vec.filled<f32>(rows_cap * dh, 0.0f32)
+    net.tmp_h4 = Vec.filled<f32>(rows_cap * dh, 0.0f32)
+    net.tmp_h5 = Vec.filled<f32>(rows_cap * dh, 0.0f32)
+    net.tmp_3 = Vec.filled<f32>(rows_cap * 3u64, 0.0f32)
+    net.tmp_in_dx = Vec.filled<f32>(rows_cap * eff_in, 0.0f32)
+    net.dx_bcast = Vec.filled<f32>(rows_cap * eff_in, 0.0f32)
+}
+
+priv fn broadcast_rows(src: [f32], m: u64, k: u64, dim: u64, mut dst: [f32]) {
+    for i in 0u64..m {
+        let s_off = i * dim
+        for h in 0u64..k {
+            let d_off = (i * k + h) * dim
+            for j in 0u64..dim {
+                dst[d_off + j] = src[s_off + j]
+            }
+        }
+    }
+}
+
+/// Forward pass saving activations for training (`m <= cfg.max_batch`).
+pub fn TabMQuantileNet.forward_raw_train(
+    mut net: TabMQuantileNet,
+    x_in: [f32],
+    m: u64,
+    mut rng: std.rand.Rng,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    if m == 0u64 || m > net.cfg.max_batch {
+        fail marrow_core.Error.InvalidShape { detail: "TabM batch size out of range" }
+    }
+    if net.cfg.k_heads == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "TabMQuantileNet requires k_heads > 0" }
+    }
+    let kh = net.cfg.k_heads
+    let rows = m * kh
+    let eff_in = net.in_proj.in_features
+    let dh = net.cfg.d_hidden
+
+    if net.has_ple {
+        net.encoder.encode_batch(x_in, m, mut net.in_enc_buf)?
+        broadcast_rows(net.in_enc_buf, m, kh, eff_in, mut net.x_bcast)
+    } else {
+        if x_in.len() < m * eff_in {
+            fail marrow_core.Error.BufferTooSmall { expected: m * eff_in, actual: x_in.len() }
+        }
+        broadcast_rows(x_in, m, kh, eff_in, mut net.x_bcast)
+    }
+
+    net.in_proj.forward(net.x_bcast, m, mut net.in_scaled, mut net.in_ylin, mut net.in_pre)?
+    for i in 0u64..(rows * dh) {
+        net.x_cur[i] = marrow_core.eval_activation(.Silu, net.in_pre[i])
+    }
+    for b in 0u64..net.blocks.len() {
+        net.blocks[b].forward_train(m, mut rng, mut net.x_cur, mut net.tmp_h1)?
+    }
+    net.final_norm.forward(net.x_cur, rows, mut net.x_final, mut net.final_rstd)?
+    net.head.forward(net.x_final, m, mut net.head_scaled, mut net.head_ylin, mut net.raw_out)?
+}
+
+/// Backpropagates from `net.draw` (`[m * k_heads * 3]`) into all parameter gradients.
+/// When `compute_dx && !net.has_ple`, adds the summed gradient across heads into `dx_in[0..m*d_in]`.
+pub fn TabMQuantileNet.backward_from_draw(
+    mut net: TabMQuantileNet,
+    m: u64,
+    mut dx_in: [f32],
+    compute_dx: bool,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let kh = net.cfg.k_heads
+    let rows = m * kh
+    let eff_in = net.in_proj.in_features
+    let dh = net.cfg.d_hidden
+
+    for i in 0u64..(rows * dh) { net.tmp_h1[i] = 0.0f32 }
+    net.head.backward(
+        net.x_final, net.head_scaled, net.head_ylin, net.draw, m,
+        mut net.tmp_3, mut net.tmp_h2, mut net.tmp_h1, true,
+    )?
+    // Save final_norm dx into tmp_h2 as running dx_cur
+    for i in 0u64..(rows * dh) { net.tmp_h2[i] = 0.0f32 }
+    net.final_norm.backward(net.x_cur, net.final_rstd, net.tmp_h1, rows, mut net.tmp_h2)?
+
+    let b_idx = net.blocks.len()
+    while b_idx > 0u64 {
+        b_idx -= 1u64
+        net.blocks[b_idx].backward(
+            m, mut net.tmp_h2, mut net.tmp_h1, mut net.tmp_h3, mut net.tmp_h4, mut net.tmp_h5,
+        )?
+    }
+
+    for i in 0u64..(rows * dh) {
+        net.tmp_h1[i] = net.tmp_h2[i] * marrow_core.eval_activation_grad(.Silu, net.in_pre[i])
+    }
+    let want_dx = compute_dx && !net.has_ple
+    if want_dx {
+        for i in 0u64..(rows * eff_in) { net.dx_bcast[i] = 0.0f32 }
+    }
+    net.in_proj.backward(
+        net.x_bcast, net.in_scaled, net.in_ylin, net.tmp_h1, m,
+        mut net.tmp_h3, mut net.tmp_in_dx, mut net.dx_bcast, want_dx,
+    )?
+    if want_dx {
+        for i in 0u64..m {
+            let d_off = i * eff_in
+            for h in 0u64..kh {
+                let s_off = (i * kh + h) * eff_in
+                for j in 0u64..eff_in {
+                    dx_in[d_off + j] = dx_in[d_off + j] + net.dx_bcast[s_off + j]
+                }
+            }
+        }
+    }
+}
+
+/// Computes quantile loss across all `m * k_heads` heads, writes `net.draw`, and returns mean loss.
+pub fn TabMQuantileNet.compute_quantile_loss(
+    mut net: TabMQuantileNet,
+    target: [f32],
+    weights: [f32],
+    m: u64,
+) -> f32 fails { marrow_core.Error } {
+    let kh = net.cfg.k_heads
+    let rows = m * kh
+    if target.len() != m {
+        fail marrow_core.Error.ShapeMismatch { expected: m, got: target.len() }
+    }
+    let has_w = weights.len() != 0u64
+    if has_w && weights.len() != m {
+        fail marrow_core.Error.ShapeMismatch { expected: m, got: weights.len() }
+    }
+    for i in 0u64..m {
+        let y = target[i]
+        let w = if has_w { weights[i] } else { 1.0f32 }
+        for h in 0u64..kh {
+            net.targets_k[i * kh + h] = y
+            net.weights_k[i * kh + h] = w
+        }
+    }
+    let t_slice = net.targets_k.slice(0u64, rows)
+    let w_slice = net.weights_k.slice(0u64, rows)
+    quantile_head3_loss_backward(
+        net.raw_out, t_slice, w_slice, rows, net.cfg.q_cfg, mut net.q_out, mut net.draw,
+    )?
+}
+
+pub fn TabMQuantileNet.zero_grad(mut net: TabMQuantileNet) {
+    net.in_proj.zero_grad()
+    for b in 0u64..net.blocks.len() {
+        net.blocks[b].zero_grad()
+    }
+    net.final_norm.zero_grad()
+    net.head.zero_grad()
+}
+
+pub fn TabMQuantileNet.step(
+    mut net: TabMQuantileNet,
+    opt: OptimConfig,
+    lr: f32,
+    step_num: u64,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    net.in_proj.step(opt, lr, step_num)?
+    for b in 0u64..net.blocks.len() {
+        net.blocks[b].step(opt, lr, step_num)?
+    }
+    net.final_norm.step(opt, lr, step_num)?
+    net.head.step(opt, lr, step_num)?
+}
+
+pub fn TabMQuantileNet.numel(net: TabMQuantileNet) -> u64 {
+    let total = net.in_proj.numel() + net.final_norm.gamma.numel() + net.head.numel()
+    for b in 0u64..net.blocks.len() {
+        total += net.blocks[b].numel()
+    }
+    total
+}
+
+pub fn TabMQuantileNet.grad_sq_norm(net: TabMQuantileNet) -> f64 {
+    let sq = net.in_proj.grad_sq_norm() + net.final_norm.gamma.grad_sq_norm() + net.head.grad_sq_norm()
+    for b in 0u64..net.blocks.len() {
+        sq = sq + net.blocks[b].grad_sq_norm()
+    }
+    sq
+}
+
+pub fn TabMQuantileNet.scale_grad(mut net: TabMQuantileNet, sc: f32) {
+    net.in_proj.scale_grad(sc)
+    for b in 0u64..net.blocks.len() {
+        net.blocks[b].scale_grad(sc)
+    }
+    net.final_norm.gamma.scale_grad(sc)
+    net.head.scale_grad(sc)
+}
+
+/// Complete single-batch training step for `TabMQuantileNet`.
+pub fn TabMQuantileNet.train_step(
+    mut net: TabMQuantileNet,
+    x: [f32],
+    target: [f32],
+    weights: [f32],
+    m: u64,
+    opt: OptimConfig,
+    lr: f32,
+    step_num: u64,
+    mut rng: std.rand.Rng,
+) -> f32 needs { marrow_core.Compute } fails { marrow_core.Error } {
+    net.forward_raw_train(x, m, mut rng)?
+    let loss = net.compute_quantile_loss(target, weights, m)?
+    net.zero_grad()
+    let dummy_dx: [f32; 1] = [0.0f32]
+    net.backward_from_draw(m, mut dummy_dx, false)?
+    if opt.grad_clip > 0.0f32 {
+        let gnorm = std.f64.sqrt(net.grad_sq_norm()).to_f32()
+        if gnorm > opt.grad_clip {
+            net.scale_grad(opt.grad_clip / (gnorm + 1.0e-6f32))
+        }
+    }
+    net.step(opt, lr, step_num)?
+    loss
+}
+
+/// Pre-allocated scratch buffers for zero-alloc `TabMQuantileNet.predict_batch_into`.
+pub struct TabMEvalScratch {
+    pub max_m: u64
+    pub enc_buf: Vec<f32>
+    pub x_bcast: Vec<f32>
+    pub in_scaled: Vec<f32>
+    pub in_ylin: Vec<f32>
+    pub in_pre: Vec<f32>
+    pub x_cur: Vec<f32>
+    pub h_norm: Vec<f32>
+    pub rstd: Vec<f32>
+    pub b_scaled: Vec<f32>
+    pub b_ylin: Vec<f32>
+    pub b_pre: Vec<f32>
+    pub x_next: Vec<f32>
+    pub h_scaled: Vec<f32>
+    pub h_ylin: Vec<f32>
+    pub raw_out: Vec<f32>
+    pub q_out: Vec<f32>
+}
+
+pub fn TabMEvalScratch.new(cfg: TabMConfig, eff_in: u64, max_m: u64) -> TabMEvalScratch {
+    let rows = max_m * cfg.k_heads
+    let dh = cfg.d_hidden
+    TabMEvalScratch {
+        max_m: max_m,
+        enc_buf: Vec.filled<f32>(max_m * eff_in, 0.0f32),
+        x_bcast: Vec.filled<f32>(rows * eff_in, 0.0f32),
+        in_scaled: Vec.filled<f32>(rows * eff_in, 0.0f32),
+        in_ylin: Vec.filled<f32>(rows * dh, 0.0f32),
+        in_pre: Vec.filled<f32>(rows * dh, 0.0f32),
+        x_cur: Vec.filled<f32>(rows * dh, 0.0f32),
+        h_norm: Vec.filled<f32>(rows * dh, 0.0f32),
+        rstd: Vec.filled<f32>(rows, 0.0f32),
+        b_scaled: Vec.filled<f32>(rows * dh, 0.0f32),
+        b_ylin: Vec.filled<f32>(rows * dh, 0.0f32),
+        b_pre: Vec.filled<f32>(rows * dh, 0.0f32),
+        x_next: Vec.filled<f32>(rows * dh, 0.0f32),
+        h_scaled: Vec.filled<f32>(rows * dh, 0.0f32),
+        h_ylin: Vec.filled<f32>(rows * 3u64, 0.0f32),
+        raw_out: Vec.filled<f32>(rows * 3u64, 0.0f32),
+        q_out: Vec.filled<f32>(rows * 3u64, 0.0f32),
+    }
+}
+
+/// Zero-alloc immutable inference into `out_preds[0..m]`.
+/// Clamps CQR intervals so `q_lo <= q_mid <= q_hi` even when `calibrator.q_hat < 0`.
+pub fn TabMQuantileNet.predict_batch_into(
+    net: TabMQuantileNet,
+    x: [f32],
+    m: u64,
+    mut scratch: TabMEvalScratch,
+    mut out_preds: [QuantilePrediction],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    if m == 0u64 { return }
+    if net.cfg.k_heads == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "TabMQuantileNet requires k_heads > 0" }
+    }
+    if m > scratch.max_m || out_preds.len() < m {
+        fail marrow_core.Error.BufferTooSmall { expected: m, actual: out_preds.len() }
+    }
+    let kh = net.cfg.k_heads
+    let rows = m * kh
+    let eff_in = net.in_proj.in_features
+    let dh = net.cfg.d_hidden
+
+    if net.has_ple {
+        net.encoder.encode_batch(x, m, mut scratch.enc_buf)?
+        broadcast_rows(scratch.enc_buf, m, kh, eff_in, mut scratch.x_bcast)
+    } else {
+        if x.len() < m * eff_in {
+            fail marrow_core.Error.BufferTooSmall { expected: m * eff_in, actual: x.len() }
+        }
+        broadcast_rows(x, m, kh, eff_in, mut scratch.x_bcast)
+    }
+
+    net.in_proj.forward(scratch.x_bcast, m, mut scratch.in_scaled, mut scratch.in_ylin, mut scratch.in_pre)?
+    let total_hd = rows * dh
+    for i in 0u64..total_hd {
+        scratch.x_cur[i] = marrow_core.eval_activation(.Silu, scratch.in_pre[i])
+    }
+
+    for b in 0u64..net.blocks.len() {
+        net.blocks[b].forward_eval(
+            scratch.x_cur, m,
+            mut scratch.h_norm, mut scratch.rstd,
+            mut scratch.b_scaled, mut scratch.b_ylin, mut scratch.b_pre,
+            mut scratch.x_next,
+        )?
+        for i in 0u64..total_hd { scratch.x_cur[i] = scratch.x_next[i] }
+    }
+
+    net.final_norm.forward(scratch.x_cur, rows, mut scratch.h_norm, mut scratch.rstd)?
+    net.head.forward(scratch.h_norm, m, mut scratch.h_scaled, mut scratch.h_ylin, mut scratch.raw_out)?
+    quantile_head3_forward(scratch.raw_out, rows, mut scratch.q_out)?
+
+    let inv_k = 1.0 / kh.to_f64()
+    for i in 0u64..m {
+        let sum_lo: f64 = 0.0
+        let sum_mid: f64 = 0.0
+        let sum_hi: f64 = 0.0
+        for h in 0u64..kh {
+            let off = (i * kh + h) * 3u64
+            sum_lo = sum_lo + scratch.q_out[off].to_f64()
+            sum_mid = sum_mid + scratch.q_out[off + 1u64].to_f64()
+            sum_hi = sum_hi + scratch.q_out[off + 2u64].to_f64()
+        }
+        let mean_lo = (sum_lo * inv_k).to_f32()
+        let mean_mid = (sum_mid * inv_k).to_f32()
+        let mean_hi = (sum_hi * inv_k).to_f32()
+
+        let var_mid: f64 = 0.0
+        for h in 0u64..kh {
+            let off = (i * kh + h) * 3u64
+            let d = scratch.q_out[off + 1u64].to_f64() - mean_mid.to_f64()
+            var_mid = var_mid + d * d
+        }
+        let epi_std = std.f64.sqrt(var_mid * inv_k).to_f32()
+        let (raw_lo, raw_hi) = net.calibrator.apply(mean_lo, mean_hi)
+        let cal_lo = if raw_lo > mean_mid { mean_mid } else { raw_lo }
+        let cal_hi = if raw_hi < mean_mid { mean_mid } else { raw_hi }
+        let spread = cal_hi - cal_lo
+        let rel = classify_reliability(spread, epi_std, net.thresholds)
+        out_preds[i] = QuantilePrediction {
+            q_lo: cal_lo,
+            q_mid: mean_mid,
+            q_hi: cal_hi,
+            epistemic_std: epi_std,
+            aleatoric_spread: spread,
+            reliability: rel,
+        }
+    }
+}
+
+/// Immutable inference returning calibrated quantile predictions with epistemic disagreement.
+pub fn TabMQuantileNet.predict_batch(
+    net: TabMQuantileNet,
+    x: [f32],
+    m: u64,
+) -> Vec<QuantilePrediction> needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let scratch = TabMEvalScratch.new(net.cfg, net.in_proj.in_features, m)
+    let dummy = QuantilePrediction {
+        q_lo: 0.0f32, q_mid: 0.0f32, q_hi: 0.0f32,
+        epistemic_std: 0.0f32, aleatoric_spread: 0.0f32, reliability: .Low,
+    }
+    let preds: Vec<QuantilePrediction> = Vec.filled<QuantilePrediction>(m, dummy)
+    net.predict_batch_into(x, m, mut scratch, mut preds)?
+    preds
+}
+
+/// Convenience single-row prediction.
+pub fn TabMQuantileNet.predict_one(
+    net: TabMQuantileNet,
+    x_row: [f32],
+) -> QuantilePrediction needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let batch = net.predict_batch(x_row, 1u64)?
+    batch[0u64]
+}

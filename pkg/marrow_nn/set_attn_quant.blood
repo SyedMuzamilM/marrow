@@ -1,0 +1,575 @@
+/// Hybrid Q8_0 / F16 / FP32 quantized `ModSetQuantileNet` inference (`caps: []`, zero allocs).
+/// Shrinks checkpoints ~2.5-3.5x while supporting FiLM, dedicated `[CLS]` skip, and batched LOO.
+namespace marrow_nn
+
+pub const STORAGE_FP32: u8 = 0u8
+pub const STORAGE_F16: u8 = 1u8
+pub const STORAGE_Q8: u8 = 2u8
+
+/// Compact linear weight: Q8_0 when `in_features % 32 == 0 && out_features >= 8`,
+/// F16 when `in_features * out_features >= 64`, else exact FP32.
+pub struct MaybeQ8Linear {
+    pub in_features: u64
+    pub out_features: u64
+    pub has_bias: bool
+    pub storage: u8
+    pub w_q8: marrow_quant.Q8Tensor
+    pub w_f16: marrow_quant.F16Tensor
+    pub w_fp32: Vec<f32>
+    pub b: Vec<f32>
+}
+
+priv fn empty_q8_tensor() -> marrow_quant.Q8Tensor {
+    marrow_quant.Q8Tensor { shape: marrow_core.Shape.d2(0u64, 0u64), scales: [], quants: [] }
+}
+
+priv fn empty_f16_tensor() -> marrow_quant.F16Tensor {
+    marrow_quant.F16Tensor { shape: marrow_core.Shape.d2(0u64, 0u64), bits: [] }
+}
+
+pub fn MaybeQ8Linear.empty() -> MaybeQ8Linear {
+    MaybeQ8Linear {
+        in_features: 0u64,
+        out_features: 0u64,
+        has_bias: false,
+        storage: STORAGE_FP32,
+        w_q8: empty_q8_tensor(),
+        w_f16: empty_f16_tensor(),
+        w_fp32: [],
+        b: [],
+    }
+}
+
+pub fn MaybeQ8Linear.from_linear(l: Linear) -> MaybeQ8Linear fails { marrow_core.Error } {
+    if l.out_features == 0u64 {
+        return MaybeQ8Linear.empty()
+    }
+    if l.in_features == 0u64 {
+        return MaybeQ8Linear {
+            in_features: 0u64,
+            out_features: l.out_features,
+            has_bias: l.has_bias,
+            storage: STORAGE_FP32,
+            w_q8: empty_q8_tensor(),
+            w_f16: empty_f16_tensor(),
+            w_fp32: [],
+            b: l.b.data.clone(),
+        }
+    }
+    if l.in_features % marrow_quant.BLOCK_SIZE == 0u64 && l.out_features >= 8u64 {
+        let q = marrow_quant.Q8Tensor.quantize(l.w.shape, l.w.data)?
+        MaybeQ8Linear {
+            in_features: l.in_features,
+            out_features: l.out_features,
+            has_bias: l.has_bias,
+            storage: STORAGE_Q8,
+            w_q8: move q,
+            w_f16: empty_f16_tensor(),
+            w_fp32: [],
+            b: l.b.data.clone(),
+        }
+    } else if l.in_features * l.out_features >= 64u64 {
+        let bits: Vec<u16> = Vec.with_capacity<u16>(l.w.data.len())
+        for i in 0u64..l.w.data.len() {
+            bits.push(marrow_quant.f32_to_f16_bits(l.w.data[i]))
+        }
+        MaybeQ8Linear {
+            in_features: l.in_features,
+            out_features: l.out_features,
+            has_bias: l.has_bias,
+            storage: STORAGE_F16,
+            w_q8: empty_q8_tensor(),
+            w_f16: marrow_quant.F16Tensor { shape: l.w.shape, bits: move bits },
+            w_fp32: [],
+            b: l.b.data.clone(),
+        }
+    } else {
+        MaybeQ8Linear {
+            in_features: l.in_features,
+            out_features: l.out_features,
+            has_bias: l.has_bias,
+            storage: STORAGE_FP32,
+            w_q8: empty_q8_tensor(),
+            w_f16: empty_f16_tensor(),
+            w_fp32: l.w.data.clone(),
+            b: l.b.data.clone(),
+        }
+    }
+}
+
+pub fn MaybeQ8Linear.weight_bytes(l: MaybeQ8Linear) -> u64 {
+    let wb = match l.storage {
+        STORAGE_Q8 => l.w_q8.bytes(),
+        STORAGE_F16 => l.w_f16.bytes(),
+        _ => l.w_fp32.len() * 4u64,
+    }
+    wb + l.b.len() * 4u64
+}
+
+pub fn MaybeQ8Linear.forward_into(
+    l: MaybeQ8Linear,
+    x: [f32],
+    m: u64,
+    act: marrow_core.Activation,
+    mut q8_scratch: marrow_quant.Q8ActScratch,
+    mut out: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    if l.storage == STORAGE_Q8 {
+        marrow_quant.q8_matmul_t_into(m, l.out_features, l.in_features, x, l.w_q8, mut q8_scratch, mut out)?
+        marrow_core.apply_bias_act_inplace(m, l.out_features, l.b, l.has_bias, act, mut out)
+    } else if l.storage == STORAGE_F16 {
+        marrow_quant.f16_matmul_t_into(m, l.out_features, l.in_features, x, l.w_f16, mut out)?
+        marrow_core.apply_bias_act_inplace(m, l.out_features, l.b, l.has_bias, act, mut out)
+    } else {
+        marrow_core.Compute.fused_linear_bias_act(
+            m, l.out_features, l.in_features, x, l.w_fp32, l.b, l.has_bias, true, act, mut out,
+        )?
+    }
+}
+
+pub struct Q8BiAttnBlock {
+    pub d_model: u64
+    pub n_heads: u64
+    pub d_ff: u64
+    pub norm1_gamma: Vec<f32>
+    pub norm1_eps: f32
+    pub wq: MaybeQ8Linear
+    pub wk: MaybeQ8Linear
+    pub wv: MaybeQ8Linear
+    pub wo: MaybeQ8Linear
+    pub norm2_gamma: Vec<f32>
+    pub norm2_eps: f32
+    pub w_gate: MaybeQ8Linear
+    pub w_up: MaybeQ8Linear
+    pub w_down: MaybeQ8Linear
+}
+
+pub fn Q8BiAttnBlock.from_block(b: BiAttnBlock) -> Q8BiAttnBlock fails { marrow_core.Error } {
+    Q8BiAttnBlock {
+        d_model: b.d_model,
+        n_heads: b.n_heads,
+        d_ff: b.d_ff,
+        norm1_gamma: b.norm1.gamma.data.clone(),
+        norm1_eps: b.norm1.eps,
+        wq: MaybeQ8Linear.from_linear(b.wq)?,
+        wk: MaybeQ8Linear.from_linear(b.wk)?,
+        wv: MaybeQ8Linear.from_linear(b.wv)?,
+        wo: MaybeQ8Linear.from_linear(b.wo)?,
+        norm2_gamma: b.norm2.gamma.data.clone(),
+        norm2_eps: b.norm2.eps,
+        w_gate: MaybeQ8Linear.from_linear(b.w_gate)?,
+        w_up: MaybeQ8Linear.from_linear(b.w_up)?,
+        w_down: MaybeQ8Linear.from_linear(b.w_down)?,
+    }
+}
+
+pub fn Q8BiAttnBlock.weight_bytes(b: Q8BiAttnBlock) -> u64 {
+    (b.norm1_gamma.len() + b.norm2_gamma.len()) * 4u64 +
+    b.wq.weight_bytes() + b.wk.weight_bytes() + b.wv.weight_bytes() + b.wo.weight_bytes() +
+    b.w_gate.weight_bytes() + b.w_up.weight_bytes() + b.w_down.weight_bytes()
+}
+
+pub struct Q8TabMLinear {
+    pub linear: MaybeQ8Linear
+    pub r: Vec<f32>
+    pub s: Vec<f32>
+    pub head_b: Vec<f32>
+    pub k_heads: u64
+}
+
+pub fn Q8TabMLinear.from_tabm_linear(l: TabMLinear) -> Q8TabMLinear fails { marrow_core.Error } {
+    Q8TabMLinear {
+        linear: MaybeQ8Linear.from_linear(l.linear)?,
+        r: l.r.data.clone(),
+        s: l.s.data.clone(),
+        head_b: l.head_b.data.clone(),
+        k_heads: l.k_heads,
+    }
+}
+
+pub fn Q8TabMLinear.weight_bytes(l: Q8TabMLinear) -> u64 {
+    l.linear.weight_bytes() + (l.r.len() + l.s.len() + l.head_b.len()) * 4u64
+}
+
+pub fn Q8TabMLinear.forward_into(
+    l: Q8TabMLinear,
+    x: [f32],
+    m: u64,
+    mut q8_scratch: marrow_quant.Q8ActScratch,
+    mut x_scaled: [f32],
+    mut y_lin: [f32],
+    mut out: [f32],
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let inf = l.linear.in_features
+    let outf = l.linear.out_features
+    let kh = l.k_heads
+    let rows = m * kh
+    for i in 0u64..m {
+        let base = i * kh
+        for h in 0u64..kh {
+            let x_off = (base + h) * inf
+            let r_off = h * inf
+            for j in 0u64..inf { x_scaled[x_off + j] = x[x_off + j] * l.r[r_off + j] }
+        }
+    }
+    l.linear.forward_into(x_scaled, rows, .None, mut q8_scratch, mut y_lin)?
+    for i in 0u64..m {
+        let base = i * kh
+        for h in 0u64..kh {
+            let y_off = (base + h) * outf
+            let s_off = h * outf
+            for c in 0u64..outf {
+                out[y_off + c] = y_lin[y_off + c] * l.s[s_off + c] + l.head_b[s_off + c]
+            }
+        }
+    }
+}
+
+pub struct Q8TabMBlock {
+    pub norm_gamma: Vec<f32>
+    pub norm_eps: f32
+    pub fc: Q8TabMLinear
+}
+
+/// Hybrid Q8_0 / F16 / FP32 quantized `ModSetQuantileNet` for compact deployment & fast LOO.
+pub struct QuantizedModSetNet {
+    pub cfg: ModSetConfig
+    pub header_enc: PleEncoder
+    pub header_proj: MaybeQ8Linear
+    pub header_act: marrow_core.Activation
+    pub mod_emb_is_f16: bool
+    pub mod_emb_f16: Vec<u16>
+    pub mod_emb_weight: Vec<f32>
+    pub mod_val_proj: MaybeQ8Linear
+    pub mod_val_scale: MaybeQ8Linear
+    pub cls_token: Vec<f32>
+    pub attn_blocks: Vec<Q8BiAttnBlock>
+    pub cls_norm_gamma: Vec<f32>
+    pub cls_norm_eps: f32
+    pub tabm_in: Q8TabMLinear
+    pub tabm_blocks: Vec<Q8TabMBlock>
+    pub tabm_final_gamma: Vec<f32>
+    pub tabm_final_eps: f32
+    pub tabm_head: Q8TabMLinear
+    pub calibrator: CqrCalibrator
+    pub thresholds: ReliabilityThresholds
+}
+
+pub fn QuantizedModSetNet.from_fp32(net: ModSetQuantileNet) -> QuantizedModSetNet fails { marrow_core.Error } {
+    let qblocks: Vec<Q8BiAttnBlock> = Vec.with_capacity<Q8BiAttnBlock>(net.attn_blocks.len())
+    for l in 0u64..net.attn_blocks.len() {
+        qblocks.push(Q8BiAttnBlock.from_block(net.attn_blocks[l])?)
+    }
+    let tblocks: Vec<Q8TabMBlock> = Vec.with_capacity<Q8TabMBlock>(net.tabm_head.blocks.len())
+    for b in 0u64..net.tabm_head.blocks.len() {
+        tblocks.push(Q8TabMBlock {
+            norm_gamma: net.tabm_head.blocks[b].norm.gamma.data.clone(),
+            norm_eps: net.tabm_head.blocks[b].norm.eps,
+            fc: Q8TabMLinear.from_tabm_linear(net.tabm_head.blocks[b].fc)?,
+        })
+    }
+    let emb_n = net.mod_emb.weight.data.len()
+    let use_f16_emb = emb_n >= 256u64
+    let mod_emb_f16: Vec<u16> = if use_f16_emb {
+        let bits: Vec<u16> = Vec.with_capacity<u16>(emb_n)
+        for i in 0u64..emb_n { bits.push(marrow_quant.f32_to_f16_bits(net.mod_emb.weight.data[i])) }
+        move bits
+    } else {
+        []
+    }
+    let mod_emb_weight: Vec<f32> = if use_f16_emb { [] } else { net.mod_emb.weight.data.clone() }
+    QuantizedModSetNet {
+        cfg: net.cfg.duplicate(),
+        header_enc: PleEncoder {
+            n_features: net.header_emb.encoder.n_features,
+            bin_offsets: net.header_emb.encoder.bin_offsets.clone(),
+            edges: net.header_emb.encoder.edges.clone(),
+            edge_offsets: net.header_emb.encoder.edge_offsets.clone(),
+            total_bins: net.header_emb.encoder.total_bins,
+        },
+        header_proj: MaybeQ8Linear.from_linear(net.header_emb.proj)?,
+        header_act: net.header_emb.act,
+        mod_emb_is_f16: use_f16_emb,
+        mod_emb_f16: move mod_emb_f16,
+        mod_emb_weight: move mod_emb_weight,
+        mod_val_proj: MaybeQ8Linear.from_linear(net.mod_val_proj)?,
+        mod_val_scale: if net.cfg.use_film { MaybeQ8Linear.from_linear(net.mod_val_scale)? } else { MaybeQ8Linear.empty() },
+        cls_token: if net.cfg.use_cls_skip { net.cls_token.data.clone() } else { [] },
+        attn_blocks: move qblocks,
+        cls_norm_gamma: net.cls_norm.gamma.data.clone(),
+        cls_norm_eps: net.cls_norm.eps,
+        tabm_in: Q8TabMLinear.from_tabm_linear(net.tabm_head.in_proj)?,
+        tabm_blocks: move tblocks,
+        tabm_final_gamma: net.tabm_head.final_norm.gamma.data.clone(),
+        tabm_final_eps: net.tabm_head.final_norm.eps,
+        tabm_head: Q8TabMLinear.from_tabm_linear(net.tabm_head.head)?,
+        calibrator: net.tabm_head.calibrator,
+        thresholds: net.tabm_head.thresholds,
+    }
+}
+
+pub fn QuantizedModSetNet.weight_bytes(q: QuantizedModSetNet) -> u64 {
+    let emb_bytes = if q.mod_emb_is_f16 { q.mod_emb_f16.len() * 2u64 } else { q.mod_emb_weight.len() * 4u64 }
+    let total = q.header_proj.weight_bytes() + emb_bytes +
+        q.mod_val_proj.weight_bytes() + q.mod_val_scale.weight_bytes() +
+        q.cls_token.len() * 4u64 + q.cls_norm_gamma.len() * 4u64 +
+        q.tabm_in.weight_bytes() + q.tabm_final_gamma.len() * 4u64 + q.tabm_head.weight_bytes()
+    for l in 0u64..q.attn_blocks.len() { total += q.attn_blocks[l].weight_bytes() }
+    for b in 0u64..q.tabm_blocks.len() {
+        total += q.tabm_blocks[b].norm_gamma.len() * 4u64 + q.tabm_blocks[b].fc.weight_bytes()
+    }
+    total
+}
+
+/// Reusable scratch for zero-alloc `QuantizedModSetNet` inference & batched LOO.
+pub struct Q8ModSetScratch {
+    pub eval: ModSetEvalScratch
+    pub q8_hdr: marrow_quant.Q8ActScratch
+    pub q8_mv: marrow_quant.Q8ActScratch
+    pub q8_tin: marrow_quant.Q8ActScratch
+    pub q8_d: marrow_quant.Q8ActScratch
+    pub q8_ff: marrow_quant.Q8ActScratch
+}
+
+pub fn Q8ModSetScratch.new(q: QuantizedModSetNet) -> Q8ModSetScratch {
+    let max_seq = q.cfg.max_seq()
+    let loo_rows = if q.cfg.max_mods > 0u64 { q.cfg.max_mods * (max_seq - 1u64) } else { max_seq }
+    let max_toks = if loo_rows > max_seq { loo_rows } else { max_seq }
+    let rows_cap = max_seq * q.cfg.k_ensemble
+    let d_rows = if rows_cap > max_toks { rows_cap } else { max_toks }
+    let tin = q.cfg.tabm_in_dim()
+    Q8ModSetScratch {
+        eval: ModSetEvalScratch.new(q.cfg, q.header_enc.total_bins),
+        q8_hdr: marrow_quant.Q8ActScratch.new(1u64, q.header_proj.in_features),
+        q8_mv: marrow_quant.Q8ActScratch.new(q.cfg.max_mods, q.mod_val_proj.in_features),
+        q8_tin: marrow_quant.Q8ActScratch.new(rows_cap, tin),
+        q8_d: marrow_quant.Q8ActScratch.new(d_rows, q.cfg.d_model),
+        q8_ff: marrow_quant.Q8ActScratch.new(max_toks, q.cfg.d_ff),
+    }
+}
+
+priv fn q8_run_attn_batch_to_cls(
+    q: QuantizedModSetNet,
+    batch: u64,
+    seq: u64,
+    first_dst_row: u64,
+    mut sc: Q8ModSetScratch,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let d = q.cfg.d_model
+    let nh = q.cfg.n_heads
+    let hd = checked_head_dim(d, nh)?
+    let bt = batch * seq
+    let btd = bt * d
+    let btff = bt * q.cfg.d_ff
+    for l in 0u64..q.attn_blocks.len() {
+        let blk = q.attn_blocks[l]
+        marrow_core.Compute.fused_rmsnorm_fwd(bt, d, blk.norm1_eps, sc.eval.x_cur, blk.norm1_gamma, mut sc.eval.h, mut sc.eval.rstd)?
+        blk.wq.forward_into(sc.eval.h, bt, .None, mut sc.q8_d, mut sc.eval.t1)?
+        blk.wk.forward_into(sc.eval.h, bt, .None, mut sc.q8_d, mut sc.eval.t2)?
+        blk.wv.forward_into(sc.eval.h, bt, .None, mut sc.q8_d, mut sc.eval.t3)?
+        split_heads_batch(sc.eval.t1, mut sc.eval.qh, batch, seq, nh, hd)
+        split_heads_batch(sc.eval.t2, mut sc.eval.kh, batch, seq, nh, hd)
+        split_heads_batch(sc.eval.t3, mut sc.eval.vh, batch, seq, nh, hd)
+        marrow_core.Compute.fused_flash_attn_fwd(batch * nh, seq, hd, false, sc.eval.qh, sc.eval.kh, sc.eval.vh, mut sc.eval.ah, mut sc.eval.lse)?
+        merge_heads_batch(sc.eval.ah, mut sc.eval.t2, batch, seq, nh, hd)
+        blk.wo.forward_into(sc.eval.t2, bt, .None, mut sc.q8_d, mut sc.eval.t1)?
+        for i in 0u64..btd { sc.eval.x_cur[i] = sc.eval.x_cur[i] + sc.eval.t1[i] }
+
+        marrow_core.Compute.fused_rmsnorm_fwd(bt, d, blk.norm2_eps, sc.eval.x_cur, blk.norm2_gamma, mut sc.eval.h, mut sc.eval.rstd)?
+        blk.w_gate.forward_into(sc.eval.h, bt, .None, mut sc.q8_d, mut sc.eval.gate)?
+        blk.w_up.forward_into(sc.eval.h, bt, .None, mut sc.q8_d, mut sc.eval.up)?
+        for i in 0u64..btff { sc.eval.gate[i] = marrow_core.eval_activation(.Silu, sc.eval.gate[i]) * sc.eval.up[i] }
+        blk.w_down.forward_into(sc.eval.gate, bt, .None, mut sc.q8_ff, mut sc.eval.t1)?
+        for i in 0u64..btd { sc.eval.x_cur[i] = sc.eval.x_cur[i] + sc.eval.t1[i] }
+    }
+    for b in 0u64..batch {
+        let s_off = b * seq * d
+        let d_off = b * d
+        for c in 0u64..d { sc.eval.t1[d_off + c] = sc.eval.x_cur[s_off + c] }
+    }
+    marrow_core.Compute.fused_rmsnorm_fwd(batch, d, q.cls_norm_eps, sc.eval.t1, q.cls_norm_gamma, mut sc.eval.cls_out, mut sc.eval.cls_rstd)?
+    for b in 0u64..batch {
+        write_cls_row(q.cfg.use_cls_skip, d, sc.eval.cls_out, b * d, sc.eval.header_save, first_dst_row + b, mut sc.eval.cls_batch)
+    }
+}
+
+priv fn q8_tabm_predict_into(
+    q: QuantizedModSetNet,
+    m: u64,
+    mut sc: Q8ModSetScratch,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let kh = q.cfg.k_ensemble
+    let rows = m * kh
+    let d = q.cfg.d_model
+    let tin = q.cfg.tabm_in_dim()
+    let total_hd = rows * d
+
+    for i in 0u64..m {
+        let s_off = i * tin
+        for h in 0u64..kh {
+            let d_off = (i * kh + h) * tin
+            for j in 0u64..tin { sc.eval.tabm_scratch.x_bcast[d_off + j] = sc.eval.cls_batch[s_off + j] }
+        }
+    }
+    q.tabm_in.forward_into(sc.eval.tabm_scratch.x_bcast, m, mut sc.q8_tin, mut sc.eval.tabm_scratch.in_scaled, mut sc.eval.tabm_scratch.in_ylin, mut sc.eval.tabm_scratch.in_pre)?
+    for i in 0u64..total_hd { sc.eval.tabm_scratch.x_cur[i] = marrow_core.eval_activation(.Silu, sc.eval.tabm_scratch.in_pre[i]) }
+
+    for b in 0u64..q.tabm_blocks.len() {
+        let tb = q.tabm_blocks[b]
+        marrow_core.Compute.fused_rmsnorm_fwd(rows, d, tb.norm_eps, sc.eval.tabm_scratch.x_cur, tb.norm_gamma, mut sc.eval.tabm_scratch.h_norm, mut sc.eval.tabm_scratch.rstd)?
+        tb.fc.forward_into(sc.eval.tabm_scratch.h_norm, m, mut sc.q8_d, mut sc.eval.tabm_scratch.b_scaled, mut sc.eval.tabm_scratch.b_ylin, mut sc.eval.tabm_scratch.b_pre)?
+        for i in 0u64..total_hd {
+            sc.eval.tabm_scratch.x_cur[i] = sc.eval.tabm_scratch.x_cur[i] + marrow_core.eval_activation(.Silu, sc.eval.tabm_scratch.b_pre[i])
+        }
+    }
+    marrow_core.Compute.fused_rmsnorm_fwd(rows, d, q.tabm_final_eps, sc.eval.tabm_scratch.x_cur, q.tabm_final_gamma, mut sc.eval.tabm_scratch.h_norm, mut sc.eval.tabm_scratch.rstd)?
+    q.tabm_head.forward_into(sc.eval.tabm_scratch.h_norm, m, mut sc.q8_d, mut sc.eval.tabm_scratch.h_scaled, mut sc.eval.tabm_scratch.h_ylin, mut sc.eval.tabm_scratch.raw_out)?
+    quantile_head3_forward(sc.eval.tabm_scratch.raw_out, rows, mut sc.eval.tabm_scratch.q_out)?
+
+    let inv_k = 1.0 / kh.to_f64()
+    for i in 0u64..m {
+        let sum_lo: f64 = 0.0
+        let sum_mid: f64 = 0.0
+        let sum_hi: f64 = 0.0
+        for h in 0u64..kh {
+            let off = (i * kh + h) * 3u64
+            sum_lo = sum_lo + sc.eval.tabm_scratch.q_out[off].to_f64()
+            sum_mid = sum_mid + sc.eval.tabm_scratch.q_out[off + 1u64].to_f64()
+            sum_hi = sum_hi + sc.eval.tabm_scratch.q_out[off + 2u64].to_f64()
+        }
+        let mean_lo = (sum_lo * inv_k).to_f32()
+        let mean_mid = (sum_mid * inv_k).to_f32()
+        let mean_hi = (sum_hi * inv_k).to_f32()
+        let var_mid: f64 = 0.0
+        for h in 0u64..kh {
+            let off = (i * kh + h) * 3u64
+            let diff = sc.eval.tabm_scratch.q_out[off + 1u64].to_f64() - mean_mid.to_f64()
+            var_mid = var_mid + diff * diff
+        }
+        let epi_std = std.f64.sqrt(var_mid * inv_k).to_f32()
+        let (raw_lo, raw_hi) = q.calibrator.apply(mean_lo, mean_hi)
+        let cal_lo = if raw_lo > mean_mid { mean_mid } else { raw_lo }
+        let cal_hi = if raw_hi < mean_mid { mean_mid } else { raw_hi }
+        let spread = cal_hi - cal_lo
+        sc.eval.preds_buf[i] = QuantilePrediction {
+            q_lo: cal_lo, q_mid: mean_mid, q_hi: cal_hi,
+            epistemic_std: epi_std, aleatoric_spread: spread,
+            reliability: classify_reliability(spread, epi_std, q.thresholds),
+        }
+    }
+}
+
+priv fn q8_encode_tokens(
+    q: QuantizedModSetNet,
+    num_x: [f32],
+    mod_ids: [u32],
+    mod_vals: [f32],
+    mut sc: Q8ModSetScratch,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let n_mods = mod_ids.len()
+    let d = q.cfg.d_model
+    let hdr_toks = q.cfg.header_tokens()
+    let mod_off = hdr_toks * d
+    q.header_enc.encode_batch(num_x, 1u64, mut sc.eval.ple_scratch)?
+    if q.cfg.use_cls_skip {
+        for c in 0u64..d { sc.eval.token_cache[c] = q.cls_token[c] }
+        q.header_proj.forward_into(sc.eval.ple_scratch, 1u64, q.header_act, mut sc.q8_hdr, mut sc.eval.header_save)?
+        for c in 0u64..d { sc.eval.token_cache[d + c] = sc.eval.header_save[c] }
+    } else {
+        q.header_proj.forward_into(sc.eval.ple_scratch, 1u64, q.header_act, mut sc.q8_hdr, mut sc.eval.token_cache)?
+    }
+    if n_mods > 0u64 {
+        let md = n_mods * d
+        for j in 0u64..n_mods {
+            let id = mod_ids[j].to_u64()
+            if id >= q.cfg.mod_vocab_size {
+                fail marrow_core.Error.IndexOutOfBounds { index: id, len: q.cfg.mod_vocab_size }
+            }
+            let s_off = id * d
+            let d_off = j * d
+            if q.mod_emb_is_f16 {
+                for c in 0u64..d { sc.eval.mod_id_out[d_off + c] = marrow_quant.f16_bits_to_f32(q.mod_emb_f16[s_off + c]) }
+            } else {
+                for c in 0u64..d { sc.eval.mod_id_out[d_off + c] = q.mod_emb_weight[s_off + c] }
+            }
+        }
+        q.mod_val_proj.forward_into(mod_vals, n_mods, .None, mut sc.q8_mv, mut sc.eval.mod_val_out)?
+        if q.cfg.use_film {
+            q.mod_val_scale.forward_into(mod_vals, n_mods, .None, mut sc.q8_mv, mut sc.eval.mod_scale_pre)?
+            for i in 0u64..md {
+                let t = marrow_core.eval_activation(.Tanh, sc.eval.mod_scale_pre[i])
+                sc.eval.token_cache[mod_off + i] = sc.eval.mod_id_out[i] * (1.0f32 + t) + sc.eval.mod_val_out[i]
+            }
+        } else {
+            for i in 0u64..md {
+                sc.eval.token_cache[mod_off + i] = sc.eval.mod_id_out[i] + sc.eval.mod_val_out[i]
+            }
+        }
+    }
+}
+
+/// Zero-alloc truly batched LOO inference on hybrid Q8_0 / F16 / FP32 `ModSet` weights.
+pub fn QuantizedModSetNet.explain_mods_loo_with_scratch(
+    q: QuantizedModSetNet,
+    num_x: [f32],
+    mod_ids: [u32],
+    mod_vals: [f32],
+    mut sc: Q8ModSetScratch,
+    mut out_attrs: [ModAttribution],
+) -> QuantilePrediction needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let n_mods = mod_ids.len()
+    if num_x.len() < q.cfg.n_num_features {
+        fail marrow_core.Error.BufferTooSmall { expected: q.cfg.n_num_features, actual: num_x.len() }
+    }
+    if n_mods > q.cfg.max_mods {
+        fail marrow_core.Error.InvalidShape { detail: "mod count exceeds max_mods" }
+    }
+    if mod_vals.len() != n_mods * q.cfg.mod_val_dim {
+        fail marrow_core.Error.ShapeMismatch {
+            expected: n_mods * q.cfg.mod_val_dim,
+            got: mod_vals.len(),
+        }
+    }
+    if out_attrs.len() < n_mods {
+        fail marrow_core.Error.BufferTooSmall { expected: n_mods, actual: out_attrs.len() }
+    }
+    let d = q.cfg.d_model
+    let hdr_toks = q.cfg.header_tokens()
+    let full_seq = hdr_toks + n_mods
+    q8_encode_tokens(q, num_x, mod_ids, mod_vals, mut sc)?
+
+    for i in 0u64..(full_seq * d) { sc.eval.x_cur[i] = sc.eval.token_cache[i] }
+    q8_run_attn_batch_to_cls(q, 1u64, full_seq, 0u64, mut sc)?
+
+    if n_mods > 0u64 {
+        let sub_seq = full_seq - 1u64
+        for omit in 0u64..n_mods {
+            let b_base = omit * sub_seq * d
+            for h in 0u64..hdr_toks {
+                let s_off = h * d
+                let d_off = b_base + h * d
+                for c in 0u64..d { sc.eval.x_cur[d_off + c] = sc.eval.token_cache[s_off + c] }
+            }
+            let dst_row = hdr_toks
+            for j in 0u64..n_mods {
+                if j == omit { continue }
+                let s_off = (hdr_toks + j) * d
+                let d_off = b_base + dst_row * d
+                for c in 0u64..d { sc.eval.x_cur[d_off + c] = sc.eval.token_cache[s_off + c] }
+                dst_row += 1u64
+            }
+        }
+        q8_run_attn_batch_to_cls(q, n_mods, sub_seq, 1u64, mut sc)?
+    }
+
+    q8_tabm_predict_into(q, 1u64 + n_mods, mut sc)?
+    let base = sc.eval.preds_buf[0u64]
+    for omit in 0u64..n_mods {
+        let delta = base.q_mid - sc.eval.preds_buf[1u64 + omit].q_mid
+        out_attrs[omit] = ModAttribution {
+            mod_index: omit, mod_id: mod_ids[omit],
+            log_delta: delta, exp_delta: std.f32.exp(delta),
+        }
+    }
+    base
+}

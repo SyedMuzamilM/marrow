@@ -1,0 +1,84 @@
+/// Inverted dropout layer with deterministic RNG and pre-allocated mask buffer.
+namespace marrow_nn
+
+/// Pre-allocated inverted dropout layer (0 heap allocations per step).
+pub struct Dropout {
+    pub p: f32
+    pub mask: Vec<f32>
+}
+
+pub fn Dropout.new(p: f32, max_elems: u64) -> Dropout {
+    let clamped = if p < 0.0f32 {
+        0.0f32
+    } else if p > 0.95f32 {
+        0.95f32
+    } else {
+        p
+    }
+    Dropout {
+        p: clamped,
+        mask: Vec.filled<f32>(max_elems, 1.0f32),
+    }
+}
+
+/// Forward pass: identity when `!training || p <= 0`, otherwise inverted dropout.
+pub fn Dropout.forward(
+    mut d: Dropout,
+    x: [f32],
+    n: u64,
+    training: bool,
+    mut rng: std.rand.Rng,
+    mut out: [f32],
+) fails { marrow_core.Error } {
+    if x.len() < n {
+        fail marrow_core.Error.BufferTooSmall { expected: n, actual: x.len() }
+    }
+    if out.len() < n {
+        fail marrow_core.Error.BufferTooSmall { expected: n, actual: out.len() }
+    }
+    if !training || d.p <= 0.0f32 {
+        for i in 0u64..n {
+            out[i] = x[i]
+        }
+        return
+    }
+    if d.mask.len() < n {
+        fail marrow_core.Error.BufferTooSmall { expected: n, actual: d.mask.len() }
+    }
+    let scale = 1.0f32 / (1.0f32 - d.p)
+    let p = d.p
+    for i in 0u64..n {
+        let u = rng.range_f32(0.0f32, 1.0f32)
+        let m = if u < p { 0.0f32 } else { scale }
+        d.mask[i] = m
+        out[i] = x[i] * m
+    }
+}
+
+/// Backward pass: multiplies incoming gradients by the saved forward mask.
+pub fn Dropout.backward(
+    d: Dropout,
+    dout: [f32],
+    n: u64,
+    training: bool,
+    mut dx: [f32],
+) fails { marrow_core.Error } {
+    if dout.len() < n {
+        fail marrow_core.Error.BufferTooSmall { expected: n, actual: dout.len() }
+    }
+    if dx.len() < n {
+        fail marrow_core.Error.BufferTooSmall { expected: n, actual: dx.len() }
+    }
+    if !training || d.p <= 0.0f32 {
+        for i in 0u64..n {
+            dx[i] = dout[i]
+        }
+        return
+    }
+    if d.mask.len() < n {
+        fail marrow_core.Error.BufferTooSmall { expected: n, actual: d.mask.len() }
+    }
+    for i in 0u64..n {
+        dx[i] = dout[i] * d.mask[i]
+    }
+}

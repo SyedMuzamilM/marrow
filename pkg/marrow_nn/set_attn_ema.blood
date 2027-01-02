@@ -1,0 +1,239 @@
+/// Zero-alloc Exponential Moving Average (EMA) shadow weights for `ModSetQuantileNet`.
+namespace marrow_nn
+
+/// Maintains shadow FP32 weights across all trainable tensors of `ModSetQuantileNet`.
+pub struct ModSetEma {
+    pub decay: f32
+    pub updates: u64
+    pub header_w: Vec<f32>
+    pub header_b: Vec<f32>
+    pub mod_emb: Vec<f32>
+    pub mod_val_w: Vec<f32>
+    pub mod_val_b: Vec<f32>
+    pub mod_scale_w: Vec<f32>
+    pub mod_scale_b: Vec<f32>
+    pub cls_token: Vec<f32>
+    pub attn_norm1: Vec<Vec<f32>>
+    pub attn_wq: Vec<Vec<f32>>
+    pub attn_wk: Vec<Vec<f32>>
+    pub attn_wv: Vec<Vec<f32>>
+    pub attn_wo: Vec<Vec<f32>>
+    pub attn_norm2: Vec<Vec<f32>>
+    pub attn_wgate: Vec<Vec<f32>>
+    pub attn_wup: Vec<Vec<f32>>
+    pub attn_wdown: Vec<Vec<f32>>
+    pub cls_norm: Vec<f32>
+    pub tabm_in_w: Vec<f32>
+    pub tabm_in_b: Vec<f32>
+    pub tabm_in_r: Vec<f32>
+    pub tabm_in_s: Vec<f32>
+    pub tabm_in_hb: Vec<f32>
+    pub tabm_blk_norm: Vec<Vec<f32>>
+    pub tabm_blk_w: Vec<Vec<f32>>
+    pub tabm_blk_b: Vec<Vec<f32>>
+    pub tabm_blk_r: Vec<Vec<f32>>
+    pub tabm_blk_s: Vec<Vec<f32>>
+    pub tabm_blk_hb: Vec<Vec<f32>>
+    pub tabm_final_norm: Vec<f32>
+    pub tabm_head_w: Vec<f32>
+    pub tabm_head_b: Vec<f32>
+    pub tabm_head_r: Vec<f32>
+    pub tabm_head_s: Vec<f32>
+    pub tabm_head_hb: Vec<f32>
+}
+
+priv fn ema_blend(mut shadow: [f32], src: [f32], alpha: f32) {
+    let one_m = 1.0f32 - alpha
+    for i in 0u64..shadow.len() {
+        shadow[i] = alpha * shadow[i] + one_m * src[i]
+    }
+}
+
+priv fn ema_swap(mut a: [f32], mut b: [f32]) {
+    for i in 0u64..a.len() {
+        let tmp = a[i]
+        a[i] = b[i]
+        b[i] = tmp
+    }
+}
+
+pub fn ModSetEma.new(net: ModSetQuantileNet, decay: f32) -> ModSetEma {
+    let n_attn = net.attn_blocks.len()
+    let attn_norm1: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_attn)
+    let attn_wq: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_attn)
+    let attn_wk: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_attn)
+    let attn_wv: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_attn)
+    let attn_wo: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_attn)
+    let attn_norm2: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_attn)
+    let attn_wgate: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_attn)
+    let attn_wup: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_attn)
+    let attn_wdown: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_attn)
+    for l in 0u64..n_attn {
+        let blk = net.attn_blocks[l]
+        attn_norm1.push(blk.norm1.gamma.data.clone())
+        attn_wq.push(blk.wq.w.data.clone())
+        attn_wk.push(blk.wk.w.data.clone())
+        attn_wv.push(blk.wv.w.data.clone())
+        attn_wo.push(blk.wo.w.data.clone())
+        attn_norm2.push(blk.norm2.gamma.data.clone())
+        attn_wgate.push(blk.w_gate.w.data.clone())
+        attn_wup.push(blk.w_up.w.data.clone())
+        attn_wdown.push(blk.w_down.w.data.clone())
+    }
+    let n_tb = net.tabm_head.blocks.len()
+    let tabm_blk_norm: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_tb)
+    let tabm_blk_w: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_tb)
+    let tabm_blk_b: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_tb)
+    let tabm_blk_r: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_tb)
+    let tabm_blk_s: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_tb)
+    let tabm_blk_hb: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_tb)
+    for b in 0u64..n_tb {
+        let tb = net.tabm_head.blocks[b]
+        tabm_blk_norm.push(tb.norm.gamma.data.clone())
+        tabm_blk_w.push(tb.fc.linear.w.data.clone())
+        tabm_blk_b.push(tb.fc.linear.b.data.clone())
+        tabm_blk_r.push(tb.fc.r.data.clone())
+        tabm_blk_s.push(tb.fc.s.data.clone())
+        tabm_blk_hb.push(tb.fc.head_b.data.clone())
+    }
+    ModSetEma {
+        decay: if decay < 0.0f32 { 0.0f32 } else if decay > 0.9999f32 { 0.9999f32 } else { decay },
+        updates: 0u64,
+        header_w: net.header_emb.proj.w.data.clone(),
+        header_b: net.header_emb.proj.b.data.clone(),
+        mod_emb: net.mod_emb.weight.data.clone(),
+        mod_val_w: net.mod_val_proj.w.data.clone(),
+        mod_val_b: net.mod_val_proj.b.data.clone(),
+        mod_scale_w: net.mod_val_scale.w.data.clone(),
+        mod_scale_b: net.mod_val_scale.b.data.clone(),
+        cls_token: net.cls_token.data.clone(),
+        attn_norm1: move attn_norm1,
+        attn_wq: move attn_wq,
+        attn_wk: move attn_wk,
+        attn_wv: move attn_wv,
+        attn_wo: move attn_wo,
+        attn_norm2: move attn_norm2,
+        attn_wgate: move attn_wgate,
+        attn_wup: move attn_wup,
+        attn_wdown: move attn_wdown,
+        cls_norm: net.cls_norm.gamma.data.clone(),
+        tabm_in_w: net.tabm_head.in_proj.linear.w.data.clone(),
+        tabm_in_b: net.tabm_head.in_proj.linear.b.data.clone(),
+        tabm_in_r: net.tabm_head.in_proj.r.data.clone(),
+        tabm_in_s: net.tabm_head.in_proj.s.data.clone(),
+        tabm_in_hb: net.tabm_head.in_proj.head_b.data.clone(),
+        tabm_blk_norm: move tabm_blk_norm,
+        tabm_blk_w: move tabm_blk_w,
+        tabm_blk_b: move tabm_blk_b,
+        tabm_blk_r: move tabm_blk_r,
+        tabm_blk_s: move tabm_blk_s,
+        tabm_blk_hb: move tabm_blk_hb,
+        tabm_final_norm: net.tabm_head.final_norm.gamma.data.clone(),
+        tabm_head_w: net.tabm_head.head.linear.w.data.clone(),
+        tabm_head_b: net.tabm_head.head.linear.b.data.clone(),
+        tabm_head_r: net.tabm_head.head.r.data.clone(),
+        tabm_head_s: net.tabm_head.head.s.data.clone(),
+        tabm_head_hb: net.tabm_head.head.head_b.data.clone(),
+    }
+}
+
+/// Updates shadow weights with warmup-adjusted decay `min(decay, (1 + step) / (10 + step))`.
+pub fn ModSetEma.update(mut ema: ModSetEma, net: ModSetQuantileNet) {
+    ema.updates += 1u64
+    let warm = (1.0 + ema.updates.to_f64()) / (10.0 + ema.updates.to_f64())
+    let d64 = ema.decay.to_f64()
+    let alpha = (if warm < d64 { warm } else { d64 }).to_f32()
+
+    ema_blend(mut ema.header_w, net.header_emb.proj.w.data, alpha)
+    ema_blend(mut ema.header_b, net.header_emb.proj.b.data, alpha)
+    ema_blend(mut ema.mod_emb, net.mod_emb.weight.data, alpha)
+    ema_blend(mut ema.mod_val_w, net.mod_val_proj.w.data, alpha)
+    ema_blend(mut ema.mod_val_b, net.mod_val_proj.b.data, alpha)
+    if net.cfg.use_film {
+        ema_blend(mut ema.mod_scale_w, net.mod_val_scale.w.data, alpha)
+        ema_blend(mut ema.mod_scale_b, net.mod_val_scale.b.data, alpha)
+    }
+    if net.cfg.use_cls_skip {
+        ema_blend(mut ema.cls_token, net.cls_token.data, alpha)
+    }
+    for l in 0u64..net.attn_blocks.len() {
+        let blk = net.attn_blocks[l]
+        ema_blend(mut ema.attn_norm1[l], blk.norm1.gamma.data, alpha)
+        ema_blend(mut ema.attn_wq[l], blk.wq.w.data, alpha)
+        ema_blend(mut ema.attn_wk[l], blk.wk.w.data, alpha)
+        ema_blend(mut ema.attn_wv[l], blk.wv.w.data, alpha)
+        ema_blend(mut ema.attn_wo[l], blk.wo.w.data, alpha)
+        ema_blend(mut ema.attn_norm2[l], blk.norm2.gamma.data, alpha)
+        ema_blend(mut ema.attn_wgate[l], blk.w_gate.w.data, alpha)
+        ema_blend(mut ema.attn_wup[l], blk.w_up.w.data, alpha)
+        ema_blend(mut ema.attn_wdown[l], blk.w_down.w.data, alpha)
+    }
+    ema_blend(mut ema.cls_norm, net.cls_norm.gamma.data, alpha)
+    ema_blend(mut ema.tabm_in_w, net.tabm_head.in_proj.linear.w.data, alpha)
+    ema_blend(mut ema.tabm_in_b, net.tabm_head.in_proj.linear.b.data, alpha)
+    ema_blend(mut ema.tabm_in_r, net.tabm_head.in_proj.r.data, alpha)
+    ema_blend(mut ema.tabm_in_s, net.tabm_head.in_proj.s.data, alpha)
+    ema_blend(mut ema.tabm_in_hb, net.tabm_head.in_proj.head_b.data, alpha)
+    for b in 0u64..net.tabm_head.blocks.len() {
+        let tb = net.tabm_head.blocks[b]
+        ema_blend(mut ema.tabm_blk_norm[b], tb.norm.gamma.data, alpha)
+        ema_blend(mut ema.tabm_blk_w[b], tb.fc.linear.w.data, alpha)
+        ema_blend(mut ema.tabm_blk_b[b], tb.fc.linear.b.data, alpha)
+        ema_blend(mut ema.tabm_blk_r[b], tb.fc.r.data, alpha)
+        ema_blend(mut ema.tabm_blk_s[b], tb.fc.s.data, alpha)
+        ema_blend(mut ema.tabm_blk_hb[b], tb.fc.head_b.data, alpha)
+    }
+    ema_blend(mut ema.tabm_final_norm, net.tabm_head.final_norm.gamma.data, alpha)
+    ema_blend(mut ema.tabm_head_w, net.tabm_head.head.linear.w.data, alpha)
+    ema_blend(mut ema.tabm_head_b, net.tabm_head.head.linear.b.data, alpha)
+    ema_blend(mut ema.tabm_head_r, net.tabm_head.head.r.data, alpha)
+    ema_blend(mut ema.tabm_head_s, net.tabm_head.head.s.data, alpha)
+    ema_blend(mut ema.tabm_head_hb, net.tabm_head.head.head_b.data, alpha)
+}
+
+/// Zero-alloc swap of live weights and EMA shadow weights (call twice to restore).
+pub fn ModSetEma.swap_with(mut ema: ModSetEma, mut net: ModSetQuantileNet) {
+    ema_swap(mut ema.header_w, mut net.header_emb.proj.w.data)
+    ema_swap(mut ema.header_b, mut net.header_emb.proj.b.data)
+    ema_swap(mut ema.mod_emb, mut net.mod_emb.weight.data)
+    ema_swap(mut ema.mod_val_w, mut net.mod_val_proj.w.data)
+    ema_swap(mut ema.mod_val_b, mut net.mod_val_proj.b.data)
+    if net.cfg.use_film {
+        ema_swap(mut ema.mod_scale_w, mut net.mod_val_scale.w.data)
+        ema_swap(mut ema.mod_scale_b, mut net.mod_val_scale.b.data)
+    }
+    if net.cfg.use_cls_skip {
+        ema_swap(mut ema.cls_token, mut net.cls_token.data)
+    }
+    for l in 0u64..net.attn_blocks.len() {
+        ema_swap(mut ema.attn_norm1[l], mut net.attn_blocks[l].norm1.gamma.data)
+        ema_swap(mut ema.attn_wq[l], mut net.attn_blocks[l].wq.w.data)
+        ema_swap(mut ema.attn_wk[l], mut net.attn_blocks[l].wk.w.data)
+        ema_swap(mut ema.attn_wv[l], mut net.attn_blocks[l].wv.w.data)
+        ema_swap(mut ema.attn_wo[l], mut net.attn_blocks[l].wo.w.data)
+        ema_swap(mut ema.attn_norm2[l], mut net.attn_blocks[l].norm2.gamma.data)
+        ema_swap(mut ema.attn_wgate[l], mut net.attn_blocks[l].w_gate.w.data)
+        ema_swap(mut ema.attn_wup[l], mut net.attn_blocks[l].w_up.w.data)
+        ema_swap(mut ema.attn_wdown[l], mut net.attn_blocks[l].w_down.w.data)
+    }
+    ema_swap(mut ema.cls_norm, mut net.cls_norm.gamma.data)
+    ema_swap(mut ema.tabm_in_w, mut net.tabm_head.in_proj.linear.w.data)
+    ema_swap(mut ema.tabm_in_b, mut net.tabm_head.in_proj.linear.b.data)
+    ema_swap(mut ema.tabm_in_r, mut net.tabm_head.in_proj.r.data)
+    ema_swap(mut ema.tabm_in_s, mut net.tabm_head.in_proj.s.data)
+    ema_swap(mut ema.tabm_in_hb, mut net.tabm_head.in_proj.head_b.data)
+    for b in 0u64..net.tabm_head.blocks.len() {
+        ema_swap(mut ema.tabm_blk_norm[b], mut net.tabm_head.blocks[b].norm.gamma.data)
+        ema_swap(mut ema.tabm_blk_w[b], mut net.tabm_head.blocks[b].fc.linear.w.data)
+        ema_swap(mut ema.tabm_blk_b[b], mut net.tabm_head.blocks[b].fc.linear.b.data)
+        ema_swap(mut ema.tabm_blk_r[b], mut net.tabm_head.blocks[b].fc.r.data)
+        ema_swap(mut ema.tabm_blk_s[b], mut net.tabm_head.blocks[b].fc.s.data)
+        ema_swap(mut ema.tabm_blk_hb[b], mut net.tabm_head.blocks[b].fc.head_b.data)
+    }
+    ema_swap(mut ema.tabm_final_norm, mut net.tabm_head.final_norm.gamma.data)
+    ema_swap(mut ema.tabm_head_w, mut net.tabm_head.head.linear.w.data)
+    ema_swap(mut ema.tabm_head_b, mut net.tabm_head.head.linear.b.data)
+    ema_swap(mut ema.tabm_head_r, mut net.tabm_head.head.r.data)
+    ema_swap(mut ema.tabm_head_s, mut net.tabm_head.head.s.data)
+    ema_swap(mut ema.tabm_head_hb, mut net.tabm_head.head.head_b.data)
+}
