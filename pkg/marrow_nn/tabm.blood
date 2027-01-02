@@ -76,10 +76,16 @@ pub fn TabMLinear.forward(
     let inf = l.in_features
     let outf = l.out_features
     let kh = l.k_heads
-    if x.len() < rows * inf || x_scaled.len() < rows * inf {
+    if x.len() < rows * inf {
+        fail marrow_core.Error.BufferTooSmall { expected: rows * inf, actual: x.len() }
+    }
+    if x_scaled.len() < rows * inf {
         fail marrow_core.Error.BufferTooSmall { expected: rows * inf, actual: x_scaled.len() }
     }
-    if y_lin.len() < rows * outf || out.len() < rows * outf {
+    if y_lin.len() < rows * outf {
+        fail marrow_core.Error.BufferTooSmall { expected: rows * outf, actual: y_lin.len() }
+    }
+    if out.len() < rows * outf {
         fail marrow_core.Error.BufferTooSmall { expected: rows * outf, actual: out.len() }
     }
     for i in 0u64..m {

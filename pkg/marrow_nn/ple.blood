@@ -3,12 +3,20 @@
 namespace marrow_nn
 
 priv fn ple_edges_distinct(lo: f32, hi: f32) -> bool {
-    let width = hi - lo
-    if width <= 0.0f32 { return false }
-    let alo = std.f32.abs(lo)
-    let ahi = std.f32.abs(hi)
-    let scale = if alo > ahi { alo } else { ahi }
-    width > scale * 1.0e-6f32
+    hi > lo
+}
+
+priv fn ple_interp_bin(x: f32, lo: f32, hi: f32) -> f32 {
+    let width = hi.to_f64() - lo.to_f64()
+    if width <= 0.0 {
+        0.0f32
+    } else if x <= lo {
+        0.0f32
+    } else if x >= hi {
+        1.0f32
+    } else {
+        ((x.to_f64() - lo.to_f64()) / width).to_f32()
+    }
 }
 
 /// Quantile bin encoder mapping `n_features` scalars into `total_bins` piecewise-linear values in `[0, 1]`.
@@ -274,17 +282,7 @@ pub fn PleEncoder.encode_row(
         for b in 0u64..nb {
             let lo = enc.edges[e_start + b]
             let hi = enc.edges[e_start + b + 1u64]
-            let width = hi - lo
-            let val = if !ple_edges_distinct(lo, hi) {
-                0.0f32
-            } else if x <= lo {
-                0.0f32
-            } else if x >= hi {
-                1.0f32
-            } else {
-                (x - lo) / width
-            }
-            out[b_start + b] = val
+            out[b_start + b] = ple_interp_bin(x, lo, hi)
         }
     }
 }
@@ -316,17 +314,7 @@ pub fn PleEncoder.encode_batch(
             for b in 0u64..nb {
                 let lo = enc.edges[e_start + b]
                 let hi = enc.edges[e_start + b + 1u64]
-                let width = hi - lo
-                let val = if !ple_edges_distinct(lo, hi) {
-                    0.0f32
-                } else if xv <= lo {
-                    0.0f32
-                } else if xv >= hi {
-                    1.0f32
-                } else {
-                    (xv - lo) / width
-                }
-                out[r_off + b_start + b] = val
+                out[r_off + b_start + b] = ple_interp_bin(xv, lo, hi)
             }
         }
     }

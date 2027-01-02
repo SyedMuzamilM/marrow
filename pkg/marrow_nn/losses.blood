@@ -250,7 +250,13 @@ pub fn quantile_head3_loss_backward(
     mut draw: [f32],
 ) -> f32 fails { marrow_core.Error } {
     let need = m * 3u64
-    if raw.len() < need || q_out.len() < need || draw.len() < need {
+    if raw.len() < need {
+        fail marrow_core.Error.BufferTooSmall { expected: need, actual: raw.len() }
+    }
+    if q_out.len() < need {
+        fail marrow_core.Error.BufferTooSmall { expected: need, actual: q_out.len() }
+    }
+    if draw.len() < need {
         fail marrow_core.Error.BufferTooSmall { expected: need, actual: draw.len() }
     }
     if target.len() != m {
@@ -359,8 +365,11 @@ pub fn CqrCalibrator.fit(
     alpha: f32,
 ) -> CqrCalibrator fails { marrow_core.Error } {
     let n = target.len()
-    if q_lo.len() != n || q_hi.len() != n {
+    if q_lo.len() != n {
         fail marrow_core.Error.ShapeMismatch { expected: n, got: q_lo.len() }
+    }
+    if q_hi.len() != n {
+        fail marrow_core.Error.ShapeMismatch { expected: n, got: q_hi.len() }
     }
     if n == 0u64 {
         fail marrow_core.Error.InvalidShape { detail: "CqrCalibrator.fit requires non-empty calibration set" }
@@ -390,8 +399,11 @@ pub fn CqrCalibrator.fit_scaled(
     min_spread: f32,
 ) -> CqrCalibrator fails { marrow_core.Error } {
     let n = target.len()
-    if q_lo.len() != n || q_hi.len() != n {
+    if q_lo.len() != n {
         fail marrow_core.Error.ShapeMismatch { expected: n, got: q_lo.len() }
+    }
+    if q_hi.len() != n {
+        fail marrow_core.Error.ShapeMismatch { expected: n, got: q_hi.len() }
     }
     if n == 0u64 {
         fail marrow_core.Error.InvalidShape { detail: "CqrCalibrator.fit_scaled requires non-empty calibration set" }

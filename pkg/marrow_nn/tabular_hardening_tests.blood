@@ -831,3 +831,108 @@ test "dropout reports short input length and losses stay finite on subnormal wei
         assert std.f32.is_finite(draw[i])
     }
 }
+
+test "ple preserves large-offset distinct values and validation reports exact failing lengths" {
+    provide { marrow_core.Pure } {
+        let big: [f32; 4] = [1000000.0f32, 1000000.5f32, 1000000.0f32, 1000000.5f32]
+        let targets: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, 1.0f32]
+        let enc_q = PleEncoder.fit(big, 4u64, 1u64, 2u64)?
+        let enc_g = PleEncoder.fit_guided(big, targets, 4u64, 1u64, 2u64, 1u64)?
+        let o0 = Vec.filled<f32>(enc_q.total_bins, 0.0f32)
+        let o1 = Vec.filled<f32>(enc_q.total_bins, 0.0f32)
+        enc_q.encode_row([1000000.0f32], mut o0)?
+        enc_q.encode_row([1000000.5f32], mut o1)?
+        assert std.f32.abs(o0[0u64] - 0.0f32) < 1.0e-6f32
+        assert std.f32.abs(o1[0u64] - 1.0f32) < 1.0e-6f32
+        let g0 = Vec.filled<f32>(enc_g.total_bins, 0.0f32)
+        let g1 = Vec.filled<f32>(enc_g.total_bins, 0.0f32)
+        enc_g.encode_row([1000000.0f32], mut g0)?
+        enc_g.encode_row([1000000.5f32], mut g1)?
+        assert std.f32.abs(g0[0u64] - 0.0f32) < 1.0e-6f32
+        assert std.f32.abs(g1[0u64] - 1.0f32) < 1.0e-6f32
+
+        let q3: [f32; 3] = [0.0f32; 3]
+        let d3: [f32; 3] = [0.0f32; 3]
+        let bad_raw = try {
+            let _ = quantile_head3_loss_backward([0.0f32, 0.0f32], [0.0f32], [], 1u64, QuantileConfig.default_20_50_80(), mut q3, mut d3)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { expected, actual } => expected == 3u64 && actual == 2u64,
+            marrow_core.Error.InvalidShape { .. } => false,
+            marrow_core.Error.ShapeMismatch { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.IndexOutOfBounds { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert bad_raw
+
+        let bad_qhi = try {
+            let _ = CqrCalibrator.fit([0.0f32, 0.0f32], [1.0f32], [0.5f32, 0.5f32], 0.2f32)?
+            false
+        } catch {
+            marrow_core.Error.ShapeMismatch { expected, got } => expected == 2u64 && got == 1u64,
+            marrow_core.Error.InvalidShape { .. } => false,
+            marrow_core.Error.BufferTooSmall { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.IndexOutOfBounds { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert bad_qhi
+
+        let bad_qhi_s = try {
+            let _ = CqrCalibrator.fit_scaled([0.0f32, 0.0f32], [1.0f32], [0.5f32, 0.5f32], 0.2f32, 0.05f32)?
+            false
+        } catch {
+            marrow_core.Error.ShapeMismatch { expected, got } => expected == 2u64 && got == 1u64,
+            marrow_core.Error.InvalidShape { .. } => false,
+            marrow_core.Error.BufferTooSmall { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.IndexOutOfBounds { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert bad_qhi_s
+
+        let rng = std.rand.seeded(19u64)
+        let tl = TabMLinear.new(4u64, 2u64, 2u64, mut rng)
+        let x8: [f32; 8] = [0.0f32; 8]
+        let xs: [f32; 8] = [0.0f32; 8]
+        let yl4: [f32; 4] = [0.0f32; 4]
+        let y_short: [f32; 3] = [0.0f32; 3]
+        let out4: [f32; 4] = [0.0f32; 4]
+        let bad_x = try {
+            tl.forward([1.0f32, 2.0f32, 3.0f32], 1u64, mut xs, mut yl4, mut out4)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { expected, actual } => expected == 8u64 && actual == 3u64,
+            marrow_core.Error.InvalidShape { .. } => false,
+            marrow_core.Error.ShapeMismatch { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.IndexOutOfBounds { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert bad_x
+
+        let bad_y = try {
+            tl.forward(x8, 1u64, mut xs, mut y_short, mut out4)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { expected, actual } => expected == 4u64 && actual == 3u64,
+            marrow_core.Error.InvalidShape { .. } => false,
+            marrow_core.Error.ShapeMismatch { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.IndexOutOfBounds { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert bad_y
+    }
+}
