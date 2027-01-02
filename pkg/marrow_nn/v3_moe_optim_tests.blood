@@ -1,0 +1,103 @@
+/// Unit tests for Marrow v0.0.3 Sparse MoE Execution, APOLLO-Mini & SCALE Optimizers,
+/// and O(1) Layer-Wise In-Place Backpropagation.
+namespace marrow_nn
+
+test "sparse moe skips inactive experts, matches parallel output, and allocates zero bytes per token" {
+    let cfg = MoeConfig {
+        d_model: 64u64,
+        d_ff_expert: 128u64,
+        n_routed_experts: 8u64,
+        top_k: 2u64,
+        n_shared_experts: 1u64,
+        d_ff_shared: 128u64,
+        use_sigmoid_router: true,
+    }
+    // Hybrid precision: F16 always-active shared expert + MXFP4 sparse routed experts!
+    let moe = MoeLayer.random(cfg, .F16, .Mxfp4, 2027u64)?
+    let sc = MoeScratch.new(cfg)
+    let rng = std.rand.seeded(2028u64)
+    let x = marrow_core.Tensor.randn(marrow_core.Shape.d1(cfg.d_model), 0.0f32, 0.6f32, mut rng)
+
+    let out_seq = Vec.filled<f32>(cfg.d_model, 0.0f32)
+    let out_par = Vec.filled<f32>(cfg.d_model, 0.0f32)
+
+    let st_seq = moe.forward_token(x.data, mut sc, mut out_seq)?
+    assert st_seq.experts_evaluated == 3u64 // 1 shared + 2 top-k routed
+    assert st_seq.experts_skipped == 6u64   // 6 of 8 routed experts untouched!
+    // Read strictly less than half of total layer weights!
+    assert st_seq.bytes_read * 2u64 < st_seq.total_weight_bytes
+
+    // Multi-core parity
+    let st_par = provide { std.tasks.PoolTasks } {
+        moe.par_forward_token(x.data, mut sc, mut out_par)?
+    }
+    assert st_par == st_seq
+    for i in 0u64..cfg.d_model {
+        assert std.f32.abs(out_seq[i] - out_par[i]) < 1.0e-5f32
+    }
+
+    // Zero heap allocations on steady-state sparse MoE token decode!
+    let a0 = std.perf.heap_allocs()
+    let _ = moe.forward_token(x.data, mut sc, mut out_seq)?
+    let a1 = std.perf.heap_allocs()
+    assert a1 == a0
+}
+
+test "apollo-mini and scale converge on marrowgpt with >90% less optimizer ram than adamw and o(1) inplace grad" {
+    provide { marrow_core.Pure } {
+        let cfg = GptConfig {
+            vocab_size: 16u64,
+            max_seq: 16u64,
+            n_layers: 4u64,
+            n_heads: 2u64,
+            d_model: 32u64,
+            d_ff: 64u64,
+        }
+        let tokens: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 0u32, 1u32, 2u32, 3u32]
+        let targets: Vec<u32> = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 0u32, 1u32, 2u32, 3u32, 4u32]
+
+        // 1. Baseline AdamW optimizer state bytes
+        let m_adam = MarrowGPT.new(cfg, 42u64)
+        let _ = m_adam.train_step(tokens, targets, OptimConfig.adamw(0.02f32, 0.01f32), 0.02f32, 1u64)?
+        let adam_opt_bytes = m_adam.optim_state_bytes()
+        let full_grad_bytes = m_adam.grad_bytes()
+
+        // 2. APOLLO-Mini (rank-1 random projection): >90% less optimizer state RAM AND converges cleanly!
+        let m_apollo = MarrowGPT.new(cfg, 42u64)
+        let opt_apollo = OptimConfig.apollo_mini(0.02f32, 0.01f32)
+        let (loss_a0, peak_g_apollo) = m_apollo.train_step_inplace(tokens, targets, opt_apollo, 0.02f32, 1u64)?
+        let loss_a_last = loss_a0
+        for s in 2u64..25u64 {
+            let (l, _) = m_apollo.train_step_inplace(tokens, targets, opt_apollo, 0.02f32, s)?
+            loss_a_last = l
+        }
+        let apollo_opt_bytes = m_apollo.optim_state_bytes()
+        assert loss_a_last < loss_a0 * 0.7f32
+        // APOLLO-Mini uses >90% less optimizer state RAM than AdamW!
+        assert apollo_opt_bytes * 10u64 < adam_opt_bytes
+        // Layer-wise in-place backward cuts peak gradient memory by >3x on a 4-layer model (O(1) vs O(L))!
+        assert peak_g_apollo * 3u64 < full_grad_bytes
+        // After step completes, all gradient buffers are released (0 live grad bytes)!
+        assert m_apollo.grad_bytes() == 0u64
+
+        // 3. SCALE (ICML '26): 0 bytes optimizer state on ALL hidden Transformer blocks + converges cleanly!
+        let m_scale = MarrowGPT.new(cfg, 42u64)
+        let opt_scale = OptimConfig.scale(0.02f32, 0.01f32)
+        let (loss_s0, peak_g_scale) = m_scale.train_step_inplace(tokens, targets, opt_scale, 0.02f32, 1u64)?
+        let loss_s_last = loss_s0
+        for s in 2u64..25u64 {
+            let (l, _) = m_scale.train_step_inplace(tokens, targets, opt_scale, 0.02f32, s)?
+            loss_s_last = l
+        }
+        assert loss_s_last < loss_s0 * 0.7f32
+        // ALL 4 hidden Transformer blocks allocate literally 0 bytes of optimizer state!
+        for l in 0u64..m_scale.blocks.len() {
+            assert m_scale.blocks[l].optim_state_bytes() == 0u64
+        }
+        // Only LM head holds 1st-order momentum -> >90% less optimizer RAM than AdamW!
+        let scale_opt_bytes = m_scale.optim_state_bytes()
+        assert scale_opt_bytes * 10u64 < adam_opt_bytes
+        assert peak_g_scale * 3u64 < full_grad_bytes
+        assert m_scale.grad_bytes() == 0u64
+    }
+}

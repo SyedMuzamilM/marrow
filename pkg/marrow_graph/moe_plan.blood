@@ -1,0 +1,336 @@
+/// MoE-Aware Heterogeneous Static Planner & Data-Driven Model Architecture Descriptors (`caps: []`).
+///
+/// Extends Marrow's static liveness memory planner into Mixture-of-Experts (MoE) heterogeneous
+/// CPU-GPU co-compute (`KTransformers` / `KT-FT` pattern):
+/// - **Always-active tensors** (embeddings, RMSNorm, Attention/MLA, routers, shared experts) are
+///   pinned in GPU VRAM / Unified Memory (`DeviceTier.GpuPinned`).
+/// - **Sparse routed experts** are placed in GPU VRAM up to budget, with remaining cold experts
+///   pinned in Host RAM (`DeviceTier.HostPinnedRam`) for concurrent CPU SIMD/AMX execution, or
+///   streamed via async DMA (`DeviceTier.AsyncStreamed`) when exceeding Host RAM.
+/// - **Data-Driven `ModelSpec`** defines frontier architectures (Llama, Qwen3-MoE, DeepSeek-V4-Flash
+///   MLA+MoE, BitNet-b1.58) as compact metadata structs rather than bloating binary size with
+///   per-model code!
+namespace marrow_graph
+
+/// Target memory tier assigned by the heterogeneous static planner.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum DeviceTier {
+    /// Pinned in GPU VRAM or Apple Silicon Unified Memory (always-active layers).
+    GpuPinned,
+    /// Pinned in Host DRAM for concurrent CPU SIMD/AMX execution (sparse routed experts).
+    HostPinnedRam,
+    /// Cold experts streamed asynchronously from NVMe/mmap when exceeding Host DRAM.
+    AsyncStreamed,
+}
+
+/// Architecture family encoded in a compact data-driven `ModelSpec`.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum ModelArchKind {
+    DenseGqa,
+    GqaMoe,
+    MlaMoe,
+    BitNetTernary,
+}
+
+/// Compact data-driven architecture descriptor for frontier open-weight models.
+@derive(std.Eq, std.Hash, std.Show)
+pub struct ModelSpec {
+    pub name: str
+    pub arch: ModelArchKind
+    pub vocab_size: u64
+    pub n_layers: u64
+    pub d_model: u64
+    pub n_heads: u64
+    pub n_kv_heads: u64
+    pub head_dim: u64
+    /// Non-zero for MLA models (DeepSeek/Kimi/GLM): compressed latent rank `d_c`.
+    pub kv_lora_rank: u64
+    /// Non-zero for MLA models: decoupled RoPE head dim `d_R`.
+    pub qk_rope_head_dim: u64
+    /// Dense FFN width (or per-expert FFN width when `n_routed_experts > 0`).
+    pub d_ff: u64
+    pub n_routed_experts: u64
+    pub top_k_experts: u64
+    pub n_shared_experts: u64
+    pub d_ff_shared: u64
+    pub tie_embeddings: bool
+}
+
+/// DeepSeek-V4-Flash / V3-style MLA + Fine-Grained MoE preset (~236B total / ~21B active params).
+pub fn ModelSpec.deepseek_moe_mla() -> ModelSpec {
+    ModelSpec {
+        name: "DeepSeek-MLA-MoE-236B-A21B",
+        arch: .MlaMoe,
+        vocab_size: 102400u64,
+        n_layers: 60u64,
+        d_model: 5120u64,
+        n_heads: 128u64,
+        n_kv_heads: 128u64,
+        head_dim: 128u64,
+        kv_lora_rank: 512u64,
+        qk_rope_head_dim: 64u64,
+        d_ff: 1536u64,
+        n_routed_experts: 160u64,
+        top_k_experts: 6u64,
+        n_shared_experts: 2u64,
+        d_ff_shared: 1536u64,
+        tie_embeddings: false,
+    }
+}
+
+/// Qwen3-30B-A3B style GQA + Sparse MoE preset (~30B total / ~3B active params).
+pub fn ModelSpec.qwen3_moe_30b_a3b() -> ModelSpec {
+    ModelSpec {
+        name: "Qwen3-30B-A3B-MoE",
+        arch: .GqaMoe,
+        vocab_size: 151936u64,
+        n_layers: 48u64,
+        d_model: 2048u64,
+        n_heads: 32u64,
+        n_kv_heads: 4u64,
+        head_dim: 128u64,
+        kv_lora_rank: 0u64,
+        qk_rope_head_dim: 0u64,
+        d_ff: 768u64,
+        n_routed_experts: 128u64,
+        top_k_experts: 8u64,
+        n_shared_experts: 0u64,
+        d_ff_shared: 0u64,
+        tie_embeddings: false,
+    }
+}
+
+/// Llama-3 8B dense GQA baseline preset.
+pub fn ModelSpec.llama3_8b() -> ModelSpec {
+    ModelSpec {
+        name: "Llama-3-8B-GQA",
+        arch: .DenseGqa,
+        vocab_size: 128256u64,
+        n_layers: 32u64,
+        d_model: 4096u64,
+        n_heads: 32u64,
+        n_kv_heads: 8u64,
+        head_dim: 128u64,
+        kv_lora_rank: 0u64,
+        qk_rope_head_dim: 0u64,
+        d_ff: 14336u64,
+        n_routed_experts: 0u64,
+        top_k_experts: 0u64,
+        n_shared_experts: 0u64,
+        d_ff_shared: 0u64,
+        tie_embeddings: false,
+    }
+}
+
+/// BitNet b1.58 2B-4T ternary architecture preset.
+pub fn ModelSpec.bitnet_2b_4t() -> ModelSpec {
+    ModelSpec {
+        name: "BitNet-b1.58-2B",
+        arch: .BitNetTernary,
+        vocab_size: 128256u64,
+        n_layers: 30u64,
+        d_model: 2560u64,
+        n_heads: 20u64,
+        n_kv_heads: 5u64,
+        head_dim: 128u64,
+        kv_lora_rank: 0u64,
+        qk_rope_head_dim: 0u64,
+        d_ff: 6912u64,
+        n_routed_experts: 0u64,
+        top_k_experts: 0u64,
+        n_shared_experts: 0u64,
+        d_ff_shared: 0u64,
+        tie_embeddings: true,
+    }
+}
+
+/// Per-layer heterogeneous placement decision produced by the static MoE planner.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct LayerPlacement {
+    pub layer_idx: u64
+    pub attention_tier: DeviceTier
+    pub shared_ffn_tier: DeviceTier
+    pub routed_experts_on_gpu: u64
+    pub routed_experts_on_host: u64
+    pub routed_experts_streamed: u64
+    /// True when CPU SIMD/AMX executes cold routed experts concurrently with GPU attention/shared FFN.
+    pub cpu_gpu_overlap: bool
+}
+
+/// Complete heterogeneous memory & execution plan for dense or MoE models.
+pub struct HeterogeneousPlan {
+    pub total_params: u64
+    pub active_params: u64
+    pub active_param_pct: f32
+    pub always_active_weight_bytes: u64
+    pub routed_expert_weight_bytes: u64
+    pub gpu_weight_bytes: u64
+    pub host_expert_bytes: u64
+    pub streamed_expert_bytes: u64
+    pub kv_cache_bytes: u64
+    pub activation_arena_bytes: u64
+    /// Effective DRAM/VRAM bytes read per generated decode token (including KV read).
+    pub bytes_read_per_token: u64
+    pub placements: Vec<LayerPlacement>
+}
+
+priv fn params_to_bytes(params: u64, bits_per_weight: f32) -> u64 {
+    let b = (params.to_f64() * bits_per_weight.to_f64()) / 8.0
+    std.f64.ceil(b).to_u64()
+}
+
+/// Compile a heterogeneous static placement + activation arena plan for `spec` given hardware
+/// VRAM (`gpu_vram_bytes`) and Host RAM (`host_ram_bytes`) budgets.
+///
+/// Mirrors `KTransformers`/`KT-FT` placement:
+/// 1. Reserves GPU VRAM for KV cache, activation arena, and all always-active weights
+///    (embeddings, RMSNorm, Attention/MLA, routers, and shared experts).
+/// 2. Packs as many routed experts as fit into remaining GPU VRAM, places the rest in Host RAM
+///    for concurrent CPU SIMD/AMX co-compute, and flags overflow experts as async-streamed.
+pub fn plan_moe_heterogeneous(
+    spec: ModelSpec,
+    weight_bits: f32,
+    kv_bits: f32,
+    gpu_vram_bytes: u64,
+    host_ram_bytes: u64,
+    batch: u64,
+    seq_len: u64,
+) -> HeterogeneousPlan {
+    let d = spec.d_model
+    let q_dim = spec.n_heads * spec.head_dim
+    let kv_dim = spec.n_kv_heads * spec.head_dim
+
+    // Embeddings + LM head (always active)
+    let emb_params = spec.vocab_size * d
+    let head_params = if spec.tie_embeddings { 0u64 } else { spec.vocab_size * d }
+
+    // Per-layer Attention / MLA parameters
+    let attn_per_layer: u64 = if spec.kv_lora_rank > 0u64 {
+        // MLA: W_Q + W_DKV/KR + W_UK + W_UV + W_O
+        let dc = spec.kv_lora_rank
+        let dr = spec.qk_rope_head_dim
+        let q_p = q_dim * d
+        let kv_down = (dc + dr) * d
+        let kv_up = 2u64 * q_dim * dc
+        let o_p = d * q_dim
+        q_p + kv_down + kv_up + o_p + d * 2u64
+    } else {
+        // Standard GQA: Wq, Wk, Wv, Wo + 2 RMSNorms
+        q_dim * d + 2u64 * kv_dim * d + d * q_dim + d * 2u64
+    }
+
+    // Per-layer FFN / MoE parameters
+    let is_moe = spec.n_routed_experts > 0u64
+    let router_per_layer = if is_moe { spec.n_routed_experts * d } else { 0u64 }
+    let shared_per_layer = if is_moe {
+        spec.n_shared_experts * 3u64 * d * spec.d_ff_shared
+    } else {
+        3u64 * d * spec.d_ff
+    }
+    let one_expert_params = if is_moe { 3u64 * d * spec.d_ff } else { 0u64 }
+    let all_experts_per_layer = one_expert_params * spec.n_routed_experts
+    let active_experts_per_layer = one_expert_params * spec.top_k_experts
+
+    let always_active_params = emb_params + head_params + d + spec.n_layers * (attn_per_layer + router_per_layer + shared_per_layer)
+    let routed_total_params = spec.n_layers * all_experts_per_layer
+    let total_params = always_active_params + routed_total_params
+    let active_params = always_active_params + spec.n_layers * active_experts_per_layer
+    let active_pct = if total_params > 0u64 {
+        (active_params.to_f64() * 100.0 / total_params.to_f64()).to_f32()
+    } else {
+        100.0f32
+    }
+
+    let always_active_bytes = params_to_bytes(always_active_params, weight_bits)
+    let routed_total_bytes = params_to_bytes(routed_total_params, weight_bits)
+    let one_expert_bytes = params_to_bytes(one_expert_params, weight_bits)
+
+    // KV cache bytes for `batch * seq_len` across all layers (MLA compresses dramatically!)
+    let kv_elems_per_tok_layer: u64 = if spec.kv_lora_rank > 0u64 {
+        spec.kv_lora_rank + spec.qk_rope_head_dim
+    } else {
+        2u64 * kv_dim
+    }
+    let kv_cache_bytes = params_to_bytes(batch * seq_len * spec.n_layers * kv_elems_per_tok_layer, kv_bits)
+
+    // Compile a representative single-layer graph via Marrow's static liveness planner for exact activation arena size!
+    let eff_ff = if is_moe {
+        let a = spec.top_k_experts * spec.d_ff + spec.n_shared_experts * spec.d_ff_shared
+        if a > 0u64 { a } else { spec.d_ff }
+    } else {
+        spec.d_ff
+    }
+    let g = build_transformer_graph(1u64, batch, 1u64, d, spec.n_heads, eff_ff, spec.vocab_size)
+    let plan = compile_and_plan(mut g, false)
+    let act_arena_bytes = plan.report.arena_inference_bytes
+
+    // Heterogeneous placement across GPU VRAM -> Host RAM -> Async Streamed
+    let reserved_gpu = kv_cache_bytes + act_arena_bytes
+    let gpu_avail_for_weights = if gpu_vram_bytes > reserved_gpu { gpu_vram_bytes - reserved_gpu } else { 0u64 }
+
+    let always_on_gpu = always_active_bytes <= gpu_avail_for_weights
+    let gpu_used: u64 = if always_on_gpu { always_active_bytes } else { gpu_avail_for_weights }
+    let gpu_left: u64 = if always_on_gpu { gpu_avail_for_weights - always_active_bytes } else { 0u64 }
+    let host_left: u64 = host_ram_bytes
+
+    let total_gpu_w = gpu_used
+    let total_host_e: u64 = 0u64
+    let total_stream_e: u64 = 0u64
+    let placements: Vec<LayerPlacement> = Vec.with_capacity<LayerPlacement>(spec.n_layers)
+
+    let experts_per_layer_gpu_cap = if is_moe && one_expert_bytes > 0u64 && spec.n_layers > 0u64 {
+        (gpu_left / spec.n_layers) / one_expert_bytes
+    } else {
+        0u64
+    }
+
+    for l in 0u64..spec.n_layers {
+        let n_gpu_e = if is_moe {
+            if experts_per_layer_gpu_cap < spec.n_routed_experts { experts_per_layer_gpu_cap } else { spec.n_routed_experts }
+        } else {
+            0u64
+        }
+        let rem_after_gpu = if is_moe { spec.n_routed_experts - n_gpu_e } else { 0u64 }
+        let max_host_e = if one_expert_bytes > 0u64 { host_left / one_expert_bytes } else { 0u64 }
+        let n_host_e = if rem_after_gpu < max_host_e { rem_after_gpu } else { max_host_e }
+        let n_stream_e = rem_after_gpu - n_host_e
+
+        let gpu_e_bytes = n_gpu_e * one_expert_bytes
+        let host_e_bytes = n_host_e * one_expert_bytes
+        let stream_e_bytes = n_stream_e * one_expert_bytes
+        total_gpu_w += gpu_e_bytes
+        total_host_e += host_e_bytes
+        total_stream_e += stream_e_bytes
+        if host_e_bytes <= host_left { host_left -= host_e_bytes } else { host_left = 0u64 }
+
+        let attn_tier: DeviceTier = if always_on_gpu { .GpuPinned } else { .HostPinnedRam }
+        placements.push(LayerPlacement {
+            layer_idx: l,
+            attention_tier: attn_tier,
+            shared_ffn_tier: attn_tier,
+            routed_experts_on_gpu: n_gpu_e,
+            routed_experts_on_host: n_host_e,
+            routed_experts_streamed: n_stream_e,
+            cpu_gpu_overlap: always_on_gpu && n_host_e > 0u64,
+        })
+    }
+
+    // Bytes read per single decode token = active layer weights (excluding large emb table except 1 row!) + KV cache scan
+    let active_no_emb_params = active_params - emb_params
+    let bytes_per_tok = params_to_bytes(active_no_emb_params, weight_bits) + kv_cache_bytes
+
+    HeterogeneousPlan {
+        total_params: total_params,
+        active_params: active_params,
+        active_param_pct: active_pct,
+        always_active_weight_bytes: always_active_bytes,
+        routed_expert_weight_bytes: routed_total_bytes,
+        gpu_weight_bytes: total_gpu_w,
+        host_expert_bytes: total_host_e,
+        streamed_expert_bytes: total_stream_e,
+        kv_cache_bytes: kv_cache_bytes,
+        activation_arena_bytes: act_arena_bytes,
+        bytes_read_per_token: bytes_per_tok,
+        placements: move placements,
+    }
+}

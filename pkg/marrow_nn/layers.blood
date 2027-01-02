@@ -84,10 +84,32 @@ pub fn Linear.zero_grad(mut l: Linear) {
     if l.has_bias { l.b.zero_grad() }
 }
 
+pub fn Linear.ensure_grad(mut l: Linear) {
+    l.w.ensure_grad()
+    if l.has_bias { l.b.ensure_grad() }
+}
+
+pub fn Linear.release_grad(mut l: Linear) {
+    l.w.release_grad()
+    if l.has_bias { l.b.release_grad() }
+}
+
+pub fn Linear.grad_bytes(l: Linear) -> u64 {
+    l.w.grad_bytes() + l.b.grad_bytes()
+}
+
 pub fn Linear.step(mut l: Linear, cfg: OptimConfig, lr: f32, step_num: u64) needs { marrow_core.Compute } fails { marrow_core.Error } {
     step_param(mut l.w, cfg, lr, step_num, true)?
     if l.has_bias {
         step_param(mut l.b, cfg, lr, step_num, false)?
+    }
+}
+
+/// Output-layer optimizer step (enables last-layer momentum for `OptimKind.Scale` while keeping hidden layers at 0 state bytes!).
+pub fn Linear.step_as_output(mut l: Linear, cfg: OptimConfig, lr: f32, step_num: u64) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    step_param_ex(mut l.w, cfg, lr, step_num, true, .OutputHead)?
+    if l.has_bias {
+        step_param_ex(mut l.b, cfg, lr, step_num, false, .OutputHead)?
     }
 }
 

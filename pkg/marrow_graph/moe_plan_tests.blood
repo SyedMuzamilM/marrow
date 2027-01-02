@@ -1,0 +1,37 @@
+/// Unit tests for MoE-Aware Heterogeneous Static Planner & Data-Driven ModelSpec presets.
+namespace marrow_graph
+
+test "heterogeneous moe planner splits always-active gpu tensors from host-ram routed experts" {
+    // DeepSeek-V4/V3-style MLA + MoE (~236B total / ~21B active) at MXFP4 (4.25 bpw) + F16 MLA KV
+    // on a single 24 GiB GPU + 128 GiB Host RAM workstation (KTransformers co-compute pattern!)
+    let spec = ModelSpec.deepseek_moe_mla()
+    let gpu_vram: u64 = 24u64 * 1024u64 * 1024u64 * 1024u64
+    let host_ram: u64 = 128u64 * 1024u64 * 1024u64 * 1024u64
+    let plan = plan_moe_heterogeneous(spec, 4.25f32, 16.0f32, gpu_vram, host_ram, 1u64, 4096u64)
+
+    // Active params are < 15% of total params!
+    assert plan.active_params < plan.total_params / 5u64
+    assert plan.active_param_pct > 5.0f32 && plan.active_param_pct < 15.0f32
+    // Always-active weights (attention/MLA + embeddings + shared experts) fit in 24 GiB VRAM!
+    assert plan.always_active_weight_bytes < gpu_vram
+    assert plan.gpu_weight_bytes + plan.kv_cache_bytes + plan.activation_arena_bytes <= gpu_vram
+    // Routed experts spill cleanly to Host RAM with CPU-GPU co-compute overlap enabled!
+    assert plan.host_expert_bytes > 0u64
+    assert plan.streamed_expert_bytes == 0u64
+    assert plan.placements.len() == spec.n_layers
+    assert plan.placements[0u64].attention_tier == .GpuPinned
+    assert plan.placements[0u64].cpu_gpu_overlap
+    // MLA KV cache for 4096 tokens across 60 layers is tiny (< 300 MiB vs > 9 GiB for MHA!)
+    assert plan.kv_cache_bytes < 300u64 * 1024u64 * 1024u64
+
+    // Qwen3-30B-A3B MoE in MXFP4 fits completely in 16 GiB unified RAM with ~10% active params
+    let q_spec = ModelSpec.qwen3_moe_30b_a3b()
+    let q_plan = plan_moe_heterogeneous(q_spec, 4.25f32, 4.0f32, 16u64 * 1024u64 * 1024u64 * 1024u64, 32u64 * 1024u64 * 1024u64 * 1024u64, 1u64, 4096u64)
+    assert q_plan.active_param_pct < 15.0f32
+    assert q_plan.bytes_read_per_token < q_plan.routed_expert_weight_bytes / 4u64
+
+    // BitNet b1.58 2B fits in < 1 GiB VRAM!
+    let b_spec = ModelSpec.bitnet_2b_4t()
+    let b_plan = plan_moe_heterogeneous(b_spec, 1.60f32, 8.0f32, 4u64 * 1024u64 * 1024u64 * 1024u64, 16u64 * 1024u64 * 1024u64 * 1024u64, 1u64, 2048u64)
+    assert b_plan.always_active_weight_bytes < 1024u64 * 1024u64 * 1024u64
+}
