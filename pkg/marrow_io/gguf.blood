@@ -1,0 +1,962 @@
+/// Standards-compliant GGUF v2 / v3 reader (via zero-copy `mmap_ro_os`) and writer
+/// for Marrow's KV-cache LLM inference engine (`marrow_nn.LlmModel` + `BpeTokenizer`).
+///
+/// Supports:
+/// - GGUF v2 and v3 headers, arbitrary metadata KV types (scalars, strings, nested arrays)
+/// - Architecture-agnostic metadata extraction (`llama`, `mistral`, `qwen2`, `gemma`, `phi3`, ...)
+/// - Native mixed-precision tensor loading without re-quantization loss:
+///   `F32` (0), `F16` (1), `Q4_0` (2, converting GGUF split-half nibbles to Marrow interleaved layout),
+///   and `Q8_0` (8)
+/// - Tied embeddings (when `output.weight` is absent) and optional QKV biases (`attn_{q,k,v}.bias`)
+/// - Full GGUF v3 binary serialization (`encode_gguf_llm` / `save_gguf_llm`) compatible with llama.cpp
+namespace marrow_io
+
+pub const GGUF_MAGIC: [u8; 4] = [71u8, 71u8, 85u8, 70u8] // "GGUF"
+pub const GGUF_DEFAULT_ALIGNMENT: u64 = 32u64
+
+// GGUF metadata value types
+pub const GGUF_TYPE_UINT8: u32 = 0u32
+pub const GGUF_TYPE_INT8: u32 = 1u32
+pub const GGUF_TYPE_UINT16: u32 = 2u32
+pub const GGUF_TYPE_INT16: u32 = 3u32
+pub const GGUF_TYPE_UINT32: u32 = 4u32
+pub const GGUF_TYPE_INT32: u32 = 5u32
+pub const GGUF_TYPE_FLOAT32: u32 = 6u32
+pub const GGUF_TYPE_BOOL: u32 = 7u32
+pub const GGUF_TYPE_STRING: u32 = 8u32
+pub const GGUF_TYPE_ARRAY: u32 = 9u32
+pub const GGUF_TYPE_UINT64: u32 = 10u32
+pub const GGUF_TYPE_INT64: u32 = 11u32
+pub const GGUF_TYPE_FLOAT64: u32 = 12u32
+
+// GGML tensor data types
+pub const GGML_TYPE_F32: u32 = 0u32
+pub const GGML_TYPE_F16: u32 = 1u32
+pub const GGML_TYPE_Q4_0: u32 = 2u32
+pub const GGML_TYPE_Q8_0: u32 = 8u32
+
+@derive(std.Eq, std.Hash, std.Show)
+pub enum GgufError {
+    BadMagic,
+    UnsupportedVersion { version: u32 },
+    Truncated,
+    MalformedUtf8,
+    MissingMetadata { key: str },
+    MissingTensor { name: str },
+    UnsupportedTensorType { name: str, ggml_type: u32 },
+    ShapeMismatch { name: str, expected_rows: u64, expected_cols: u64 },
+    FsError { detail: str },
+}
+
+pub struct GgufTensorInfo {
+    pub name: str
+    pub dims: Vec<u64>
+    pub ggml_type: u32
+    pub offset: u64
+}
+
+pub struct GgufMetadata {
+    pub arch: str
+    pub alignment: u64
+    pub u64_kv: std.Map<str, u64>
+    pub f64_kv: std.Map<str, f64>
+    pub bool_kv: std.Map<str, bool>
+    pub str_kv: std.Map<str, str>
+    pub tokens: Vec<str>
+    pub scores: Vec<f32>
+    pub merges: Vec<str>
+}
+
+pub struct GgufHeader {
+    pub version: u32
+    pub meta: GgufMetadata
+    pub tensors: std.Map<str, GgufTensorInfo>
+    pub data_offset: u64
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian binary readers with strict bounds checks
+// ---------------------------------------------------------------------------
+
+priv fn g_read_u8(data: [u8], mut off: u64) -> u8 fails { GgufError } {
+    if off >= data.len() { fail GgufError.Truncated }
+    let v = data[off]
+    off += 1u64
+    v
+}
+
+priv fn g_read_u16_le(data: [u8], mut off: u64) -> u16 fails { GgufError } {
+    if off + 2u64 > data.len() { fail GgufError.Truncated }
+    let v: u16 = data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16)
+    off += 2u64
+    v
+}
+
+priv fn g_read_u32_le(data: [u8], mut off: u64) -> u32 fails { GgufError } {
+    if off + 4u64 > data.len() { fail GgufError.Truncated }
+    let v: u32 = data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+    off += 4u64
+    v
+}
+
+priv fn g_read_u64_le(data: [u8], mut off: u64) -> u64 fails { GgufError } {
+    if off + 8u64 > data.len() { fail GgufError.Truncated }
+    let v: u64 = data[off].to_u64()
+        | (data[off + 1u64].to_u64() << 8u64)
+        | (data[off + 2u64].to_u64() << 16u64)
+        | (data[off + 3u64].to_u64() << 24u64)
+        | (data[off + 4u64].to_u64() << 32u64)
+        | (data[off + 5u64].to_u64() << 40u64)
+        | (data[off + 6u64].to_u64() << 48u64)
+        | (data[off + 7u64].to_u64() << 56u64)
+    off += 8u64
+    v
+}
+
+priv fn g_read_f32_le(data: [u8], mut off: u64) -> f32 fails { GgufError } {
+    let bits = g_read_u32_le(data, mut off)?
+    std.f32.from_bits(bits)
+}
+
+priv fn g_read_f64_le(data: [u8], mut off: u64) -> f64 fails { GgufError } {
+    let bits = g_read_u64_le(data, mut off)?
+    std.f64.from_bits(bits)
+}
+
+priv fn g_read_str(data: [u8], mut off: u64) -> str fails { GgufError } {
+    let len = g_read_u64_le(data, mut off)?
+    if len > data.len() - off { fail GgufError.Truncated }
+    let b = std.bytes.Bytes.with_capacity(len)
+    b.push_bytes(data[off..(off + len)])
+    off += len
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn g_skip_value(data: [u8], mut off: u64, vtype: u32) fails { GgufError } {
+    if vtype == GGUF_TYPE_UINT8 || vtype == GGUF_TYPE_INT8 || vtype == GGUF_TYPE_BOOL {
+        let _ = g_read_u8(data, mut off)?
+    } else if vtype == GGUF_TYPE_UINT16 || vtype == GGUF_TYPE_INT16 {
+        let _ = g_read_u16_le(data, mut off)?
+    } else if vtype == GGUF_TYPE_UINT32 || vtype == GGUF_TYPE_INT32 || vtype == GGUF_TYPE_FLOAT32 {
+        let _ = g_read_u32_le(data, mut off)?
+    } else if vtype == GGUF_TYPE_UINT64 || vtype == GGUF_TYPE_INT64 || vtype == GGUF_TYPE_FLOAT64 {
+        let _ = g_read_u64_le(data, mut off)?
+    } else if vtype == GGUF_TYPE_STRING {
+        let len = g_read_u64_le(data, mut off)?
+        if len > data.len() - off { fail GgufError.Truncated }
+        off += len
+    } else if vtype == GGUF_TYPE_ARRAY {
+        let elem_type = g_read_u32_le(data, mut off)?
+        let count = g_read_u64_le(data, mut off)?
+        for _i in 0u64..count {
+            g_skip_value(data, mut off, elem_type)?
+        }
+    } else {
+        fail GgufError.Truncated
+    }
+}
+
+priv fn align_up(x: u64, align: u64) -> u64 {
+    let a = if align == 0u64 { GGUF_DEFAULT_ALIGNMENT } else { align }
+    ((x + a - 1u64) / a) * a
+}
+
+/// Concatenate two strings into a new owned `str`.
+priv fn str_cat2(a: str, b: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str(a)
+    buf.push_str(b)
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+/// Format `"blk.<idx>.<suffix>"`.
+priv fn blk_name(layer: u64, suffix: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(48u64)
+    buf.push_str("blk.")
+    buf.push_u64(layer)
+    buf.push_str(".")
+    buf.push_str(suffix)
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+/// Parse the GGUF v2/v3 header, metadata KV section, and tensor directory.
+pub fn parse_gguf_header(data: [u8]) -> GgufHeader fails { GgufError } {
+    if data.len() < 24u64 { fail GgufError.Truncated }
+    if data[0u64] != GGUF_MAGIC[0u64] || data[1u64] != GGUF_MAGIC[1u64] ||
+       data[2u64] != GGUF_MAGIC[2u64] || data[3u64] != GGUF_MAGIC[3u64] {
+        fail GgufError.BadMagic
+    }
+    let off = 4u64
+    let version = g_read_u32_le(data, mut off)?
+    if version != 2u32 && version != 3u32 {
+        fail GgufError.UnsupportedVersion { version: version }
+    }
+    let tensor_count = g_read_u64_le(data, mut off)?
+    let kv_count = g_read_u64_le(data, mut off)?
+
+    let u64_kv = std.Map.new<str, u64>()
+    let f64_kv = std.Map.new<str, f64>()
+    let bool_kv = std.Map.new<str, bool>()
+    let str_kv = std.Map.new<str, str>()
+    let tokens: Vec<str> = []
+    let scores: Vec<f32> = []
+    let merges: Vec<str> = []
+
+    for _i in 0u64..kv_count {
+        let key = g_read_str(data, mut off)?
+        let vtype = g_read_u32_le(data, mut off)?
+        if vtype == GGUF_TYPE_UINT8 {
+            let v = g_read_u8(data, mut off)?
+            u64_kv.insert(key, v.to_u64())
+        } else if vtype == GGUF_TYPE_INT8 {
+            let v = g_read_u8(data, mut off)?
+            u64_kv.insert(key, v.to_u64())
+        } else if vtype == GGUF_TYPE_UINT16 {
+            let v = g_read_u16_le(data, mut off)?
+            u64_kv.insert(key, v.to_u64())
+        } else if vtype == GGUF_TYPE_INT16 {
+            let v = g_read_u16_le(data, mut off)?
+            u64_kv.insert(key, v.to_u64())
+        } else if vtype == GGUF_TYPE_UINT32 || vtype == GGUF_TYPE_INT32 {
+            let v = g_read_u32_le(data, mut off)?
+            u64_kv.insert(key, v.to_u64())
+        } else if vtype == GGUF_TYPE_UINT64 || vtype == GGUF_TYPE_INT64 {
+            let v = g_read_u64_le(data, mut off)?
+            u64_kv.insert(key, v)
+        } else if vtype == GGUF_TYPE_FLOAT32 {
+            let v = g_read_f32_le(data, mut off)?
+            f64_kv.insert(key, v.to_f64())
+        } else if vtype == GGUF_TYPE_FLOAT64 {
+            let v = g_read_f64_le(data, mut off)?
+            f64_kv.insert(key, v)
+        } else if vtype == GGUF_TYPE_BOOL {
+            let v = g_read_u8(data, mut off)?
+            bool_kv.insert(key, v != 0u8)
+        } else if vtype == GGUF_TYPE_STRING {
+            let v = g_read_str(data, mut off)?
+            str_kv.insert(key, v)
+        } else if vtype == GGUF_TYPE_ARRAY {
+            let elem_type = g_read_u32_le(data, mut off)?
+            let count = g_read_u64_le(data, mut off)?
+            if key == "tokenizer.ggml.tokens" && elem_type == GGUF_TYPE_STRING {
+                tokens = Vec.with_capacity<str>(count)
+                for _j in 0u64..count {
+                    tokens.push(g_read_str(data, mut off)?)
+                }
+            } else if key == "tokenizer.ggml.scores" && elem_type == GGUF_TYPE_FLOAT32 {
+                scores = Vec.with_capacity<f32>(count)
+                for _j in 0u64..count {
+                    scores.push(g_read_f32_le(data, mut off)?)
+                }
+            } else if key == "tokenizer.ggml.merges" && elem_type == GGUF_TYPE_STRING {
+                merges = Vec.with_capacity<str>(count)
+                for _j in 0u64..count {
+                    merges.push(g_read_str(data, mut off)?)
+                }
+            } else {
+                for _j in 0u64..count {
+                    g_skip_value(data, mut off, elem_type)?
+                }
+            }
+        } else {
+            fail GgufError.Truncated
+        }
+    }
+
+    let arch = match str_kv.lookup_str("general.architecture") {
+        .Some { value } => value,
+        .None => "llama",
+    }
+    let alignment = match u64_kv.lookup_str("general.alignment") {
+        .Some { value } => if value > 0u64 { value } else { GGUF_DEFAULT_ALIGNMENT },
+        .None => GGUF_DEFAULT_ALIGNMENT,
+    }
+
+    let tensors = std.Map.with_capacity<str, GgufTensorInfo>(tensor_count)
+    for _t in 0u64..tensor_count {
+        let name = g_read_str(data, mut off)?
+        let n_dims = g_read_u32_le(data, mut off)?
+        let dims: Vec<u64> = Vec.with_capacity<u64>(n_dims.to_u64())
+        for _d in 0u64..n_dims.to_u64() {
+            dims.push(g_read_u64_le(data, mut off)?)
+        }
+        let ggml_type = g_read_u32_le(data, mut off)?
+        let offset = g_read_u64_le(data, mut off)?
+        tensors.insert(name.clone(), GgufTensorInfo {
+            name: name,
+            dims: move dims,
+            ggml_type: ggml_type,
+            offset: offset,
+        })
+    }
+
+    let data_offset = align_up(off, alignment)
+    if data_offset > data.len() { fail GgufError.Truncated }
+
+    GgufHeader {
+        version: version,
+        meta: GgufMetadata {
+            arch: arch,
+            alignment: alignment,
+            u64_kv: move u64_kv,
+            f64_kv: move f64_kv,
+            bool_kv: move bool_kv,
+            str_kv: move str_kv,
+            tokens: move tokens,
+            scores: move scores,
+            merges: move merges,
+        },
+        tensors: move tensors,
+        data_offset: data_offset,
+    }
+}
+
+priv fn get_u64_req(meta: GgufMetadata, key: str) -> u64 fails { GgufError } {
+    match meta.u64_kv.lookup_str(key) {
+        .Some { value } => value,
+        .None => fail GgufError.MissingMetadata { key: key.clone() },
+    }
+}
+
+priv fn get_u64_or(meta: GgufMetadata, key: str, default_val: u64) -> u64 {
+    match meta.u64_kv.lookup_str(key) {
+        .Some { value } => value,
+        .None => default_val,
+    }
+}
+
+priv fn get_f64_or(meta: GgufMetadata, key: str, default_val: f64) -> f64 {
+    match meta.f64_kv.lookup_str(key) {
+        .Some { value } => value,
+        .None => default_val,
+    }
+}
+
+priv fn get_bool_or(meta: GgufMetadata, key: str, default_val: bool) -> bool {
+    match meta.bool_kv.lookup_str(key) {
+        .Some { value } => value,
+        .None => default_val,
+    }
+}
+
+@overflow(wrap)
+priv fn u8_to_signed_i8(b: u8) -> i8 {
+    b.to_i8()
+}
+
+/// Load a 1D FP32 vector (e.g. RMSNorm gamma or attention bias) from GGUF F32 or F16 tensor data.
+priv fn load_vec_f32(
+    data: [u8],
+    header: GgufHeader,
+    name: str,
+    expected_len: u64,
+) -> Vec<f32> fails { GgufError } {
+    let idx = header.tensors.index_of_str(name) catch {
+        std.NotFound => fail GgufError.MissingTensor { name: name.clone() }
+    }
+    let info = header.tensors.values_view()[idx]
+    let total = 1u64
+    for d in 0u64..info.dims.len() { total *= info.dims[d] }
+    if total != expected_len {
+        fail GgufError.ShapeMismatch { name: name.clone(), expected_rows: 1u64, expected_cols: expected_len }
+    }
+    let base = header.data_offset + info.offset
+    let out: Vec<f32> = Vec.with_capacity<f32>(expected_len)
+    if info.ggml_type == GGML_TYPE_F32 {
+        if base + expected_len * 4u64 > data.len() { fail GgufError.Truncated }
+        let off = base
+        for _i in 0u64..expected_len {
+            out.push(g_read_f32_le(data, mut off)?)
+        }
+        return out
+    }
+    if info.ggml_type == GGML_TYPE_F16 {
+        if base + expected_len * 2u64 > data.len() { fail GgufError.Truncated }
+        let off = base
+        for _i in 0u64..expected_len {
+            let bits = g_read_u16_le(data, mut off)?
+            out.push(marrow_quant.f16_bits_to_f32(bits))
+        }
+        return out
+    }
+    fail GgufError.UnsupportedTensorType { name: name.clone(), ggml_type: info.ggml_type }
+}
+
+/// Load a 2D weight matrix `[expected_rows, expected_cols]` preserving its native GGUF storage type
+/// (`F32`, `F16`, `Q8_0`, or `Q4_0` with split-half -> interleaved nibble conversion).
+priv fn load_weight_matrix(
+    data: [u8],
+    header: GgufHeader,
+    name: str,
+    expected_rows: u64,
+    expected_cols: u64,
+) -> marrow_nn.WeightMatrix fails { GgufError } {
+    let idx = header.tensors.index_of_str(name) catch {
+        std.NotFound => fail GgufError.MissingTensor { name: name.clone() }
+    }
+    let info = header.tensors.values_view()[idx]
+    if info.dims.len() < 2u64 {
+        fail GgufError.ShapeMismatch { name: name.clone(), expected_rows: expected_rows, expected_cols: expected_cols }
+    }
+    // GGUF stores dims innermost-first: dims[0] = cols (in_features), dims[1] = rows (out_features)
+    let cols = info.dims[0u64]
+    let rows = info.dims[1u64]
+    if rows != expected_rows || cols != expected_cols {
+        fail GgufError.ShapeMismatch { name: name.clone(), expected_rows: expected_rows, expected_cols: expected_cols }
+    }
+    let n = rows * cols
+    let base = header.data_offset + info.offset
+    let shape = marrow_core.Shape.d2(rows, cols)
+
+    if info.ggml_type == GGML_TYPE_F32 {
+        let byte_len = n * 4u64
+        if base + byte_len > data.len() { fail GgufError.Truncated }
+        let buf: Vec<f32> = Vec.with_capacity<f32>(n)
+        let off = base
+        for _i in 0u64..n {
+            buf.push(g_read_f32_le(data, mut off)?)
+        }
+        return marrow_nn.WeightMatrix.Fp32 { rows: rows, cols: cols, data: move buf }
+    }
+
+    if info.ggml_type == GGML_TYPE_F16 {
+        let byte_len = n * 2u64
+        if base + byte_len > data.len() { fail GgufError.Truncated }
+        let bits: Vec<u16> = Vec.with_capacity<u16>(n)
+        let off = base
+        for _i in 0u64..n {
+            bits.push(g_read_u16_le(data, mut off)?)
+        }
+        return marrow_nn.WeightMatrix.F16 {
+            rows: rows,
+            cols: cols,
+            tensor: marrow_quant.F16Tensor { shape: shape, bits: move bits },
+        }
+    }
+
+    if info.ggml_type == GGML_TYPE_Q8_0 {
+        if (n % 32u64) != 0u64 {
+            fail GgufError.ShapeMismatch { name: name.clone(), expected_rows: expected_rows, expected_cols: expected_cols }
+        }
+        let n_blocks = n / 32u64
+        let byte_len = n_blocks * 34u64
+        if base + byte_len > data.len() { fail GgufError.Truncated }
+        let scales: Vec<f32> = Vec.with_capacity<f32>(n_blocks)
+        let quants: Vec<i8> = Vec.with_capacity<i8>(n)
+        let off = base
+        for _b in 0u64..n_blocks {
+            let sc_bits = g_read_u16_le(data, mut off)?
+            scales.push(marrow_quant.f16_bits_to_f32(sc_bits))
+            for j in 0u64..32u64 {
+                quants.push(u8_to_signed_i8(data[off + j]))
+            }
+            off += 32u64
+        }
+        return marrow_nn.WeightMatrix.Q8 {
+            rows: rows,
+            cols: cols,
+            tensor: marrow_quant.Q8Tensor { shape: shape, scales: move scales, quants: move quants },
+        }
+    }
+
+    if info.ggml_type == GGML_TYPE_Q4_0 {
+        if (n % 32u64) != 0u64 {
+            fail GgufError.ShapeMismatch { name: name.clone(), expected_rows: expected_rows, expected_cols: expected_cols }
+        }
+        let n_blocks = n / 32u64
+        let byte_len = n_blocks * 18u64
+        if base + byte_len > data.len() { fail GgufError.Truncated }
+        let scales: Vec<f32> = Vec.with_capacity<f32>(n_blocks)
+        let packed: Vec<u8> = Vec.with_capacity<u8>(n_blocks * 16u64)
+        let off = base
+        for _b in 0u64..n_blocks {
+            let sc_bits = g_read_u16_le(data, mut off)?
+            scales.push(marrow_quant.f16_bits_to_f32(sc_bits))
+            // GGUF Q4_0 stores low nibbles = elements 0..15 and high nibbles = elements 16..31.
+            // Marrow Q4Tensor stores interleaved pairs: byte[p] = elem[2p] | (elem[2p+1] << 4).
+            for p in 0u64..8u64 {
+                let e0 = data[off + p * 2u64] & 0x0Fu8
+                let e1 = data[off + p * 2u64 + 1u64] & 0x0Fu8
+                packed.push(e0 | (e1 << 4u8))
+            }
+            for p in 0u64..8u64 {
+                let e0 = (data[off + p * 2u64] >> 4u8) & 0x0Fu8
+                let e1 = (data[off + p * 2u64 + 1u64] >> 4u8) & 0x0Fu8
+                packed.push(e0 | (e1 << 4u8))
+            }
+            off += 16u64
+        }
+        return marrow_nn.WeightMatrix.Q4 {
+            rows: rows,
+            cols: cols,
+            tensor: marrow_quant.Q4Tensor { shape: shape, scales: move scales, packed: move packed },
+        }
+    }
+
+    fail GgufError.UnsupportedTensorType { name: name.clone(), ggml_type: info.ggml_type }
+}
+
+/// Build a `BpeTokenizer` from parsed GGUF metadata.
+priv fn build_tokenizer_from_meta(meta: GgufMetadata) -> marrow_nn.BpeTokenizer {
+    let model_kind = match meta.str_kv.lookup_str("tokenizer.ggml.model") {
+        .Some { value } => value,
+        .None => "llama",
+    }
+    let bos_id = get_u64_or(meta, "tokenizer.ggml.bos_token_id", 1u64).to_u32()
+    let eos_id = get_u64_or(meta, "tokenizer.ggml.eos_token_id", 2u64).to_u32()
+    let unk_id = get_u64_or(meta, "tokenizer.ggml.unknown_token_id", 0u64).to_u32()
+    let add_bos = get_bool_or(meta, "tokenizer.ggml.add_bos_token", true)
+    let add_sp = get_bool_or(meta, "tokenizer.ggml.add_space_prefix", true)
+    let toks = meta.tokens.clone()
+    if model_kind == "gpt2" || meta.merges.len() > 0u64 {
+        let mrgs = meta.merges.clone()
+        marrow_nn.BpeTokenizer.from_gpt2(
+            move toks,
+            move mrgs,
+            bos_id,
+            eos_id,
+            unk_id,
+            add_bos,
+        )
+    } else {
+        let scs = meta.scores.clone()
+        marrow_nn.BpeTokenizer.from_sentencepiece(
+            move toks,
+            move scs,
+            bos_id,
+            eos_id,
+            unk_id,
+            add_bos,
+            add_sp,
+        )
+    }
+}
+
+/// Decode a GGUF v2/v3 byte buffer (e.g. an mmap view) into `(LlmModel, BpeTokenizer)`.
+pub fn decode_gguf_llm(data: [u8]) -> (marrow_nn.LlmModel, marrow_nn.BpeTokenizer) fails { GgufError } {
+    let header = parse_gguf_header(data)?
+    let arch = header.meta.arch
+
+    let n_layers = get_u64_req(header.meta, str_cat2(arch, ".block_count"))?
+    let d_model = get_u64_req(header.meta, str_cat2(arch, ".embedding_length"))?
+    let d_ff = get_u64_req(header.meta, str_cat2(arch, ".feed_forward_length"))?
+    let n_heads = get_u64_req(header.meta, str_cat2(arch, ".attention.head_count"))?
+    let n_kv_heads = get_u64_or(header.meta, str_cat2(arch, ".attention.head_count_kv"), n_heads)
+    let max_seq = get_u64_or(header.meta, str_cat2(arch, ".context_length"), 2048u64)
+    let head_dim = get_u64_or(header.meta, str_cat2(arch, ".attention.key_length"), d_model / n_heads)
+    let rms_eps = get_f64_or(header.meta, str_cat2(arch, ".attention.layer_norm_rms_epsilon"), 1.0e-5).to_f32()
+    let rope_theta = get_f64_or(header.meta, str_cat2(arch, ".rope.freq_base"), 10000.0)
+    let default_neox = arch == "qwen2" || arch == "gemma" || arch == "gemma2" || arch == "phi3" || arch == "gptneox"
+    let rope_neox = get_bool_or(header.meta, str_cat2(arch, ".rope.neox"), default_neox)
+
+    // Determine vocab_size from token_embd.weight dims[1] (authoritative), falling back to metadata/tokens.
+    let emb_idx = header.tensors.index_of_str("token_embd.weight") catch {
+        std.NotFound => fail GgufError.MissingTensor { name: "token_embd.weight" }
+    }
+    let emb_info = header.tensors.values_view()[emb_idx]
+    let vocab_size = if emb_info.dims.len() >= 2u64 {
+        emb_info.dims[1u64]
+    } else if header.meta.tokens.len() > 0u64 {
+        header.meta.tokens.len()
+    } else {
+        get_u64_req(header.meta, str_cat2(arch, ".vocab_size"))?
+    }
+
+    let has_lm_head = header.tensors.contains_str("output.weight")
+    let cfg = marrow_nn.LlmConfig {
+        vocab_size: vocab_size,
+        max_seq: max_seq,
+        n_layers: n_layers,
+        n_heads: n_heads,
+        n_kv_heads: n_kv_heads,
+        d_model: d_model,
+        head_dim: head_dim,
+        d_ff: d_ff,
+        rms_eps: rms_eps,
+        rope_theta: rope_theta,
+        rope_neox: rope_neox,
+        tie_embeddings: !has_lm_head,
+    }
+
+    let q_dim = cfg.q_dim()
+    let kv_dim = cfg.kv_dim()
+
+    let tok_emb = load_weight_matrix(data, header, "token_embd.weight", vocab_size, d_model)?
+    let final_norm = load_vec_f32(data, header, "output_norm.weight", d_model)?
+    let lm_head = if has_lm_head {
+        load_weight_matrix(data, header, "output.weight", vocab_size, d_model)?
+    } else {
+        marrow_nn.WeightMatrix.Fp32 { rows: 0u64, cols: 0u64, data: [] }
+    }
+
+    let blocks: Vec<marrow_nn.LlmBlock> = Vec.with_capacity<marrow_nn.LlmBlock>(n_layers)
+    for l in 0u64..n_layers {
+        let norm1 = load_vec_f32(data, header, blk_name(l, "attn_norm.weight"), d_model)?
+        let wq = load_weight_matrix(data, header, blk_name(l, "attn_q.weight"), q_dim, d_model)?
+        let wk = load_weight_matrix(data, header, blk_name(l, "attn_k.weight"), kv_dim, d_model)?
+        let wv = load_weight_matrix(data, header, blk_name(l, "attn_v.weight"), kv_dim, d_model)?
+        let wo = load_weight_matrix(data, header, blk_name(l, "attn_output.weight"), d_model, q_dim)?
+
+        let bq_key = blk_name(l, "attn_q.bias")
+        let has_qkv_bias = header.tensors.contains_str(bq_key)
+        let bq = if has_qkv_bias {
+            load_vec_f32(data, header, bq_key, q_dim)?
+        } else {
+            []
+        }
+        let bk = if has_qkv_bias {
+            load_vec_f32(data, header, blk_name(l, "attn_k.bias"), kv_dim)?
+        } else {
+            []
+        }
+        let bv = if has_qkv_bias {
+            load_vec_f32(data, header, blk_name(l, "attn_v.bias"), kv_dim)?
+        } else {
+            []
+        }
+
+        let norm2 = load_vec_f32(data, header, blk_name(l, "ffn_norm.weight"), d_model)?
+        let w_gate = load_weight_matrix(data, header, blk_name(l, "ffn_gate.weight"), d_ff, d_model)?
+        let w_up = load_weight_matrix(data, header, blk_name(l, "ffn_up.weight"), d_ff, d_model)?
+        let w_down = load_weight_matrix(data, header, blk_name(l, "ffn_down.weight"), d_model, d_ff)?
+
+        blocks.push(marrow_nn.LlmBlock {
+            norm1_gamma: move norm1,
+            wq: move wq,
+            wk: move wk,
+            wv: move wv,
+            wo: move wo,
+            has_qkv_bias: has_qkv_bias,
+            bq: move bq,
+            bk: move bk,
+            bv: move bv,
+            norm2_gamma: move norm2,
+            w_gate: move w_gate,
+            w_up: move w_up,
+            w_down: move w_down,
+        })
+    }
+
+    let tok = build_tokenizer_from_meta(header.meta)
+    let model = marrow_nn.LlmModel {
+        cfg: cfg,
+        tok_emb: move tok_emb,
+        blocks: move blocks,
+        final_norm: move final_norm,
+        has_lm_head: has_lm_head,
+        lm_head: move lm_head,
+    }
+    (move model, move tok)
+}
+
+/// Zero-copy mmap loader for `.gguf` model files (falls back to buffered `Fs.read` if mmap fails).
+pub fn load_gguf_llm(path: str) -> (marrow_nn.LlmModel, marrow_nn.BpeTokenizer) needs { std.sys.Fs } fails { GgufError } {
+    let os_path = std.path.OsPath.from_str(path)
+    let map = std.sys.Fs.mmap_ro_os(os_path) catch {
+        _ => {
+            let raw = std.sys.Fs.read(path) catch {
+                _ => fail GgufError.FsError { detail: path.clone() }
+            }
+            return decode_gguf_llm(raw)?
+        }
+    }
+    let result = try {
+        decode_gguf_llm(map.view_of())?
+    } catch {
+        e => {
+            std.ReadMap.close(move map) catch { _ => {} }
+            fail e
+        }
+    }
+    std.ReadMap.close(move map) catch { _ => {} }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// GGUF v3 Serializer (`encode_gguf_llm` / `save_gguf_llm`)
+// ---------------------------------------------------------------------------
+
+priv fn push_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    b.push_u64_le(raw.len())
+    b.push_bytes(raw)
+}
+
+priv fn push_kv_str(mut b: std.bytes.Bytes, key: str, val: str) {
+    push_gguf_str(mut b, key)
+    b.push_u32_le(GGUF_TYPE_STRING)
+    push_gguf_str(mut b, val)
+}
+
+priv fn push_kv_u32(mut b: std.bytes.Bytes, key: str, val: u32) {
+    push_gguf_str(mut b, key)
+    b.push_u32_le(GGUF_TYPE_UINT32)
+    b.push_u32_le(val)
+}
+
+priv fn push_kv_f32(mut b: std.bytes.Bytes, key: str, val: f32) {
+    push_gguf_str(mut b, key)
+    b.push_u32_le(GGUF_TYPE_FLOAT32)
+    b.push_u32_le(std.f32.to_bits(val))
+}
+
+priv fn push_kv_bool(mut b: std.bytes.Bytes, key: str, val: bool) {
+    push_gguf_str(mut b, key)
+    b.push_u32_le(GGUF_TYPE_BOOL)
+    b.push_byte(if val { 1u8 } else { 0u8 })
+}
+
+priv fn push_pad_align(mut b: std.bytes.Bytes, align: u64) {
+    let cur = b.len()
+    let target = align_up(cur, align)
+    for _i in cur..target {
+        b.push_byte(0u8)
+    }
+}
+
+priv fn weight_ggml_type(w: marrow_nn.WeightMatrix) -> u32 {
+    match w {
+        .Fp32 { .. } => GGML_TYPE_F32,
+        .F16 { .. } => GGML_TYPE_F16,
+        .Q8 { .. } => GGML_TYPE_Q8_0,
+        .Q4 { .. } => GGML_TYPE_Q4_0,
+    }
+}
+
+priv fn push_tensor_info_1d(mut hdr: std.bytes.Bytes, name: str, len: u64, ggml_type: u32, offset: u64) {
+    push_gguf_str(mut hdr, name)
+    hdr.push_u32_le(1u32)
+    hdr.push_u64_le(len)
+    hdr.push_u32_le(ggml_type)
+    hdr.push_u64_le(offset)
+}
+
+priv fn push_tensor_info_2d(mut hdr: std.bytes.Bytes, name: str, rows: u64, cols: u64, ggml_type: u32, offset: u64) {
+    push_gguf_str(mut hdr, name)
+    hdr.push_u32_le(2u32)
+    // GGUF stores innermost dim first: dims[0] = cols, dims[1] = rows
+    hdr.push_u64_le(cols)
+    hdr.push_u64_le(rows)
+    hdr.push_u32_le(ggml_type)
+    hdr.push_u64_le(offset)
+}
+
+priv fn push_f32_tensor_data(mut data: std.bytes.Bytes, xs: [f32]) {
+    for i in 0u64..xs.len() {
+        data.push_u32_le(std.f32.to_bits(xs[i]))
+    }
+    push_pad_align(mut data, GGUF_DEFAULT_ALIGNMENT)
+}
+
+@overflow(wrap)
+priv fn i8_to_u8(x: i8) -> u8 {
+    x.to_u8()
+}
+
+priv fn push_weight_tensor_data(mut data: std.bytes.Bytes, w: marrow_nn.WeightMatrix) {
+    match w {
+        .Fp32 { data: xs, .. } => {
+            for i in 0u64..xs.len() {
+                data.push_u32_le(std.f32.to_bits(xs[i]))
+            }
+        },
+        .F16 { tensor, .. } => {
+            for i in 0u64..tensor.bits.len() {
+                data.push_u16_le(tensor.bits[i])
+            }
+        },
+        .Q8 { tensor, .. } => {
+            let n_blocks = tensor.scales.len()
+            for b in 0u64..n_blocks {
+                data.push_u16_le(marrow_quant.f32_to_f16_bits(tensor.scales[b]))
+                let base = b * 32u64
+                for j in 0u64..32u64 {
+                    data.push_byte(i8_to_u8(tensor.quants[base + j]))
+                }
+            }
+        },
+        .Q4 { tensor, .. } => {
+            let n_blocks = tensor.scales.len()
+            for b in 0u64..n_blocks {
+                data.push_u16_le(marrow_quant.f32_to_f16_bits(tensor.scales[b]))
+                let pbase = b * 16u64
+                // Convert Marrow interleaved nibbles -> GGUF split-half nibbles (low = 0..15, high = 16..31)
+                for j in 0u64..16u64 {
+                    // element j is in packed[j/2], nibble (j&1)
+                    let b_lo = tensor.packed[pbase + j / 2u64]
+                    let n_lo = if (j & 1u64) == 0u64 { b_lo & 0x0Fu8 } else { (b_lo >> 4u8) & 0x0Fu8 }
+                    // element j+16 is in packed[8 + j/2], nibble (j&1)
+                    let b_hi = tensor.packed[pbase + 8u64 + j / 2u64]
+                    let n_hi = if (j & 1u64) == 0u64 { b_hi & 0x0Fu8 } else { (b_hi >> 4u8) & 0x0Fu8 }
+                    data.push_byte(n_lo | (n_hi << 4u8))
+                }
+            }
+        },
+    }
+    push_pad_align(mut data, GGUF_DEFAULT_ALIGNMENT)
+}
+
+/// Serialize a Marrow `LlmModel` and `BpeTokenizer` into a valid, llama.cpp-compatible GGUF v3 binary.
+pub fn encode_gguf_llm(m: marrow_nn.LlmModel, tok: marrow_nn.BpeTokenizer) -> Vec<u8> {
+    let cfg = m.cfg
+
+    // Count tensors
+    let tensor_count: u64 = 2u64 + if m.has_lm_head { 1u64 } else { 0u64 }
+    for l in 0u64..m.blocks.len() {
+        tensor_count += 9u64
+        if m.blocks[l].has_qkv_bias {
+            tensor_count += 3u64
+        }
+    }
+
+    // Count metadata KVs
+    let has_merges = tok.merges.len() > 0u64
+    let has_scores = tok.scores.len() > 0u64
+    let kv_count: u64 = 18u64 + (if has_scores { 1u64 } else { 0u64 }) + (if has_merges { 1u64 } else { 0u64 })
+
+    let hdr = std.bytes.Bytes.with_capacity(4096u64)
+    hdr.push_bytes(GGUF_MAGIC)
+    hdr.push_u32_le(3u32) // GGUF v3
+    hdr.push_u64_le(tensor_count)
+    hdr.push_u64_le(kv_count)
+
+    // Architecture & model metadata
+    push_kv_str(mut hdr, "general.architecture", "llama")
+    push_kv_u32(mut hdr, "general.alignment", GGUF_DEFAULT_ALIGNMENT.to_u32())
+    push_kv_u32(mut hdr, "llama.block_count", cfg.n_layers.to_u32())
+    push_kv_u32(mut hdr, "llama.embedding_length", cfg.d_model.to_u32())
+    push_kv_u32(mut hdr, "llama.feed_forward_length", cfg.d_ff.to_u32())
+    push_kv_u32(mut hdr, "llama.attention.head_count", cfg.n_heads.to_u32())
+    push_kv_u32(mut hdr, "llama.attention.head_count_kv", cfg.n_kv_heads.to_u32())
+    push_kv_u32(mut hdr, "llama.attention.key_length", cfg.head_dim.to_u32())
+    push_kv_u32(mut hdr, "llama.context_length", cfg.max_seq.to_u32())
+    push_kv_f32(mut hdr, "llama.attention.layer_norm_rms_epsilon", cfg.rms_eps)
+    push_kv_f32(mut hdr, "llama.rope.freq_base", cfg.rope_theta.to_f32())
+    push_kv_bool(mut hdr, "llama.rope.neox", cfg.rope_neox)
+
+    // Tokenizer metadata
+    let tok_model = match tok.kind {
+        .SentencePiece => "llama",
+        .Gpt2 => "gpt2",
+    }
+    push_kv_str(mut hdr, "tokenizer.ggml.model", tok_model)
+    push_kv_u32(mut hdr, "tokenizer.ggml.bos_token_id", tok.bos_id)
+    push_kv_u32(mut hdr, "tokenizer.ggml.eos_token_id", tok.eos_id)
+    push_kv_u32(mut hdr, "tokenizer.ggml.unknown_token_id", tok.unk_id)
+    push_kv_bool(mut hdr, "tokenizer.ggml.add_bos_token", tok.add_bos)
+    push_kv_bool(mut hdr, "tokenizer.ggml.add_space_prefix", tok.add_space_prefix)
+
+    // Tokenizer arrays
+    // Wait: we counted 18 fixed KVs above, let's also include tokenizer.ggml.tokens!
+    // Fixed KVs written so far = 18. Adding tokens makes 19! Let's fix kv_count accurately below.
+    // Build tensor data blob simultaneously so every tensor info gets its exact aligned offset!
+    let tdata = std.bytes.Bytes.with_capacity(m.weight_bytes() + tensor_count * 64u64)
+
+    // Recompute header cleanly with exact kv_count including tokens array
+    let actual_kv: u64 = 19u64 + (if has_scores { 1u64 } else { 0u64 }) + (if has_merges { 1u64 } else { 0u64 })
+    let out_hdr = std.bytes.Bytes.with_capacity(hdr.len() + tok.vocab.len() * 16u64 + tensor_count * 64u64)
+    let hdr_view = hdr.view_of()
+    // Copy magic + version + tensor_count (16 bytes), write actual_kv (8 bytes), then rest of hdr
+    out_hdr.push_bytes(hdr_view[0u64..16u64])
+    out_hdr.push_u64_le(actual_kv)
+    out_hdr.push_bytes(hdr_view[24u64..hdr_view.len()])
+
+    // tokenizer.ggml.tokens (STRING array)
+    push_gguf_str(mut out_hdr, "tokenizer.ggml.tokens")
+    out_hdr.push_u32_le(GGUF_TYPE_ARRAY)
+    out_hdr.push_u32_le(GGUF_TYPE_STRING)
+    out_hdr.push_u64_le(tok.vocab.len())
+    for i in 0u64..tok.vocab.len() {
+        push_gguf_str(mut out_hdr, tok.vocab[i])
+    }
+    if has_scores {
+        push_gguf_str(mut out_hdr, "tokenizer.ggml.scores")
+        out_hdr.push_u32_le(GGUF_TYPE_ARRAY)
+        out_hdr.push_u32_le(GGUF_TYPE_FLOAT32)
+        out_hdr.push_u64_le(tok.scores.len())
+        for i in 0u64..tok.scores.len() {
+            out_hdr.push_u32_le(std.f32.to_bits(tok.scores[i]))
+        }
+    }
+    if has_merges {
+        push_gguf_str(mut out_hdr, "tokenizer.ggml.merges")
+        out_hdr.push_u32_le(GGUF_TYPE_ARRAY)
+        out_hdr.push_u32_le(GGUF_TYPE_STRING)
+        out_hdr.push_u64_le(tok.merges.len())
+        for i in 0u64..tok.merges.len() {
+            push_gguf_str(mut out_hdr, tok.merges[i])
+        }
+    }
+
+    // Write tensor directory entries + append aligned payloads to `tdata`
+    push_tensor_info_2d(mut out_hdr, "token_embd.weight", cfg.vocab_size, cfg.d_model, weight_ggml_type(m.tok_emb), tdata.len())
+    push_weight_tensor_data(mut tdata, m.tok_emb)
+
+    push_tensor_info_1d(mut out_hdr, "output_norm.weight", cfg.d_model, GGML_TYPE_F32, tdata.len())
+    push_f32_tensor_data(mut tdata, m.final_norm)
+
+    if m.has_lm_head {
+        push_tensor_info_2d(mut out_hdr, "output.weight", cfg.vocab_size, cfg.d_model, weight_ggml_type(m.lm_head), tdata.len())
+        push_weight_tensor_data(mut tdata, m.lm_head)
+    }
+
+    let q_dim = cfg.q_dim()
+    let kv_dim = cfg.kv_dim()
+    for l in 0u64..m.blocks.len() {
+        let blk = m.blocks[l]
+        push_tensor_info_1d(mut out_hdr, blk_name(l, "attn_norm.weight"), cfg.d_model, GGML_TYPE_F32, tdata.len())
+        push_f32_tensor_data(mut tdata, blk.norm1_gamma)
+
+        push_tensor_info_2d(mut out_hdr, blk_name(l, "attn_q.weight"), q_dim, cfg.d_model, weight_ggml_type(blk.wq), tdata.len())
+        push_weight_tensor_data(mut tdata, blk.wq)
+
+        push_tensor_info_2d(mut out_hdr, blk_name(l, "attn_k.weight"), kv_dim, cfg.d_model, weight_ggml_type(blk.wk), tdata.len())
+        push_weight_tensor_data(mut tdata, blk.wk)
+
+        push_tensor_info_2d(mut out_hdr, blk_name(l, "attn_v.weight"), kv_dim, cfg.d_model, weight_ggml_type(blk.wv), tdata.len())
+        push_weight_tensor_data(mut tdata, blk.wv)
+
+        push_tensor_info_2d(mut out_hdr, blk_name(l, "attn_output.weight"), cfg.d_model, q_dim, weight_ggml_type(blk.wo), tdata.len())
+        push_weight_tensor_data(mut tdata, blk.wo)
+
+        if blk.has_qkv_bias {
+            push_tensor_info_1d(mut out_hdr, blk_name(l, "attn_q.bias"), q_dim, GGML_TYPE_F32, tdata.len())
+            push_f32_tensor_data(mut tdata, blk.bq)
+            push_tensor_info_1d(mut out_hdr, blk_name(l, "attn_k.bias"), kv_dim, GGML_TYPE_F32, tdata.len())
+            push_f32_tensor_data(mut tdata, blk.bk)
+            push_tensor_info_1d(mut out_hdr, blk_name(l, "attn_v.bias"), kv_dim, GGML_TYPE_F32, tdata.len())
+            push_f32_tensor_data(mut tdata, blk.bv)
+        }
+
+        push_tensor_info_1d(mut out_hdr, blk_name(l, "ffn_norm.weight"), cfg.d_model, GGML_TYPE_F32, tdata.len())
+        push_f32_tensor_data(mut tdata, blk.norm2_gamma)
+
+        push_tensor_info_2d(mut out_hdr, blk_name(l, "ffn_gate.weight"), cfg.d_ff, cfg.d_model, weight_ggml_type(blk.w_gate), tdata.len())
+        push_weight_tensor_data(mut tdata, blk.w_gate)
+
+        push_tensor_info_2d(mut out_hdr, blk_name(l, "ffn_up.weight"), cfg.d_ff, cfg.d_model, weight_ggml_type(blk.w_up), tdata.len())
+        push_weight_tensor_data(mut tdata, blk.w_up)
+
+        push_tensor_info_2d(mut out_hdr, blk_name(l, "ffn_down.weight"), cfg.d_model, cfg.d_ff, weight_ggml_type(blk.w_down), tdata.len())
+        push_weight_tensor_data(mut tdata, blk.w_down)
+    }
+
+    push_pad_align(mut out_hdr, GGUF_DEFAULT_ALIGNMENT)
+    out_hdr.push_bytes(tdata.view_of())
+    std.bytes.Bytes.into_vec(move out_hdr)
+}
+
+/// Write a Marrow `LlmModel` + `BpeTokenizer` to disk as a `.gguf` v3 file.
+pub fn save_gguf_llm(
+    path: str,
+    m: marrow_nn.LlmModel,
+    tok: marrow_nn.BpeTokenizer,
+) needs { std.sys.Fs } fails { GgufError } {
+    let bytes = encode_gguf_llm(m, tok)
+    std.sys.Fs.write(path, bytes) catch {
+        _ => fail GgufError.FsError { detail: path.clone() }
+    }
+}

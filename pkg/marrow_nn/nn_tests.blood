@@ -441,3 +441,52 @@ test "sampler enforces greedy, top-k, top-p, min-p, and repetition penalty" {
     }
 }
 
+test "bpe tokenizer supports sentencepiece merges, byte fallback, and streaming decode" {
+    let vocab: Vec<str> = [
+        "<unk>", "<s>", "</s>",
+        "\u{2581}", "h", "e", "l", "o", "w", "r", "d",
+        "\u{2581}h", "\u{2581}he", "\u{2581}hel", "\u{2581}hell", "\u{2581}hello",
+        "\u{2581}w", "\u{2581}wo", "\u{2581}wor", "\u{2581}worl", "\u{2581}world",
+        "<0x21>",
+    ]
+    let scores: Vec<f32> = [
+        0.0f32, 0.0f32, 0.0f32,
+        -10.0f32, -10.0f32, -10.0f32, -10.0f32, -10.0f32, -10.0f32, -10.0f32, -10.0f32,
+        -5.0f32, -4.0f32, -3.0f32, -2.0f32, -1.0f32,
+        -5.0f32, -4.0f32, -3.0f32, -2.0f32, -1.0f32,
+        -20.0f32,
+    ]
+    let tok = BpeTokenizer.from_sentencepiece(move vocab, move scores, 1u32, 2u32, 0u32, true, true)
+    let ids = tok.encode("hello world!", true)
+    // Expect: <s> (1), ▁hello (15), ▁world (20), <0x21> (21)
+    assert ids.len() == 4u64
+    assert ids[0u64] == 1u32
+    assert ids[1u64] == 15u32
+    assert ids[2u64] == 20u32
+    assert ids[3u64] == 21u32
+    assert tok.decode(ids) == "hello world!"
+    assert tok.decode_token(15u32, true) == "hello"
+    assert tok.decode_token(20u32, false) == " world"
+    assert tok.decode_token(21u32, false) == "!"
+}
+
+test "bpe tokenizer supports gpt2 byte-level merges and newline/space bijection" {
+    // Ġ = U+0120 (space), Ċ = U+010A (newline)
+    let vocab: Vec<str> = [
+        "<unk>", "<s>", "</s>",
+        "h", "i", "\u{0120}", "\u{010A}",
+        "hi", "\u{0120}hi",
+    ]
+    let merges: Vec<str> = [
+        "h i",
+        "\u{0120} hi",
+    ]
+    let tok = BpeTokenizer.from_gpt2(move vocab, move merges, 1u32, 2u32, 0u32, false)
+    let ids = tok.encode("hi hi\n", false)
+    // Expect: "hi" (7), "Ġhi" (8), "Ċ" (6)
+    assert ids.len() == 3u64
+    assert ids[0u64] == 7u32
+    assert ids[1u64] == 8u32
+    assert ids[2u64] == 6u32
+    assert tok.decode(ids) == "hi hi\n"
+}
