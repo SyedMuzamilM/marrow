@@ -786,6 +786,72 @@ test "pre-rope mean-centered q4 kv-cache compresses >5.5x, recovers exact bias, 
     }
 }
 
+test "exact perplexity evaluator matches reference NLL and prefix KV reuse matches full prefill" {
+    let cfg = LlmConfig {
+        vocab_size: 48u64,
+        max_seq: 32u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        d_model: 64u64,
+        head_dim: 16u64,
+        d_ff: 128u64,
+        rms_eps: 1.0e-5f32,
+        rope_theta: 10000.0,
+        rope_neox: false,
+        tie_embeddings: true,
+    }
+    let m = LlmModel.random(cfg, .F16, 31415u64)?
+    let seq: Vec<u32> = [1u32, 4u32, 9u32, 16u32, 25u32, 36u32, 7u32, 14u32, 21u32, 28u32]
+
+    // 1. Exact perplexity across sliding chunked windows
+    let st_ppl = LlmState.new_with_kv(cfg, 8u64, .Fp32)
+    let res = provide { std.tasks.PoolTasks } {
+        m.par_eval_perplexity(mut st_ppl, seq, 4u64)?
+    }
+    assert res.tokens == 10u64
+    assert res.targets == 9u64
+    assert res.windows == 1u64
+    assert res.ppl > 1.0 && res.ppl < 1000.0
+
+    // Compare against manual single-token NLL sum
+    let st_ref = LlmState.new_with_kv(cfg, 8u64, .Fp32)
+    let manual_nll: f64 = 0.0
+    for i in 0u64..9u64 {
+        m.forward_token(mut st_ref, seq[i], i)?
+        let target = seq[i + 1u64].to_u64()
+        let max_l = st_ref.logits[0u64].to_f64()
+        for v in 1u64..cfg.vocab_size {
+            let x = st_ref.logits[v].to_f64()
+            if x > max_l { max_l = x }
+        }
+        let sexp: f64 = 0.0
+        for v in 0u64..cfg.vocab_size { sexp += std.f64.exp(st_ref.logits[v].to_f64() - max_l) }
+        manual_nll += (max_l + std.f64.ln(sexp)) - st_ref.logits[target].to_f64()
+    }
+    assert std.f64.abs(res.total_nll - manual_nll) < 1.0e-2
+
+    // 2. Prefix KV-cache reuse: prefill prompt A, truncate to LCP(A, B), prefill suffix of B
+    let prompt_a: Vec<u32> = [1u32, 4u32, 9u32, 16u32, 25u32, 30u32, 31u32]
+    let prompt_b: Vec<u32> = [1u32, 4u32, 9u32, 16u32, 25u32, 40u32, 41u32]
+    let lcp = longest_common_prefix_len(prompt_a, prompt_b)
+    assert lcp == 5u64
+
+    let st_full = LlmState.new_with_kv(cfg, 16u64, .F16)
+    let st_reuse = LlmState.new_with_kv(cfg, 16u64, .F16)
+    provide { std.tasks.PoolTasks } {
+        m.par_prefill(mut st_full, prompt_b)?
+
+        m.par_prefill(mut st_reuse, prompt_a)?
+        st_reuse.truncate_kv(lcp)
+        m.par_prefill(mut st_reuse, prompt_b[lcp..prompt_b.len()])?
+    }
+    for v in 0u64..cfg.vocab_size {
+        assert std.f32.abs(st_full.logits[v] - st_reuse.logits[v]) < 1.0e-4f32
+    }
+}
+
+
 
 
 

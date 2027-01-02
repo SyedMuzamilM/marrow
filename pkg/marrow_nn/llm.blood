@@ -1666,3 +1666,105 @@ pub fn LlmModel.par_generate_speculative(
     (move generated, stats)
 }
 
+/// Exact double-precision perplexity evaluation telemetry.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct PplResult {
+    pub tokens: u64
+    pub targets: u64
+    pub windows: u64
+    pub total_nll: f64
+    pub mean_nll: f64
+    pub ppl: f64
+}
+
+/// Compute exact double-precision cross-entropy NLL `-log(softmax(logits)[target])` in `f64`.
+priv fn exact_token_nll_f64(logits: [f32], target: u32) -> f64 {
+    let v = logits.len()
+    let t = target.to_u64()
+    if v == 0u64 || t >= v { return 0.0 }
+    let max_l = logits[0u64].to_f64()
+    for i in 1u64..v {
+        let x = logits[i].to_f64()
+        if x > max_l { max_l = x }
+    }
+    let sum_exp: f64 = 0.0
+    for i in 0u64..v {
+        sum_exp += std.f64.exp(logits[i].to_f64() - max_l)
+    }
+    let log_z = max_l + std.f64.ln(sum_exp)
+    log_z - logits[t].to_f64()
+}
+
+/// Evaluate exact double-precision sliding-window perplexity over `tokens[0..tokens.len()]`.
+/// Resets the KV-cache every `cfg.max_seq` tokens and scores every next-token prediction via
+/// batched multi-core `par_forward_batch_logits`.
+pub fn LlmModel.par_eval_perplexity(
+    m: LlmModel,
+    mut st: LlmState,
+    tokens: [u32],
+    chunk_size: u64,
+) -> PplResult needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    if tokens.len() < 2u64 {
+        return PplResult { tokens: tokens.len(), targets: 0u64, windows: 0u64, total_nll: 0.0, mean_nll: 0.0, ppl: 1.0 }
+    }
+    let c = m.cfg
+    let v = c.vocab_size
+    let cs = if chunk_size == 0u64 { 16u64 } else { chunk_size }
+    if cs > st.max_prefill { cs = st.max_prefill }
+    let batch_logits = Vec.filled<f32>(cs * v, 0.0f32)
+
+    let total_nll: f64 = 0.0
+    let total_targets: u64 = 0u64
+    let windows: u64 = 0u64
+    let win_start: u64 = 0u64
+
+    while win_start + 1u64 < tokens.len() {
+        st.reset()
+        windows += 1u64
+        // Feed up to `c.max_seq` input tokens in this window, scoring every target `tokens[pos + 1]`
+        let max_in = tokens.len() - 1u64 - win_start
+        let win_in = if max_in > c.max_seq { c.max_seq } else { max_in }
+        let off: u64 = 0u64
+        while off < win_in {
+            let rem = win_in - off
+            let seq = if rem > cs { cs } else { rem }
+            let slice_start = win_start + off
+            m.par_forward_batch_logits(
+                mut st,
+                tokens[slice_start..(slice_start + seq)],
+                mut batch_logits[0u64..(seq * v)],
+            )?
+            for t in 0u64..seq {
+                let target = tokens[slice_start + t + 1u64]
+                let row_off = t * v
+                total_nll += exact_token_nll_f64(batch_logits[row_off..(row_off + v)], target)
+                total_targets += 1u64
+            }
+            off += seq
+        }
+        win_start += win_in
+    }
+
+    let mean_nll = if total_targets > 0u64 { total_nll / total_targets.to_f64() } else { 0.0 }
+    let ppl = if total_targets > 0u64 { std.f64.exp(mean_nll) } else { 1.0 }
+    PplResult {
+        tokens: tokens.len(),
+        targets: total_targets,
+        windows: windows,
+        total_nll: total_nll,
+        mean_nll: mean_nll,
+        ppl: ppl,
+    }
+}
+
+/// Compute length of the longest common token prefix between `a` and `b` (for O(1) prefix KV-cache reuse!).
+pub fn longest_common_prefix_len(a: [u32], b: [u32]) -> u64 {
+    let lim = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < lim && a[i] == b[i] {
+        i += 1u64
+    }
+    i
+}
+
+

@@ -1,0 +1,562 @@
+/// Pure-Blood native OpenAI-compatible HTTP/1.1 + SSE streaming server with prefix KV-cache reuse.
+///
+/// Endpoints:
+/// - `GET /health`               -> status, active model, KV-cache dtype, cached prefix tokens
+/// - `GET /v1/models`            -> OpenAI-compatible model listing
+/// - `POST /v1/chat/completions` -> OpenAI chat completions (JSON + `stream: true` SSE)
+/// - `POST /v1/completions`      -> OpenAI text completions (JSON + `stream: true` SSE)
+namespace marrow
+
+priv fn bytes_find_sub(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.len() == 0u64 || hay.len() < needle.len() || start > hay.len() - needle.len() {
+        return .None
+    }
+    let lim = hay.len() - needle.len() + 1u64
+    let i = start
+    while i < lim {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some { value: i } }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn parse_content_length(raw: [u8]) -> u64 {
+    let line_start: u64 = 0u64
+    while line_start < raw.len() {
+        let line_end = line_start
+        while line_end < raw.len() && raw[line_end] != 10u8 {
+            line_end += 1u64
+        }
+        let end_trim = if line_end > line_start && raw[line_end - 1u64] == 13u8 { line_end - 1u64 } else { line_end }
+        // Check case-insensitive prefix "content-length:"
+        let key: [u8] = "content-length:"
+        if end_trim - line_start >= key.len() {
+            let matched = true
+            for k in 0u64..key.len() {
+                if ascii_lower_byte(raw[line_start + k]) != key[k] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                let p = line_start + key.len()
+                while p < end_trim && (raw[p] == 32u8 || raw[p] == 9u8) { p += 1u64 }
+                let val_bytes = std.bytes.Bytes.with_capacity(end_trim - p)
+                val_bytes.push_bytes(raw[p..end_trim])
+                let val_str = std.bytes.Bytes.into_str_lossy(move val_bytes)
+                return std.num.parse_u64(val_str) catch {
+                    std.Malformed { .. } => 0u64,
+                    std.Overflow => 0u64,
+                }
+            }
+        }
+        line_start = line_end + 1u64
+    }
+    0u64
+}
+
+/// Escape a UTF-8 string into a JSON-quoted literal (without outer quotes).
+priv fn json_escape(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 34u8 { // '"'
+            out.push_bytes("\\\"")
+        } else if b == 92u8 { // '\\'
+            out.push_bytes("\\\\")
+        } else if b == 10u8 { // '\n'
+            out.push_bytes("\\n")
+        } else if b == 13u8 { // '\r'
+            out.push_bytes("\\r")
+        } else if b == 9u8 { // '\t'
+            out.push_bytes("\\t")
+        } else if b < 32u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn http_send_str(fd: std.os.Fd, s: str) needs { std.sys.Net } {
+    let raw: [u8] = s
+    std.sys.Net.send(fd, raw) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn http_send_json(fd: std.os.Fd, status_line: str, body: str) needs { std.sys.Net } {
+    let body_bytes: [u8] = body
+    let resp = "HTTP/1.1 ${status_line}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Length: ${body_bytes.len()}\r\nConnection: close\r\n\r\n${body}"
+    http_send_str(fd, resp)
+}
+
+priv fn http_send_sse_headers(fd: std.os.Fd) needs { std.sys.Net } {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+    http_send_str(fd, hdr)
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> (str, str, str) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let sep: [u8] = "\r\n\r\n"
+    let header_end: u64 = 0u64
+    let found_hdr = false
+
+    // Read headers (bounded at 64 KiB)
+    while buf.len() < 65536u64 {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 4096u64) catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 { break }
+        match bytes_find_sub(buf.view_of(), sep, 0u64) {
+            .Some { value } => {
+                header_end = value
+                found_hdr = true
+                break
+            },
+            .None => {},
+        }
+    }
+    if !found_hdr {
+        return ("", "", "")
+    }
+
+    let body_start = header_end + 4u64
+    let content_len = parse_content_length(buf.view_of()[0u64..header_end])
+    if content_len > 1_048_576u64 {
+        return ("", "", "")
+    }
+    while buf.len() < body_start + content_len {
+        let need = body_start + content_len - buf.len()
+        let chunk = if need > 8192u64 { 8192u64 } else { need }
+        let got = std.sys.Net.recv_upto(fd, mut buf, chunk) catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 { break }
+    }
+
+    let v = buf.view_of()
+    // Parse request line: METHOD PATH HTTP/1.1
+    let line_end: u64 = 0u64
+    while line_end < header_end && v[line_end] != 13u8 && v[line_end] != 10u8 {
+        line_end += 1u64
+    }
+    let sp1: u64 = 0u64
+    while sp1 < line_end && v[sp1] != 32u8 { sp1 += 1u64 }
+    let sp2 = if sp1 < line_end { sp1 + 1u64 } else { line_end }
+    while sp2 < line_end && v[sp2] != 32u8 { sp2 += 1u64 }
+
+    let m_b = std.bytes.Bytes.with_capacity(sp1)
+    m_b.push_bytes(v[0u64..sp1])
+    let method = std.bytes.Bytes.into_str_lossy(move m_b)
+
+    let p_start = if sp1 < line_end { sp1 + 1u64 } else { line_end }
+    let p_b = std.bytes.Bytes.with_capacity(sp2 - p_start)
+    p_b.push_bytes(v[p_start..sp2])
+    let path = std.bytes.Bytes.into_str_lossy(move p_b)
+
+    let body_end = if body_start + content_len <= v.len() { body_start + content_len } else { v.len() }
+    let body_b = std.bytes.Bytes.with_capacity(body_end - body_start)
+    if body_end > body_start {
+        body_b.push_bytes(v[body_start..body_end])
+    }
+    let body = std.bytes.Bytes.into_str_lossy(move body_b)
+    (move method, move path, move body)
+}
+
+/// Extract a ChatML / TinyLlama-formatted prompt from an OpenAI JSON request body (`messages` or `prompt`).
+priv fn extract_prompt_and_params(
+    body: str,
+    use_chatml: bool,
+) -> (str, u64, f32, u64, f32, bool, u64) {
+    let raw: [u8] = body
+    let cur = std.json.Cursor.new(raw)
+
+    let max_tokens: u64 = 128u64
+    let temperature: f32 = 0.0f32
+    let top_k: u64 = 40u64
+    let top_p: f32 = 0.9f32
+    let stream: bool = false
+    let seed: u64 = 42u64
+    let prompt_out = ""
+
+    let _ = try {
+        match cur.opt_u64("max_tokens")? {
+            .Some { value } => { max_tokens = value },
+            .None => {},
+        }
+        match cur.opt_field("temperature")? {
+            .Some { value } => {
+                temperature = value.as_f64()?.to_f32()
+            },
+            .None => {},
+        }
+        match cur.opt_u64("top_k")? {
+            .Some { value } => { top_k = value },
+            .None => {},
+        }
+        match cur.opt_field("top_p")? {
+            .Some { value } => {
+                top_p = value.as_f64()?.to_f32()
+            },
+            .None => {},
+        }
+        match cur.opt_bool("stream")? {
+            .Some { value } => { stream = value },
+            .None => {},
+        }
+        match cur.opt_u64("seed")? {
+            .Some { value } => { seed = value },
+            .None => {},
+        }
+
+        // First check explicit `prompt` string (for /v1/completions)
+        match cur.opt_str("prompt")? {
+            .Some { value } => { prompt_out = value },
+            .None => {
+                // Otherwise parse OpenAI `messages: [{role, content}, ...]`
+                match cur.opt_field("messages")? {
+                    .Some { value: msgs_cur } => {
+                        let pb = std.bytes.Bytes.with_capacity(512u64)
+                        let pull = msgs_cur.to_pull()?
+                        let raw_arr = msgs_cur.raw()?
+                        let _ = pull
+                        // Scan array elements cleanly via nested Cursor walking `[ ... ]`
+                        let p: u64 = 0u64
+                        while p < raw_arr.len() && raw_arr[p] != 91u8 { p += 1u64 } // '['
+                        if p < raw_arr.len() { p += 1u64 }
+                        while p < raw_arr.len() {
+                            while p < raw_arr.len() && (raw_arr[p] == 32u8 || raw_arr[p] == 10u8 || raw_arr[p] == 13u8 || raw_arr[p] == 9u8 || raw_arr[p] == 44u8) {
+                                p += 1u64
+                            }
+                            if p >= raw_arr.len() || raw_arr[p] == 93u8 { break } // ']'
+                            let elem_cur = std.json.Cursor.new(raw_arr[p..raw_arr.len()])
+                            let role = elem_cur.opt_str("role")? ?? "user"
+                            let content = elem_cur.opt_str("content")? ?? ""
+                            if use_chatml {
+                                pb.push_bytes("<|im_start|>")
+                                let rb: [u8] = role
+                                pb.push_bytes(rb)
+                                pb.push_bytes("\n")
+                                let cb: [u8] = content
+                                pb.push_bytes(cb)
+                                pb.push_bytes("<|im_end|>\n")
+                            } else {
+                                pb.push_bytes("<|")
+                                let rb: [u8] = role
+                                pb.push_bytes(rb)
+                                pb.push_bytes("|>\n")
+                                let cb: [u8] = content
+                                pb.push_bytes(cb)
+                                pb.push_bytes("</s>\n")
+                            }
+                            elem_cur.skip_value()?
+                            let adv = elem_cur.offset()
+                            if adv == 0u64 { break }
+                            p += adv
+                        }
+                        if use_chatml {
+                            pb.push_bytes("<|im_start|>assistant\n")
+                        } else {
+                            pb.push_bytes("<|assistant|>\n")
+                        }
+                        prompt_out = std.bytes.Bytes.into_str_lossy(move pb)
+                    },
+                    .None => {},
+                }
+            },
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    (move prompt_out, max_tokens, temperature, top_k, top_p, stream, seed)
+}
+
+/// Native zero-Python OpenAI-compatible HTTP server (`marrow serve`) with SSE streaming & prefix KV reuse.
+pub fn run_serve_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.tasks.Tasks } fails { marrow_core.Error } {
+    let model_path = parse_flag_str(rest, "--model", "")
+    if model_path.is_empty() {
+        out_line("error: missing --model FILE.gguf")
+        out_line("usage: marrow serve --model FILE.gguf [--port 8080] [--host 127.0.0.1] [--ctx 2048] [--kv-f16|--kv-q8|--kv-q4] [--spec] [--spec-draft 5]")
+        return
+    }
+    let port_u64 = parse_flag_u64(rest, "--port", 8080u64)
+    let port: u16 = if port_u64 > 65535u64 { 8080u16 } else { port_u64.to_u16() }
+    let host = parse_flag_str(rest, "--host", "127.0.0.1")
+    let ctx_override = parse_flag_u64(rest, "--ctx", 0u64)
+    let kv_q4 = has_flag(rest, "--kv-q4")
+    let kv_q8 = has_flag(rest, "--kv-q8")
+    let kv_f16 = has_flag(rest, "--kv-f16")
+    let kv_dtype: marrow_nn.KvDtype = if kv_q4 { .Q4 } else if kv_q8 { .Q8 } else if kv_f16 { .F16 } else { .Fp32 }
+    let use_spec = has_flag(rest, "--spec")
+    let spec_draft = parse_flag_u64(rest, "--spec-draft", 5u64)
+    let max_requests = parse_flag_u64(rest, "--max-requests", 0u64)
+
+    let t_load0 = std.perf.now_ns()
+    let (model, tok) = marrow_io.par_load_gguf_llm(model_path) catch {
+        marrow_io.GgufError.FsError { detail } => { out_line("error: failed to read ${detail}"); return },
+        _ => { out_line("error: failed to load GGUF model ${model_path}"); return },
+    }
+    let load_ms = (std.perf.now_ns() - t_load0).to_f64() / 1_000_000.0
+    if ctx_override > 0u64 && ctx_override < model.cfg.max_seq {
+        model.cfg.max_seq = ctx_override
+    } else if ctx_override == 0u64 && model.cfg.max_seq > 2048u64 {
+        model.cfg.max_seq = 2048u64
+    }
+    let cfg = model.cfg
+    let use_chatml = tok.piece_to_id.contains_str("<|im_start|>")
+
+    let prefill_cap: u64 = 64u64
+    let st = marrow_nn.LlmState.new_with_kv(cfg, prefill_cap, kv_dtype)
+    let sampler = marrow_nn.Sampler.new(cfg.vocab_size)
+    let ng = marrow_nn.NgramMatcher.new(cfg.max_seq + spec_draft + 4u64, spec_draft)
+    let ws = marrow_nn.SpeculativeWorkspace.new(cfg.vocab_size, spec_draft)
+
+    // Cached token history corresponding to `st`'s active KV-cache for O(1) prefix reuse!
+    let cached_tokens: Vec<u32> = Vec.with_capacity<u32>(cfg.max_seq)
+
+    let addr = if host == "0.0.0.0" {
+        std.sys.SocketAddr.unspecified(port)
+    } else {
+        std.sys.SocketAddr.localhost(port)
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        std.sys.IoError { .. } => {
+            out_line("error: failed to bind ${host}:${port}")
+            return
+        },
+    }
+    let bound_port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => port }
+    let threads = std.tasks.Tasks.width()
+
+    out_line("=== Marrow OpenAI-Compatible Server (v0.0.2, Pure Blood) ===")
+    out_line("  Listening   : http://${host}:${bound_port} (OpenAI /v1/chat/completions, /v1/completions, /v1/models, /health)")
+    out_line("  Model       : ${model_path} (loaded in ${fmt_fixed2(load_ms)} ms)")
+    out_line("  Memory      : Weights ${fmt_mib(model.weight_bytes())} | KV-Cache ${fmt_mib(st.kv_cache_bytes())} (${kv_dtype_label(kv_dtype)}) | Threads: ${threads}${if use_spec { " | Spec: N-gram" } else { "" }}")
+    out_line("  Prefix KV   : enabled (reuses shared system/chat prompt KV entries automatically)")
+
+    let req_count: u64 = 0u64
+    let esc_model = json_escape(model_path)
+
+    while max_requests == 0u64 || req_count < max_requests {
+        let client = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => break,
+        }
+        req_count += 1u64
+        let (method, path, body) = read_http_request(client)
+
+        if method == "OPTIONS" {
+            http_send_str(client, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n")
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+
+        if method == "GET" && (path == "/health" || path == "/") {
+            let payload = "{\"status\":\"ok\",\"engine\":\"marrow\",\"version\":\"0.0.2\",\"model\":\"${esc_model}\",\"kv_cache\":\"${kv_dtype_label(kv_dtype)}\",\"ctx\":${cfg.max_seq},\"threads\":${threads},\"cached_prefix_tokens\":${cached_tokens.len()}}"
+            http_send_json(client, "200 OK", payload)
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+
+        if method == "GET" && path == "/v1/models" {
+            let payload = "{\"object\":\"list\",\"data\":[{\"id\":\"${esc_model}\",\"object\":\"model\",\"owned_by\":\"marrow\"}]}"
+            http_send_json(client, "200 OK", payload)
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+
+        let is_chat = path == "/v1/chat/completions"
+        let is_comp = path == "/v1/completions"
+        if method == "POST" && (is_chat || is_comp) {
+            let (prompt, max_tokens, temp, top_k, top_p, stream, seed) = extract_prompt_and_params(body, use_chatml)
+            let prompt_ids = tok.encode(prompt, tok.add_bos)
+            if prompt_ids.len() == 0u64 {
+                prompt_ids.push(if tok.bos_id != marrow_nn.NO_TOKEN { tok.bos_id } else { 0u32 })
+            }
+            if prompt_ids.len() >= cfg.max_seq {
+                http_send_json(client, "400 Bad Request", "{\"error\":{\"message\":\"prompt exceeds context length\"}}")
+                std.sys.Net.close_quiet(move client)
+                continue
+            }
+
+            // Prefix KV-cache reuse: find longest common prefix with cached_tokens!
+            // Keep at most `prompt_ids.len() - 1` cached tokens so the final prompt token runs and populates `st.logits`.
+            let lcp = marrow_nn.longest_common_prefix_len(cached_tokens, prompt_ids)
+            let reuse = if lcp >= prompt_ids.len() { prompt_ids.len() - 1u64 } else { lcp }
+            if reuse == 0u64 {
+                st.reset()
+                cached_tokens.clear()
+            } else {
+                st.truncate_kv(reuse)
+                while cached_tokens.len() > reuse {
+                    let _ = cached_tokens.pop() catch { std.NotFound => 0u32 }
+                }
+            }
+
+            let req_ok = try {
+                let t_pf0 = std.perf.now_ns()
+                model.par_prefill(mut st, prompt_ids[reuse..prompt_ids.len()])?
+                let t_pf_ns = std.perf.now_ns() - t_pf0
+                for i in reuse..prompt_ids.len() {
+                    cached_tokens.push(prompt_ids[i])
+                }
+
+                let scfg = marrow_nn.SamplerConfig {
+                    temperature: temp,
+                    top_k: top_k,
+                    top_p: top_p,
+                    min_p: 0.05f32,
+                    repetition_penalty: 1.1f32,
+                    repetition_window: 64u64,
+                }
+                let rng = std.rand.seeded(seed)
+                let history: Vec<u32> = Vec.with_capacity<u32>(prompt_ids.len() + max_tokens + spec_draft + 4u64)
+                for i in 0u64..prompt_ids.len() { history.push(prompt_ids[i]) }
+
+                let out_text = std.bytes.Bytes.with_capacity(max_tokens * 6u64)
+                let generated: u64 = 0u64
+                let finish_reason = "length"
+                let t_dec0 = std.perf.now_ns()
+
+                if stream {
+                    http_send_sse_headers(client)
+                }
+
+                let next_tok = sampler.sample(scfg, st.logits, history, mut rng)?
+                if use_spec {
+                    ng.reset()
+                    ng.append_slice(prompt_ids)
+                    if next_tok == tok.eos_id && tok.eos_id != marrow_nn.NO_TOKEN {
+                        finish_reason = "stop"
+                    } else if max_tokens > 0u64 {
+                        let p0 = tok.decode_token(next_tok, false)
+                        let p0_b: [u8] = p0
+                        out_text.push_bytes(p0_b)
+                        if stream {
+                            let ep = json_escape(p0)
+                            let ev = if is_chat {
+                                "data: {\"id\":\"marrow-${req_count}\",\"object\":\"chat.completion.chunk\",\"model\":\"${esc_model}\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"${ep}\"},\"finish_reason\":null}]}\n\n"
+                            } else {
+                                "data: {\"id\":\"marrow-${req_count}\",\"object\":\"text_completion\",\"model\":\"${esc_model}\",\"choices\":[{\"index\":0,\"text\":\"${ep}\",\"finish_reason\":null}]}\n\n"
+                            }
+                            http_send_str(client, ev)
+                        }
+                        history.push(next_tok)
+                        ng.append(next_tok)
+                        generated += 1u64
+                        let cur_tok = next_tok
+                        let s_stats = marrow_nn.SpeculativeStats { steps: 0u64, total_emitted: 0u64, total_drafted: 0u64, total_accepted: 0u64 }
+                        while generated < max_tokens && st.pos < cfg.max_seq {
+                            let rem = max_tokens - generated
+                            let prev_pos = st.pos
+                            let emitted = model.par_speculative_step(
+                                mut st, mut sampler, scfg, mut ng, mut ws,
+                                cur_tok, mut history, rem, mut rng, mut s_stats,
+                            )?
+                            if st.pos > prev_pos {
+                                cached_tokens.push(cur_tok)
+                                let extra_kv = st.pos - prev_pos - 1u64
+                                for k_i in 0u64..extra_kv {
+                                    cached_tokens.push(ws.out_tokens[k_i])
+                                }
+                            }
+                            if emitted == 0u64 { break }
+                            let hit_eos = false
+                            for i in 0u64..emitted {
+                                let ti = ws.out_tokens[i]
+                                if ti == tok.eos_id && tok.eos_id != marrow_nn.NO_TOKEN {
+                                    finish_reason = "stop"
+                                    hit_eos = true
+                                    break
+                                }
+                                let piece = tok.decode_token(ti, false)
+                                let pb: [u8] = piece
+                                out_text.push_bytes(pb)
+                                if stream {
+                                    let ep = json_escape(piece)
+                                    let ev = if is_chat {
+                                        "data: {\"id\":\"marrow-${req_count}\",\"object\":\"chat.completion.chunk\",\"model\":\"${esc_model}\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"${ep}\"},\"finish_reason\":null}]}\n\n"
+                                    } else {
+                                        "data: {\"id\":\"marrow-${req_count}\",\"object\":\"text_completion\",\"model\":\"${esc_model}\",\"choices\":[{\"index\":0,\"text\":\"${ep}\",\"finish_reason\":null}]}\n\n"
+                                    }
+                                    http_send_str(client, ev)
+                                }
+                                generated += 1u64
+                            }
+                            if hit_eos { break }
+                            cur_tok = ws.out_tokens[emitted - 1u64]
+                        }
+                    }
+                } else {
+                    while generated < max_tokens && st.pos < cfg.max_seq {
+                        if next_tok == tok.eos_id && tok.eos_id != marrow_nn.NO_TOKEN {
+                            finish_reason = "stop"
+                            break
+                        }
+                        let piece = tok.decode_token(next_tok, false)
+                        let pb: [u8] = piece
+                        out_text.push_bytes(pb)
+                        if stream {
+                            let ep = json_escape(piece)
+                            let ev = if is_chat {
+                                "data: {\"id\":\"marrow-${req_count}\",\"object\":\"chat.completion.chunk\",\"model\":\"${esc_model}\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"${ep}\"},\"finish_reason\":null}]}\n\n"
+                            } else {
+                                "data: {\"id\":\"marrow-${req_count}\",\"object\":\"text_completion\",\"model\":\"${esc_model}\",\"choices\":[{\"index\":0,\"text\":\"${ep}\",\"finish_reason\":null}]}\n\n"
+                            }
+                            http_send_str(client, ev)
+                        }
+                        history.push(next_tok)
+                        generated += 1u64
+                        if generated < max_tokens && st.pos < cfg.max_seq {
+                            model.par_forward_token(mut st, next_tok, st.pos)?
+                            cached_tokens.push(next_tok)
+                            next_tok = sampler.sample(scfg, st.logits, history, mut rng)?
+                        }
+                    }
+                }
+                let t_dec_ns = std.perf.now_ns() - t_dec0
+                let pf_ms = t_pf_ns.to_f64() / 1_000_000.0
+                let dec_tps = if t_dec_ns > 0u64 && generated > 0u64 { (generated.to_f64() * 1_000_000_000.0) / t_dec_ns.to_f64() } else { 0.0 }
+
+                if stream {
+                    let done_ev = if is_chat {
+                        "data: {\"id\":\"marrow-${req_count}\",\"object\":\"chat.completion.chunk\",\"model\":\"${esc_model}\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"${finish_reason}\"}]}\n\ndata: [DONE]\n\n"
+                    } else {
+                        "data: {\"id\":\"marrow-${req_count}\",\"object\":\"text_completion\",\"model\":\"${esc_model}\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"${finish_reason}\"}]}\n\ndata: [DONE]\n\n"
+                    }
+                    http_send_str(client, done_ev)
+                } else {
+                    let full_text = std.bytes.Bytes.into_str_lossy(move out_text)
+                    let esc_text = json_escape(full_text)
+                    let resp = if is_chat {
+                        "{\"id\":\"marrow-${req_count}\",\"object\":\"chat.completion\",\"model\":\"${esc_model}\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"${esc_text}\"},\"finish_reason\":\"${finish_reason}\"}],\"usage\":{\"prompt_tokens\":${prompt_ids.len()},\"cached_prefix_tokens\":${reuse},\"completion_tokens\":${generated},\"total_tokens\":${prompt_ids.len() + generated}}}"
+                    } else {
+                        "{\"id\":\"marrow-${req_count}\",\"object\":\"text_completion\",\"model\":\"${esc_model}\",\"choices\":[{\"index\":0,\"text\":\"${esc_text}\",\"finish_reason\":\"${finish_reason}\"}],\"usage\":{\"prompt_tokens\":${prompt_ids.len()},\"cached_prefix_tokens\":${reuse},\"completion_tokens\":${generated},\"total_tokens\":${prompt_ids.len() + generated}}}"
+                    }
+                    http_send_json(client, "200 OK", resp)
+                }
+                out_line("  [req #${req_count}] ${method} ${path} | prompt=${prompt_ids.len()} (reused=${reuse}, ${fmt_fixed2(pf_ms)} ms) | gen=${generated} (${fmt_fixed2(dec_tps)} tok/s)")
+                true
+            } catch {
+                _ => false,
+            }
+            if !req_ok {
+                http_send_json(client, "500 Internal Server Error", "{\"error\":{\"message\":\"inference error\"}}")
+            }
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+
+        http_send_json(client, "404 Not Found", "{\"error\":{\"message\":\"not found\"}}")
+        std.sys.Net.close_quiet(move client)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
