@@ -1,0 +1,572 @@
+/// Fast autoregressive LLM decode & prefill primitives in pure Blood (`caps: []`, zero heap allocs).
+///
+/// Includes:
+/// - `RopeCache`: precomputed cos/sin tables supporting both Llama (interleaved) and NeoX (half-split)
+///   rotary embeddings with arbitrary `rope_theta` (10k / 500k / 1M).
+/// - Vectorized `f32x8` residual add, single-vector RMSNorm, and fused SwiGLU.
+/// - Streaming online-softmax GQA (Grouped-Query Attention) single-token decode against F32 or F16
+///   head-major KV caches (`[n_kv_heads, max_seq, head_dim]`), with optional multi-core head parallelism.
+namespace marrow_core
+
+/// Precomputed Rotary Positional Embedding (RoPE) cosine and sine tables.
+/// Layout: `cos[pos * half_dim + pair]` and `sin[pos * half_dim + pair]`.
+pub struct RopeCache {
+    pub max_seq: u64
+    pub head_dim: u64
+    pub half_dim: u64
+    pub theta_base: f64
+    pub cos: Vec<f32>
+    pub sin: Vec<f32>
+}
+
+pub fn RopeCache.new(max_seq: u64, head_dim: u64, theta_base: f64) -> RopeCache {
+    let half = head_dim / 2u64
+    let cos: Vec<f32> = Vec.with_capacity<f32>(max_seq * half)
+    let sin: Vec<f32> = Vec.with_capacity<f32>(max_seq * half)
+    let inv_freq: Vec<f64> = Vec.with_capacity<f64>(half)
+    let hd_f = head_dim.to_f64()
+    for pair in 0u64..half {
+        inv_freq.push(1.0 / std.f64.pow(theta_base, (2u64 * pair).to_f64() / hd_f))
+    }
+    for pos in 0u64..max_seq {
+        let p_f = pos.to_f64()
+        for pair in 0u64..half {
+            let angle = p_f * inv_freq[pair]
+            cos.push(std.f64.cos(angle).to_f32())
+            sin.push(std.f64.sin(angle).to_f32())
+        }
+    }
+    RopeCache {
+        max_seq: max_seq,
+        head_dim: head_dim,
+        half_dim: half,
+        theta_base: theta_base,
+        cos: move cos,
+        sin: move sin,
+    }
+}
+
+/// Apply precomputed RoPE in-place to a single token's heads `[n_heads, head_dim]` at position `pos`.
+/// - `neox == false`: Llama/interleaved pairs `(2*i, 2*i + 1)`
+/// - `neox == true`:  GPT-NeoX/HuggingFace half-split pairs `(i, i + half_dim)`
+@overflow(wrap)
+pub fn RopeCache.apply_pos(
+    cache: RopeCache,
+    mut x: [f32],
+    n_heads: u64,
+    pos: u64,
+    neox: bool,
+) fails { Error } {
+    if pos >= cache.max_seq {
+        fail Error.IndexOutOfBounds { index: pos, len: cache.max_seq }
+    }
+    let hd = cache.head_dim
+    let half = cache.half_dim
+    if x.len() < n_heads * hd {
+        fail Error.BufferTooSmall { expected: n_heads * hd, actual: x.len() }
+    }
+    let c_off = pos * half
+    if !neox {
+        for h in 0u64..n_heads {
+            let base = h * hd
+            for i in 0u64..half {
+                let c = cache.cos[c_off + i]
+                let s = cache.sin[c_off + i]
+                let idx = base + i * 2u64
+                let x0 = x[idx]
+                let x1 = x[idx + 1u64]
+                x[idx] = x0 * c - x1 * s
+                x[idx + 1u64] = x0 * s + x1 * c
+            }
+        }
+    } else {
+        for h in 0u64..n_heads {
+            let base = h * hd
+            let i: u64 = 0u64
+            while i + 8u64 <= half {
+                let vc = std.simd.f32x8.load_slice(cache.cos, c_off + i)
+                let vs = std.simd.f32x8.load_slice(cache.sin, c_off + i)
+                let v0 = std.simd.f32x8.load_slice(x, base + i)
+                let v1 = std.simd.f32x8.load_slice(x, base + half + i)
+                let r0 = std.simd.f32x8.sub(std.simd.f32x8.mul(v0, vc), std.simd.f32x8.mul(v1, vs))
+                let r1 = std.simd.f32x8.fma(v0, vs, std.simd.f32x8.mul(v1, vc))
+                std.simd.f32x8.store_slice(r0, mut x, base + i)
+                std.simd.f32x8.store_slice(r1, mut x, base + half + i)
+                i += 8u64
+            }
+            while i < half {
+                let c = cache.cos[c_off + i]
+                let s = cache.sin[c_off + i]
+                let x0 = x[base + i]
+                let x1 = x[base + half + i]
+                x[base + i] = x0 * c - x1 * s
+                x[base + half + i] = x0 * s + x1 * c
+                i += 1u64
+            }
+        }
+    }
+}
+
+/// Apply precomputed RoPE in-place to a contiguous token-major sequence `[seq_len, n_heads * head_dim]`
+/// starting at `start_pos`.
+@overflow(wrap)
+pub fn RopeCache.apply_seq(
+    cache: RopeCache,
+    mut x: [f32],
+    n_heads: u64,
+    start_pos: u64,
+    seq_len: u64,
+    neox: bool,
+) fails { Error } {
+    if seq_len == 0u64 { return }
+    if start_pos + seq_len > cache.max_seq {
+        fail Error.IndexOutOfBounds { index: start_pos + seq_len - 1u64, len: cache.max_seq }
+    }
+    let stride = n_heads * cache.head_dim
+    if x.len() < seq_len * stride {
+        fail Error.BufferTooSmall { expected: seq_len * stride, actual: x.len() }
+    }
+    for t in 0u64..seq_len {
+        let off = t * stride
+        cache.apply_pos(mut x[off..(off + stride)], n_heads, start_pos + t, neox)?
+    }
+}
+
+/// Vectorized in-place elementwise addition: `dst[0..n] += src[0..n]`.
+@inline
+@overflow(wrap)
+pub fn pure_add_inplace(mut dst: [f32], src: [f32], n: u64) {
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let d0 = std.simd.f32x8.load_slice(dst, i)
+        let s0 = std.simd.f32x8.load_slice(src, i)
+        let d1 = std.simd.f32x8.load_slice(dst, i + 8u64)
+        let s1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(d0, s0), mut dst, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(d1, s1), mut dst, i + 8u64)
+        i += 16u64
+    }
+    while i + 8u64 <= n {
+        let d0 = std.simd.f32x8.load_slice(dst, i)
+        let s0 = std.simd.f32x8.load_slice(src, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(d0, s0), mut dst, i)
+        i += 8u64
+    }
+    while i < n {
+        dst[i] = dst[i] + src[i]
+        i += 1u64
+    }
+}
+
+/// Vectorized single-vector RMSNorm for `m=1` decode:
+/// `out[c] = x[c] * rsqrt(mean(x^2) + eps) * gamma[c]`.
+@overflow(wrap)
+pub fn pure_rmsnorm_vec(
+    cols: u64,
+    eps: f32,
+    x: [f32],
+    gamma: [f32],
+    mut out: [f32],
+) fails { Error } {
+    if x.len() < cols || gamma.len() < cols || out.len() < cols {
+        fail Error.BufferTooSmall { expected: cols, actual: out.len() }
+    }
+    if cols == 0u64 { return }
+    let ss = simd_dot_f32(x, 0u64, x, 0u64, cols)
+    let inv = 1.0f32 / std.f32.sqrt(ss / cols.to_f64().to_f32() + eps)
+    let vinv = std.simd.f32x8.splat(inv)
+    let c: u64 = 0u64
+    while c + 8u64 <= cols {
+        let vx = std.simd.f32x8.load_slice(x, c)
+        let vg = std.simd.f32x8.load_slice(gamma, c)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.mul(vx, vinv), vg), mut out, c)
+        c += 8u64
+    }
+    while c < cols {
+        out[c] = x[c] * inv * gamma[c]
+        c += 1u64
+    }
+}
+
+/// In-place fused SwiGLU activation: `gate[i] = silu(gate[i]) * up[i]` for `i in 0..n`.
+@overflow(wrap)
+pub fn pure_swiglu_inplace(mut gate: [f32], up: [f32], n: u64) fails { Error } {
+    if gate.len() < n || up.len() < n {
+        fail Error.BufferTooSmall { expected: n, actual: gate.len() }
+    }
+    for i in 0u64..n {
+        gate[i] = eval_activation(.Silu, gate[i]) * up[i]
+    }
+}
+
+/// Dot product between FP32 vector `q[q_off..+n]` and F16-bit vector `k_f16[k_off..+n]` using hardware F16->F32 + `f32x8.fma`.
+@inline
+@overflow(wrap)
+pub fn simd_dot_f32_f16(q: [f32], q_off: u64, k_f16: [u16], k_off: u64, n: u64) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let vq = std.simd.f32x8.load_slice(q, q_off + i)
+        let vk = std.simd.f32x8.from_array([
+            std.f16.from_bits(k_f16[k_off + i]).to_f32(),
+            std.f16.from_bits(k_f16[k_off + i + 1u64]).to_f32(),
+            std.f16.from_bits(k_f16[k_off + i + 2u64]).to_f32(),
+            std.f16.from_bits(k_f16[k_off + i + 3u64]).to_f32(),
+            std.f16.from_bits(k_f16[k_off + i + 4u64]).to_f32(),
+            std.f16.from_bits(k_f16[k_off + i + 5u64]).to_f32(),
+            std.f16.from_bits(k_f16[k_off + i + 6u64]).to_f32(),
+            std.f16.from_bits(k_f16[k_off + i + 7u64]).to_f32(),
+        ])
+        acc = std.simd.f32x8.fma(vq, vk, acc)
+        i += 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        sum = std.f32.fma(q[q_off + i], std.f16.from_bits(k_f16[k_off + i]).to_f32(), sum)
+        i += 1u64
+    }
+    sum
+}
+
+/// Rescaled online-softmax V accumulation against an FP32 vector:
+/// `dst[dst_off..+n] = dst[dst_off..+n] * alpha + prob * v[v_off..+n]`.
+@inline
+@overflow(wrap)
+priv fn online_v_accum_f32(
+    alpha: f32,
+    prob: f32,
+    v: [f32],
+    v_off: u64,
+    mut dst: [f32],
+    dst_off: u64,
+    n: u64,
+) {
+    let va = std.simd.f32x8.splat(alpha)
+    let vp = std.simd.f32x8.splat(prob)
+    let d: u64 = 0u64
+    while d + 8u64 <= n {
+        let vo = std.simd.f32x8.load_slice(dst, dst_off + d)
+        let vv = std.simd.f32x8.load_slice(v, v_off + d)
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(vp, vv, std.simd.f32x8.mul(vo, va)),
+            mut dst, dst_off + d,
+        )
+        d += 8u64
+    }
+    while d < n {
+        dst[dst_off + d] = std.f32.fma(prob, v[v_off + d], dst[dst_off + d] * alpha)
+        d += 1u64
+    }
+}
+
+/// Rescaled online-softmax V accumulation against an F16-bit vector.
+@inline
+@overflow(wrap)
+priv fn online_v_accum_f16(
+    alpha: f32,
+    prob: f32,
+    v_f16: [u16],
+    v_off: u64,
+    mut dst: [f32],
+    dst_off: u64,
+    n: u64,
+) {
+    let va = std.simd.f32x8.splat(alpha)
+    let vp = std.simd.f32x8.splat(prob)
+    let d: u64 = 0u64
+    while d + 8u64 <= n {
+        let vo = std.simd.f32x8.load_slice(dst, dst_off + d)
+        let vv = std.simd.f32x8.from_array([
+            std.f16.from_bits(v_f16[v_off + d]).to_f32(),
+            std.f16.from_bits(v_f16[v_off + d + 1u64]).to_f32(),
+            std.f16.from_bits(v_f16[v_off + d + 2u64]).to_f32(),
+            std.f16.from_bits(v_f16[v_off + d + 3u64]).to_f32(),
+            std.f16.from_bits(v_f16[v_off + d + 4u64]).to_f32(),
+            std.f16.from_bits(v_f16[v_off + d + 5u64]).to_f32(),
+            std.f16.from_bits(v_f16[v_off + d + 6u64]).to_f32(),
+            std.f16.from_bits(v_f16[v_off + d + 7u64]).to_f32(),
+        ])
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.fma(vp, vv, std.simd.f32x8.mul(vo, va)),
+            mut dst, dst_off + d,
+        )
+        d += 8u64
+    }
+    while d < n {
+        let vf = std.f16.from_bits(v_f16[v_off + d]).to_f32()
+        dst[dst_off + d] = std.f32.fma(prob, vf, dst[dst_off + d] * alpha)
+        d += 1u64
+    }
+}
+
+/// Compute single-query online-softmax attention for one query head `h` against F32 KV cache.
+@inline
+@overflow(wrap)
+priv fn decode_gqa_head_f32(
+    q: [f32],
+    q_off: u64,
+    k_cache: [f32],
+    v_cache: [f32],
+    kv_base: u64,
+    kv_len: u64,
+    head_dim: u64,
+    scale: f32,
+    mut out: [f32],
+    o_off: u64,
+) {
+    for d in 0u64..head_dim { out[o_off + d] = 0.0f32 }
+    let m_i: f32 = -1.0e30f32
+    let l_i: f32 = 0.0f32
+    for t in 0u64..kv_len {
+        let kv_off = kv_base + t * head_dim
+        let score = simd_dot_f32(q, q_off, k_cache, kv_off, head_dim) * scale
+        let m_new = if score > m_i { score } else { m_i }
+        let alpha = if l_i > 0.0f32 { std.f32.exp(m_i - m_new) } else { 0.0f32 }
+        let prob = std.f32.exp(score - m_new)
+        online_v_accum_f32(alpha, prob, v_cache, kv_off, mut out, o_off, head_dim)
+        l_i = l_i * alpha + prob
+        m_i = m_new
+    }
+    let inv_l = if l_i > 0.0f32 { 1.0f32 / l_i } else { 0.0f32 }
+    let vinv = std.simd.f32x8.splat(inv_l)
+    let d: u64 = 0u64
+    while d + 8u64 <= head_dim {
+        let vo = std.simd.f32x8.load_slice(out, o_off + d)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(vo, vinv), mut out, o_off + d)
+        d += 8u64
+    }
+    while d < head_dim {
+        out[o_off + d] = out[o_off + d] * inv_l
+        d += 1u64
+    }
+}
+
+/// Compute single-query online-softmax attention for one query head `h` against F16 KV cache.
+@inline
+@overflow(wrap)
+priv fn decode_gqa_head_f16(
+    q: [f32],
+    q_off: u64,
+    k_cache: [u16],
+    v_cache: [u16],
+    kv_base: u64,
+    kv_len: u64,
+    head_dim: u64,
+    scale: f32,
+    mut out: [f32],
+    o_off: u64,
+) {
+    for d in 0u64..head_dim { out[o_off + d] = 0.0f32 }
+    let m_i: f32 = -1.0e30f32
+    let l_i: f32 = 0.0f32
+    for t in 0u64..kv_len {
+        let kv_off = kv_base + t * head_dim
+        let score = simd_dot_f32_f16(q, q_off, k_cache, kv_off, head_dim) * scale
+        let m_new = if score > m_i { score } else { m_i }
+        let alpha = if l_i > 0.0f32 { std.f32.exp(m_i - m_new) } else { 0.0f32 }
+        let prob = std.f32.exp(score - m_new)
+        online_v_accum_f16(alpha, prob, v_cache, kv_off, mut out, o_off, head_dim)
+        l_i = l_i * alpha + prob
+        m_i = m_new
+    }
+    let inv_l = if l_i > 0.0f32 { 1.0f32 / l_i } else { 0.0f32 }
+    let vinv = std.simd.f32x8.splat(inv_l)
+    let d: u64 = 0u64
+    while d + 8u64 <= head_dim {
+        let vo = std.simd.f32x8.load_slice(out, o_off + d)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(vo, vinv), mut out, o_off + d)
+        d += 8u64
+    }
+    while d < head_dim {
+        out[o_off + d] = out[o_off + d] * inv_l
+        d += 1u64
+    }
+}
+
+/// Single-token Grouped-Query Attention (GQA) against an F32 head-major KV cache
+/// (`k_cache`, `v_cache`: `[n_kv_heads, max_seq, head_dim]`). Zero heap allocations!
+pub fn decode_gqa_f32(
+    q: [f32],
+    k_cache: [f32],
+    v_cache: [f32],
+    n_heads: u64,
+    n_kv_heads: u64,
+    max_seq: u64,
+    kv_len: u64,
+    head_dim: u64,
+    mut out: [f32],
+) fails { Error } {
+    if n_kv_heads == 0u64 || n_heads % n_kv_heads != 0u64 {
+        fail Error.InvalidShape { detail: "n_heads must be divisible by n_kv_heads" }
+    }
+    if kv_len > max_seq {
+        fail Error.IndexOutOfBounds { index: kv_len, len: max_seq }
+    }
+    let q_need = n_heads * head_dim
+    let kv_need = n_kv_heads * max_seq * head_dim
+    if q.len() < q_need || out.len() < q_need {
+        fail Error.BufferTooSmall { expected: q_need, actual: out.len() }
+    }
+    if k_cache.len() < kv_need || v_cache.len() < kv_need {
+        fail Error.BufferTooSmall { expected: kv_need, actual: k_cache.len() }
+    }
+    if kv_len == 0u64 || head_dim == 0u64 { return }
+    let kv_mul = n_heads / n_kv_heads
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f64().to_f32())
+    let kv_head_stride = max_seq * head_dim
+    for h in 0u64..n_heads {
+        let kv_h = h / kv_mul
+        decode_gqa_head_f32(
+            q, h * head_dim,
+            k_cache, v_cache, kv_h * kv_head_stride,
+            kv_len, head_dim, scale,
+            mut out, h * head_dim,
+        )
+    }
+}
+
+/// Multi-core single-token GQA decode against F32 KV cache, sharded across query heads.
+pub fn par_decode_gqa_f32(
+    q: [f32],
+    k_cache: [f32],
+    v_cache: [f32],
+    n_heads: u64,
+    n_kv_heads: u64,
+    max_seq: u64,
+    kv_len: u64,
+    head_dim: u64,
+    mut out: [f32],
+) needs { std.tasks.Tasks } fails { Error } {
+    if n_kv_heads == 0u64 || n_heads % n_kv_heads != 0u64 {
+        fail Error.InvalidShape { detail: "n_heads must be divisible by n_kv_heads" }
+    }
+    if kv_len > max_seq {
+        fail Error.IndexOutOfBounds { index: kv_len, len: max_seq }
+    }
+    let q_need = n_heads * head_dim
+    let kv_need = n_kv_heads * max_seq * head_dim
+    if q.len() < q_need || out.len() < q_need {
+        fail Error.BufferTooSmall { expected: q_need, actual: out.len() }
+    }
+    if k_cache.len() < kv_need || v_cache.len() < kv_need {
+        fail Error.BufferTooSmall { expected: kv_need, actual: k_cache.len() }
+    }
+    if kv_len == 0u64 || head_dim == 0u64 { return }
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || n_heads <= 1u64 || n_heads * kv_len * head_dim < 16384u64 {
+        decode_gqa_f32(q, k_cache, v_cache, n_heads, n_kv_heads, max_seq, kv_len, head_dim, mut out)?
+        return
+    }
+    let kv_mul = n_heads / n_kv_heads
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f64().to_f32())
+    let kv_head_stride = max_seq * head_dim
+    let heads_per_chunk = (n_heads + w - 1u64) / w
+    std.tasks.par_for_chunks_mut(mut out[0u64..q_need], heads_per_chunk * head_dim, |chunk_idx: u64, mut out_chunk: [f32]| -> () {
+        let h0 = chunk_idx * heads_per_chunk
+        let nh_chunk = out_chunk.len() / head_dim
+        for local_h in 0u64..nh_chunk {
+            let h = h0 + local_h
+            let kv_h = h / kv_mul
+            decode_gqa_head_f32(
+                q, h * head_dim,
+                k_cache, v_cache, kv_h * kv_head_stride,
+                kv_len, head_dim, scale,
+                mut out_chunk, local_h * head_dim,
+            )
+        }
+    })
+}
+
+/// Single-token GQA against an F16-bit head-major KV cache (`[n_kv_heads, max_seq, head_dim]`).
+/// Cuts KV-cache memory and memory bandwidth in half vs FP32!
+pub fn decode_gqa_f16(
+    q: [f32],
+    k_cache: [u16],
+    v_cache: [u16],
+    n_heads: u64,
+    n_kv_heads: u64,
+    max_seq: u64,
+    kv_len: u64,
+    head_dim: u64,
+    mut out: [f32],
+) fails { Error } {
+    if n_kv_heads == 0u64 || n_heads % n_kv_heads != 0u64 {
+        fail Error.InvalidShape { detail: "n_heads must be divisible by n_kv_heads" }
+    }
+    if kv_len > max_seq {
+        fail Error.IndexOutOfBounds { index: kv_len, len: max_seq }
+    }
+    let q_need = n_heads * head_dim
+    let kv_need = n_kv_heads * max_seq * head_dim
+    if q.len() < q_need || out.len() < q_need {
+        fail Error.BufferTooSmall { expected: q_need, actual: out.len() }
+    }
+    if k_cache.len() < kv_need || v_cache.len() < kv_need {
+        fail Error.BufferTooSmall { expected: kv_need, actual: k_cache.len() }
+    }
+    if kv_len == 0u64 || head_dim == 0u64 { return }
+    let kv_mul = n_heads / n_kv_heads
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f64().to_f32())
+    let kv_head_stride = max_seq * head_dim
+    for h in 0u64..n_heads {
+        let kv_h = h / kv_mul
+        decode_gqa_head_f16(
+            q, h * head_dim,
+            k_cache, v_cache, kv_h * kv_head_stride,
+            kv_len, head_dim, scale,
+            mut out, h * head_dim,
+        )
+    }
+}
+
+/// Multi-core single-token GQA decode against F16 KV cache, sharded across query heads.
+pub fn par_decode_gqa_f16(
+    q: [f32],
+    k_cache: [u16],
+    v_cache: [u16],
+    n_heads: u64,
+    n_kv_heads: u64,
+    max_seq: u64,
+    kv_len: u64,
+    head_dim: u64,
+    mut out: [f32],
+) needs { std.tasks.Tasks } fails { Error } {
+    if n_kv_heads == 0u64 || n_heads % n_kv_heads != 0u64 {
+        fail Error.InvalidShape { detail: "n_heads must be divisible by n_kv_heads" }
+    }
+    if kv_len > max_seq {
+        fail Error.IndexOutOfBounds { index: kv_len, len: max_seq }
+    }
+    let q_need = n_heads * head_dim
+    let kv_need = n_kv_heads * max_seq * head_dim
+    if q.len() < q_need || out.len() < q_need {
+        fail Error.BufferTooSmall { expected: q_need, actual: out.len() }
+    }
+    if k_cache.len() < kv_need || v_cache.len() < kv_need {
+        fail Error.BufferTooSmall { expected: kv_need, actual: k_cache.len() }
+    }
+    if kv_len == 0u64 || head_dim == 0u64 { return }
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || n_heads <= 1u64 || n_heads * kv_len * head_dim < 16384u64 {
+        decode_gqa_f16(q, k_cache, v_cache, n_heads, n_kv_heads, max_seq, kv_len, head_dim, mut out)?
+        return
+    }
+    let kv_mul = n_heads / n_kv_heads
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f64().to_f32())
+    let kv_head_stride = max_seq * head_dim
+    let heads_per_chunk = (n_heads + w - 1u64) / w
+    std.tasks.par_for_chunks_mut(mut out[0u64..q_need], heads_per_chunk * head_dim, |chunk_idx: u64, mut out_chunk: [f32]| -> () {
+        let h0 = chunk_idx * heads_per_chunk
+        let nh_chunk = out_chunk.len() / head_dim
+        for local_h in 0u64..nh_chunk {
+            let h = h0 + local_h
+            let kv_h = h / kv_mul
+            decode_gqa_head_f16(
+                q, h * head_dim,
+                k_cache, v_cache, kv_h * kv_head_stride,
+                kv_len, head_dim, scale,
+                mut out_chunk, local_h * head_dim,
+            )
+        }
+    })
+}

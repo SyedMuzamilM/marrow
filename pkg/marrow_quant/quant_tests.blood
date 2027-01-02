@@ -130,3 +130,109 @@ test "q4_matmul_t preserves fp32 activations on high dynamic range inputs" {
     q4_matmul_t(1u64, 1u64, 32u64, x, w_q4, mut out)?
     assert std.f32.abs(out[0u64] - 0.001f32) < 1.0e-5f32
 }
+
+priv layer WideQuantTasks: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 4u64 }
+    ..
+}
+
+test "parallel and single-core q8, q4, and f16 gemv/gemm match exactly with zero allocs" {
+    let rng = std.rand.seeded(99u64)
+    let n: u64 = 517u64 // non-multiple of 4 to exercise N-blocked tails
+    let k: u64 = 256u64 // n * k = 132352 > PAR_QUANT_WORK_THRESHOLD
+    let w = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, k), 0.0f32, 0.4f32, mut rng)
+    let w_f16 = F16Tensor.quantize(w)
+    let w_q8 = Q8Tensor.quantize(w.shape, w.data)?
+    let w_q4 = Q4Tensor.quantize(w.shape, w.data)?
+
+    // 1. Decode m == 1 GEMV parity across F16, Q8_0 (prequant & direct), Q4_0 (prequant & direct)
+    let x1 = marrow_core.Tensor.randn(marrow_core.Shape.d2(1u64, k), 0.0f32, 0.5f32, mut rng)
+    let s8 = Q8ActScratch.new(5u64, k)
+    let s4 = Q4ActScratch.new(5u64, k)
+
+    let o_fp32 = Vec.filled<f32>(n, 0.0f32)
+    marrow_core.pure_matmul(1u64, n, k, x1.data, w.data, mut o_fp32, false, true, 0.0f32)?
+
+    let o_f16_seq = Vec.filled<f32>(n, 0.0f32)
+    let o_f16_par = Vec.filled<f32>(n, 0.0f32)
+    let o_f16_pool = Vec.filled<f32>(n, 0.0f32)
+    f16_matmul_t_into(1u64, n, k, x1.data, w_f16, mut o_f16_seq)?
+
+    let o_q8_seq = Vec.filled<f32>(n, 0.0f32)
+    let o_q8_pre = Vec.filled<f32>(n, 0.0f32)
+    let o_q8_par = Vec.filled<f32>(n, 0.0f32)
+    let o_q8_pool = Vec.filled<f32>(n, 0.0f32)
+    q8_matmul_t_into(1u64, n, k, x1.data, w_q8, mut s8, mut o_q8_seq)?
+    q8_gemv_prequant_into(n, k, w_q8, s8, mut o_q8_pre)?
+
+    let o_q4_seq = Vec.filled<f32>(n, 0.0f32)
+    let o_q4_pre = Vec.filled<f32>(n, 0.0f32)
+    let o_q4_par = Vec.filled<f32>(n, 0.0f32)
+    let o_q4_pool = Vec.filled<f32>(n, 0.0f32)
+    q4_matmul_t_into(1u64, n, k, x1.data, w_q4, mut s4, mut o_q4_seq)?
+    q4_gemv_prequant_into(n, k, w_q4, s4, mut o_q4_pre)?
+
+    provide { std.tasks.Tasks.Deterministic } {
+        provide { WideQuantTasks } {
+            par_f16_matmul_t_into(1u64, n, k, x1.data, w_f16, mut o_f16_par)?
+            par_q8_matmul_t_into(1u64, n, k, x1.data, w_q8, mut s8, mut o_q8_par)?
+            par_q4_matmul_t_into(1u64, n, k, x1.data, w_q4, mut s4, mut o_q4_par)?
+        }
+    }
+    provide { std.tasks.PoolTasks } {
+        par_f16_matmul_t_into(1u64, n, k, x1.data, w_f16, mut o_f16_pool)?
+        par_q8_matmul_t_into(1u64, n, k, x1.data, w_q8, mut s8, mut o_q8_pool)?
+        par_q4_matmul_t_into(1u64, n, k, x1.data, w_q4, mut s4, mut o_q4_pool)?
+    }
+
+    for i in 0u64..n {
+        assert std.f32.abs(o_f16_seq[i] - o_fp32[i]) < 2.0e-2f32
+        assert o_f16_seq[i] == o_f16_par[i]
+        assert o_f16_seq[i] == o_f16_pool[i]
+        assert o_q8_seq[i] == o_q8_pre[i]
+        assert o_q8_seq[i] == o_q8_par[i]
+        assert o_q8_seq[i] == o_q8_pool[i]
+        assert o_q4_seq[i] == o_q4_pre[i]
+        assert o_q4_seq[i] == o_q4_par[i]
+        assert o_q4_seq[i] == o_q4_pool[i]
+    }
+    assert measure_quant_error(o_fp32, o_q8_seq, w_q8.bytes()).sqnr_db > 35.0f32
+    assert measure_quant_error(o_fp32, o_q4_seq, w_q4.bytes()).sqnr_db > 15.0f32
+
+    // 2. Prefill m == 5 GEMM parity across F16, Q8_0, Q4_0
+    let m5: u64 = 5u64
+    let x5 = marrow_core.Tensor.randn(marrow_core.Shape.d2(m5, k), 0.0f32, 0.5f32, mut rng)
+    let p_f16_seq = Vec.filled<f32>(m5 * n, 0.0f32)
+    let p_f16_par = Vec.filled<f32>(m5 * n, 0.0f32)
+    let p_q8_seq = Vec.filled<f32>(m5 * n, 0.0f32)
+    let p_q8_par = Vec.filled<f32>(m5 * n, 0.0f32)
+    let p_q4_seq = Vec.filled<f32>(m5 * n, 0.0f32)
+    let p_q4_par = Vec.filled<f32>(m5 * n, 0.0f32)
+
+    f16_matmul_t_into(m5, n, k, x5.data, w_f16, mut p_f16_seq)?
+    q8_matmul_t_into(m5, n, k, x5.data, w_q8, mut s8, mut p_q8_seq)?
+    q4_matmul_t_into(m5, n, k, x5.data, w_q4, mut s4, mut p_q4_seq)?
+    provide { std.tasks.Tasks.Deterministic } {
+        provide { WideQuantTasks } {
+            par_f16_matmul_t_into(m5, n, k, x5.data, w_f16, mut p_f16_par)?
+            par_q8_matmul_t_into(m5, n, k, x5.data, w_q8, mut s8, mut p_q8_par)?
+            par_q4_matmul_t_into(m5, n, k, x5.data, w_q4, mut s4, mut p_q4_par)?
+        }
+    }
+    for i in 0u64..(m5 * n) {
+        assert p_f16_seq[i] == p_f16_par[i]
+        assert p_q8_seq[i] == p_q8_par[i]
+        assert p_q4_seq[i] == p_q4_par[i]
+    }
+
+    // 3. Steady-state zero heap allocations
+    let before = std.perf.heap_allocs()
+    f16_matmul_t_into(1u64, n, k, x1.data, w_f16, mut o_f16_seq)?
+    q8_quantize_acts(1u64, k, x1.data, mut s8)?
+    q8_gemv_prequant_into(n, k, w_q8, s8, mut o_q8_pre)?
+    q4_quantize_acts(1u64, k, x1.data, mut s4)?
+    q4_gemv_prequant_into(n, k, w_q4, s4, mut o_q4_pre)?
+    let after = std.perf.heap_allocs()
+    assert after == before
+}
+

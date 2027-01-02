@@ -298,3 +298,160 @@ test "flash attention bwd validates all input buffer lengths" {
     }
     assert failed_lse
 }
+
+test "rope cache matches trigonometric formula for interleaved and neox layouts" {
+    let cache = RopeCache.new(16u64, 16u64, 500000.0)
+    let rng = std.rand.seeded(777u64)
+    let x_inter = Tensor.randn(Shape.d2(2u64, 16u64), 0.0f32, 0.5f32, mut rng)
+    let x_ref = x_inter.data.clone()
+    let pos: u64 = 7u64
+    cache.apply_pos(mut x_inter.data, 2u64, pos, false)?
+    // Verify against direct trig formula
+    for h in 0u64..2u64 {
+        for pair in 0u64..8u64 {
+            let freq = 1.0 / std.f64.pow(500000.0, (2u64 * pair).to_f64() / 16.0)
+            let ang = pos.to_f64() * freq
+            let c = std.f64.cos(ang).to_f32()
+            let s = std.f64.sin(ang).to_f32()
+            let off = h * 16u64 + pair * 2u64
+            let r0 = x_ref[off] * c - x_ref[off + 1u64] * s
+            let r1 = x_ref[off] * s + x_ref[off + 1u64] * c
+            assert std.f32.abs(x_inter.data[off] - r0) < 1.0e-5f32
+            assert std.f32.abs(x_inter.data[off + 1u64] - r1) < 1.0e-5f32
+        }
+    }
+
+    // NeoX half-split layout
+    let x_neox = Tensor.randn(Shape.d2(2u64, 16u64), 0.0f32, 0.5f32, mut rng)
+    let n_ref = x_neox.data.clone()
+    cache.apply_pos(mut x_neox.data, 2u64, pos, true)?
+    for h in 0u64..2u64 {
+        for pair in 0u64..8u64 {
+            let freq = 1.0 / std.f64.pow(500000.0, (2u64 * pair).to_f64() / 16.0)
+            let ang = pos.to_f64() * freq
+            let c = std.f64.cos(ang).to_f32()
+            let s = std.f64.sin(ang).to_f32()
+            let base = h * 16u64
+            let r0 = n_ref[base + pair] * c - n_ref[base + 8u64 + pair] * s
+            let r1 = n_ref[base + pair] * s + n_ref[base + 8u64 + pair] * c
+            assert std.f32.abs(x_neox.data[base + pair] - r0) < 1.0e-5f32
+            assert std.f32.abs(x_neox.data[base + 8u64 + pair] - r1) < 1.0e-5f32
+        }
+    }
+}
+
+test "decode gqa f32 and f16 match full flash attention and allocate zero bytes" {
+    let rng = std.rand.seeded(888u64)
+    let n_heads: u64 = 8u64
+    let n_kv_heads: u64 = 2u64
+    let kv_mul = n_heads / n_kv_heads
+    let max_seq: u64 = 64u64
+    let kv_len: u64 = 48u64
+    let hd: u64 = 32u64
+
+    let q_all = Tensor.randn(Shape.d3(n_heads, kv_len, hd), 0.0f32, 0.4f32, mut rng)
+    let k_kv = Tensor.randn(Shape.d3(n_kv_heads, kv_len, hd), 0.0f32, 0.4f32, mut rng)
+    let v_kv = Tensor.randn(Shape.d3(n_kv_heads, kv_len, hd), 0.0f32, 0.4f32, mut rng)
+
+    // Expand KV heads to full MHA layout for pure_flash_attn_fwd reference
+    let k_full = Vec.filled<f32>(n_heads * kv_len * hd, 0.0f32)
+    let v_full = Vec.filled<f32>(n_heads * kv_len * hd, 0.0f32)
+    for h in 0u64..n_heads {
+        let kh = h / kv_mul
+        for t in 0u64..kv_len {
+            for d in 0u64..hd {
+                k_full[(h * kv_len + t) * hd + d] = k_kv.data[(kh * kv_len + t) * hd + d]
+                v_full[(h * kv_len + t) * hd + d] = v_kv.data[(kh * kv_len + t) * hd + d]
+            }
+        }
+    }
+    let out_full = Vec.filled<f32>(n_heads * kv_len * hd, 0.0f32)
+    let lse_full = Vec.filled<f32>(n_heads * kv_len, 0.0f32)
+    pure_flash_attn_fwd(n_heads, kv_len, hd, true, q_all.data, k_full, v_full, mut out_full, mut lse_full)?
+
+    // Pack head-major F32 & F16 KV caches [n_kv_heads, max_seq, hd] and extract last query
+    let k_cache_f32 = Vec.filled<f32>(n_kv_heads * max_seq * hd, 0.0f32)
+    let v_cache_f32 = Vec.filled<f32>(n_kv_heads * max_seq * hd, 0.0f32)
+    let k_cache_f16 = Vec.filled<u16>(n_kv_heads * max_seq * hd, 0u16)
+    let v_cache_f16 = Vec.filled<u16>(n_kv_heads * max_seq * hd, 0u16)
+    for kh in 0u64..n_kv_heads {
+        for t in 0u64..kv_len {
+            for d in 0u64..hd {
+                let src = (kh * kv_len + t) * hd + d
+                let dst = (kh * max_seq + t) * hd + d
+                k_cache_f32[dst] = k_kv.data[src]
+                v_cache_f32[dst] = v_kv.data[src]
+                k_cache_f16[dst] = k_kv.data[src].to_f16().to_bits()
+                v_cache_f16[dst] = v_kv.data[src].to_f16().to_bits()
+            }
+        }
+    }
+    let q_last = Vec.filled<f32>(n_heads * hd, 0.0f32)
+    for h in 0u64..n_heads {
+        for d in 0u64..hd {
+            q_last[h * hd + d] = q_all.data[(h * kv_len + (kv_len - 1u64)) * hd + d]
+        }
+    }
+
+    let out_f32 = Vec.filled<f32>(n_heads * hd, 0.0f32)
+    let out_f32_par = Vec.filled<f32>(n_heads * hd, 0.0f32)
+    let out_f16 = Vec.filled<f32>(n_heads * hd, 0.0f32)
+    let out_f16_par = Vec.filled<f32>(n_heads * hd, 0.0f32)
+
+    decode_gqa_f32(q_last, k_cache_f32, v_cache_f32, n_heads, n_kv_heads, max_seq, kv_len, hd, mut out_f32)?
+    decode_gqa_f16(q_last, k_cache_f16, v_cache_f16, n_heads, n_kv_heads, max_seq, kv_len, hd, mut out_f16)?
+    provide { std.tasks.Tasks.Deterministic } {
+        provide { WideTestTasks } {
+            par_decode_gqa_f32(q_last, k_cache_f32, v_cache_f32, n_heads, n_kv_heads, max_seq, kv_len, hd, mut out_f32_par)?
+            par_decode_gqa_f16(q_last, k_cache_f16, v_cache_f16, n_heads, n_kv_heads, max_seq, kv_len, hd, mut out_f16_par)?
+        }
+    }
+    for h in 0u64..n_heads {
+        for d in 0u64..hd {
+            let expected = out_full[(h * kv_len + (kv_len - 1u64)) * hd + d]
+            let idx = h * hd + d
+            assert std.f32.abs(out_f32[idx] - expected) < 1.0e-5f32
+            assert std.f32.abs(out_f32_par[idx] - expected) < 1.0e-5f32
+            assert std.f32.abs(out_f16[idx] - expected) < 2.0e-3f32
+            assert std.f32.abs(out_f16_par[idx] - out_f16[idx]) < 1.0e-6f32
+        }
+    }
+
+    let before = std.perf.heap_allocs()
+    decode_gqa_f32(q_last, k_cache_f32, v_cache_f32, n_heads, n_kv_heads, max_seq, kv_len, hd, mut out_f32)?
+    decode_gqa_f16(q_last, k_cache_f16, v_cache_f16, n_heads, n_kv_heads, max_seq, kv_len, hd, mut out_f16)?
+    let after = std.perf.heap_allocs()
+    assert after == before
+}
+
+test "parallel pure column-sharded m==1 gemv matches pure across beta and bias+act" {
+    let rng = std.rand.seeded(919u64)
+    let n: u64 = 517u64
+    let k: u64 = 256u64
+    let x = Tensor.randn(Shape.d2(1u64, k), 0.0f32, 0.5f32, mut rng)
+    let w = Tensor.randn(Shape.d2(n, k), 0.0f32, 0.4f32, mut rng)
+    let bias = Tensor.randn(Shape.d1(n), 0.0f32, 0.2f32, mut rng)
+    let c0 = Tensor.randn(Shape.d1(n), 0.0f32, 0.3f32, mut rng)
+
+    let out_pure = c0.data.clone()
+    let out_par = c0.data.clone()
+    let fused_pure = Vec.filled<f32>(n, 0.0f32)
+    let fused_par = Vec.filled<f32>(n, 0.0f32)
+
+    provide { Pure } {
+        Compute.matmul(1u64, n, k, x.data, w.data, mut out_pure, false, true, 0.5f32)?
+        Compute.fused_linear_bias_act(1u64, n, k, x.data, w.data, bias.data, true, true, .Relu, mut fused_pure)?
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        provide { WideTestTasks, ParallelPure } {
+            Compute.matmul(1u64, n, k, x.data, w.data, mut out_par, false, true, 0.5f32)?
+            Compute.fused_linear_bias_act(1u64, n, k, x.data, w.data, bias.data, true, true, .Relu, mut fused_par)?
+        }
+    }
+    for i in 0u64..n {
+        assert std.f32.abs(out_pure[i] - out_par[i]) < 1.0e-5f32
+        assert std.f32.abs(fused_pure[i] - fused_par[i]) < 1.0e-5f32
+    }
+}
+
+
