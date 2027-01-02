@@ -868,8 +868,10 @@ pub layer Pure: Compute {
 }
 
 priv const PAR_GEMM_FLOP_THRESHOLD: u64 = 2_097_152u64
+priv const PAR_GEMV_WORK_THRESHOLD: u64 = 131_072u64
 
-/// Multi-core pure-Blood SIMD provider using `std.tasks.run_workers` for row-sharded GEMM.
+/// Multi-core pure-Blood SIMD provider using `std.tasks.par_for_chunks_mut` for row-sharded GEMM
+/// and column-sharded `m == 1` NT GEMV (LLM decode).
 /// Callers opt in via `provide { std.tasks.PoolTasks, marrow_core.ParallelPure }`.
 pub layer ParallelPure: Compute needs { std.tasks.Tasks } {
     fn backend_stats() -> BackendStats {
@@ -902,6 +904,16 @@ pub layer ParallelPure: Compute needs { std.tasks.Tasks } {
             fail Error.BufferTooSmall { expected: k * n, actual: b.len() }
         }
         let max_w = std.tasks.Tasks.width()
+        if m == 1u64 && !trans_a && trans_b && max_w > 1u64 && n >= 16u64 && n * k >= PAR_GEMV_WORK_THRESHOLD {
+            let raw = (n + max_w - 1u64) / max_w
+            let chunk_cols = ((raw + 3u64) / 4u64) * 4u64
+            std.tasks.par_for_chunks_mut(mut out[0u64..n], chunk_cols, |chunk_idx: u64, mut out_chunk: [f32]| -> () {
+                let c0 = chunk_idx * chunk_cols
+                let c1 = c0 + out_chunk.len()
+                gemv_nt_cols(c0, c1, k, a, b, mut out_chunk, beta)
+            })
+            return
+        }
         let rows_w = m / GEMM_MR
         let workers = if max_w < rows_w { max_w } else { rows_w }
         if m >= 12u64 && m * n * k >= PAR_GEMM_FLOP_THRESHOLD && workers > 1u64 {
@@ -942,6 +954,17 @@ pub layer ParallelPure: Compute needs { std.tasks.Tasks } {
             fail Error.BufferTooSmall { expected: k * n, actual: w.len() }
         }
         let max_w = std.tasks.Tasks.width()
+        if m == 1u64 && trans_b && max_w > 1u64 && n >= 16u64 && n * k >= PAR_GEMV_WORK_THRESHOLD {
+            let raw = (n + max_w - 1u64) / max_w
+            let chunk_cols = ((raw + 3u64) / 4u64) * 4u64
+            std.tasks.par_for_chunks_mut(mut out[0u64..n], chunk_cols, |chunk_idx: u64, mut out_chunk: [f32]| -> () {
+                let c0 = chunk_idx * chunk_cols
+                let c1 = c0 + out_chunk.len()
+                gemv_nt_cols(c0, c1, k, x, w, mut out_chunk, 0.0f32)
+            })
+            apply_bias_act_inplace(1u64, n, bias, has_bias, act, mut out)
+            return
+        }
         let rows_w = m / GEMM_MR
         let workers = if max_w < rows_w { max_w } else { rows_w }
         if m >= 12u64 && m * n * k >= PAR_GEMM_FLOP_THRESHOLD && workers > 1u64 {

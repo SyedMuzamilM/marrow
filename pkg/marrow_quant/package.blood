@@ -5,6 +5,6 @@ Package {
     name: "marrow_quant"
     src: "."
     caps: []
-    test_caps: []
+    test_caps: [.Scheduler]
     deps: [Dep { name: "marrow_core" }]
 }

@@ -357,6 +357,83 @@ priv fn small_m_nt_rows(
     }
 }
 
+/// 4-row N-blocked FP32 GEMV for `m == 1`, `!trans_a && trans_b`:
+/// computes `out[0..(col_end - col_start)] = beta * out + a[0..k] @ b[col_start..col_end, 0..k]^T`.
+@overflow(wrap)
+pub fn gemv_nt_cols(
+    col_start: u64,
+    col_end: u64,
+    k: u64,
+    a: [f32],
+    b: [f32],
+    mut out: [f32],
+    beta: f32,
+) {
+    let z = std.simd.f32x8.splat(0.0f32)
+    let j = col_start
+    while j + 4u64 <= col_end {
+        let b0 = j * k
+        let b1 = (j + 1u64) * k
+        let b2 = (j + 2u64) * k
+        let b3 = (j + 3u64) * k
+        let s0 = z
+        let s1 = z
+        let s2 = z
+        let s3 = z
+        let p: u64 = 0u64
+        while p + 8u64 <= k {
+            let va = std.simd.f32x8.load_slice(a, p)
+            s0 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, b0 + p), s0)
+            s1 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, b1 + p), s1)
+            s2 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, b2 + p), s2)
+            s3 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, b3 + p), s3)
+            p += 8u64
+        }
+        let r0 = std.simd.f32x8.reduce_add(s0)
+        let r1 = std.simd.f32x8.reduce_add(s1)
+        let r2 = std.simd.f32x8.reduce_add(s2)
+        let r3 = std.simd.f32x8.reduce_add(s3)
+        while p < k {
+            let av = a[p]
+            r0 = std.f32.fma(av, b[b0 + p], r0)
+            r1 = std.f32.fma(av, b[b1 + p], r1)
+            r2 = std.f32.fma(av, b[b2 + p], r2)
+            r3 = std.f32.fma(av, b[b3 + p], r3)
+            p += 1u64
+        }
+        let o = j - col_start
+        if beta == 0.0f32 {
+            out[o] = r0
+            out[o + 1u64] = r1
+            out[o + 2u64] = r2
+            out[o + 3u64] = r3
+        } else if beta == 1.0f32 {
+            out[o] = out[o] + r0
+            out[o + 1u64] = out[o + 1u64] + r1
+            out[o + 2u64] = out[o + 2u64] + r2
+            out[o + 3u64] = out[o + 3u64] + r3
+        } else {
+            out[o] = out[o] * beta + r0
+            out[o + 1u64] = out[o + 1u64] * beta + r1
+            out[o + 2u64] = out[o + 2u64] * beta + r2
+            out[o + 3u64] = out[o + 3u64] * beta + r3
+        }
+        j += 4u64
+    }
+    while j < col_end {
+        let dot = simd_dot_f32(a, 0u64, b, j * k, k)
+        let o = j - col_start
+        if beta == 0.0f32 {
+            out[o] = dot
+        } else if beta == 1.0f32 {
+            out[o] = out[o] + dot
+        } else {
+            out[o] = out[o] * beta + dot
+        }
+        j += 1u64
+    }
+}
+
 /// Compute output rows `[r_start..r_end, 0..n]` of `out = beta * out + op(a) @ op(b)`.
 /// `out` must hold `(r_end - r_start) * n` floats (row `r_start` maps to offset `0`).
 pub fn pure_matmul_rows(
