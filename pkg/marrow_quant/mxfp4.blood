@@ -1,0 +1,429 @@
+/// OCP MXFP4 (Microscaling 4-bit Floating Point: E2M1 + shared E8M0 exponent per 32 weights).
+///
+/// Storage footprint per 32 elements:
+/// - 1 byte E8M0 shared exponent (`scale = 2^(e - 127)`, decoded in 1 bit-shift)
+/// - 16 bytes packed E2M1 nibbles (`{±0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6}`)
+/// - Total: 17 bytes / 32 weights = **4.25 bits/weight (7.53x smaller than FP32!)**
+///   vs Q4_0's 20 bytes / 32 weights = 5.00 bits/weight (6.40x).
+///
+/// Strictly `caps: []`, zero FFI, zero heap allocations during GEMV / GEMM inference.
+namespace marrow_quant
+
+/// OCP MXFP4 E2M1 4-bit floating-point decode table (index = [sign:1 | mag:3]).
+pub const MXFP4_E2M1_LUT: [f32; 16] = [
+    0.0f32, 0.5f32, 1.0f32, 1.5f32, 2.0f32, 3.0f32, 4.0f32, 6.0f32,
+    -0.0f32, -0.5f32, -1.0f32, -1.5f32, -2.0f32, -3.0f32, -4.0f32, -6.0f32,
+]
+
+/// Decode an OCP E8M0 shared scale byte (`0` => `0.0`, `1..254` => `2^(e - 127)`).
+@inline
+pub fn e8m0_to_f32(e: u8) -> f32 {
+    if e == 0u8 { return 0.0f32 }
+    let clamped = if e == 255u8 { 254u32 } else { e.to_u32() }
+    std.f32.from_bits(clamped << 23u32)
+}
+
+/// Encode a single float value normalized by the block's E8M0 scale into a 4-bit E2M1 nibble.
+@inline
+pub fn encode_e2m1_nibble(scaled: f32) -> u8 {
+    let sign_bit: u8 = if scaled < 0.0f32 { 8u8 } else { 0u8 }
+    let a = std.f32.abs(scaled)
+    let mag: u8 = if a < 0.25f32 {
+        0u8
+    } else if a < 0.75f32 {
+        1u8
+    } else if a < 1.25f32 {
+        2u8
+    } else if a < 1.75f32 {
+        3u8
+    } else if a < 2.5f32 {
+        4u8
+    } else if a < 3.5f32 {
+        5u8
+    } else if a < 5.0f32 {
+        6u8
+    } else {
+        7u8
+    }
+    sign_bit | mag
+}
+
+/// Choose the MSE-optimal OCP E8M0 exponent byte for a block `src[start..end]`.
+/// Tests the standard OCP exponent (`floor(log2(amax)) - 2`) and `+1` to avoid outlier clipping.
+priv fn choose_e8m0_block(src: [f32], start: u64, end: u64) -> u8 {
+    let amax: f32 = 0.0f32
+    for i in start..end {
+        let a = std.f32.abs(src[i])
+        if a > amax { amax = a }
+    }
+    if amax <= 1.0e-35f32 { return 0u8 }
+    let ratio = amax / 6.0f32
+    let bits = std.f32.to_bits(ratio)
+    let raw_exp = (bits >> 23u32) & 0xFFu32
+    let has_mant = (bits & 0x007FFFFFu32) != 0u32
+    let e_lo_u32 = if raw_exp < 1u32 { 1u32 } else if raw_exp > 253u32 { 253u32 } else { raw_exp }
+    let e_hi_u32 = if has_mant && e_lo_u32 < 254u32 { e_lo_u32 + 1u32 } else { e_lo_u32 }
+
+    if e_lo_u32 == e_hi_u32 {
+        return e_lo_u32.to_u8()
+    }
+
+    let e_lo = e_lo_u32.to_u8()
+    let e_hi = e_hi_u32.to_u8()
+    let s_lo = e8m0_to_f32(e_lo)
+    let inv_lo = 1.0f32 / s_lo
+    let s_hi = e8m0_to_f32(e_hi)
+    let inv_hi = 1.0f32 / s_hi
+
+    let err_lo: f64 = 0.0
+    let err_hi: f64 = 0.0
+    for i in start..end {
+        let v = src[i]
+        let r_lo = MXFP4_E2M1_LUT[encode_e2m1_nibble(v * inv_lo).to_u64()] * s_lo
+        let d_lo = (v - r_lo).to_f64()
+        err_lo = err_lo + d_lo * d_lo
+
+        let r_hi = MXFP4_E2M1_LUT[encode_e2m1_nibble(v * inv_hi).to_u64()] * s_hi
+        let d_hi = (v - r_hi).to_f64()
+        err_hi = err_hi + d_hi * d_hi
+    }
+    if err_lo <= err_hi { e_lo } else { e_hi }
+}
+
+/// OCP MXFP4 tensor (SoA layout: 1-byte E8M0 scales + 16-byte packed E2M1 blocks per 32 elements).
+pub struct Mxfp4Tensor {
+    pub shape: marrow_core.Shape
+    pub scales: Vec<u8>
+    pub packed: Vec<u8>
+}
+
+/// Quantize a contiguous FP32 slice into OCP MXFP4 (4.25 bits/weight).
+pub fn Mxfp4Tensor.quantize(shape: marrow_core.Shape, src: [f32]) -> Mxfp4Tensor fails { marrow_core.Error } {
+    let n = shape.numel()
+    if src.len() < n {
+        fail marrow_core.Error.BufferTooSmall { expected: n, actual: src.len() }
+    }
+    let num_blocks = (n + BLOCK_SIZE - 1u64) / BLOCK_SIZE
+    let scales: Vec<u8> = Vec.with_capacity<u8>(num_blocks)
+    let packed: Vec<u8> = Vec.filled<u8>(num_blocks * 16u64, 0u8)
+
+    for b in 0u64..num_blocks {
+        let start = b * BLOCK_SIZE
+        let end = if start + BLOCK_SIZE < n { start + BLOCK_SIZE } else { n }
+        let e = choose_e8m0_block(src, start, end)
+        scales.push(e)
+        let sc = e8m0_to_f32(e)
+        let inv = if sc > 0.0f32 { 1.0f32 / sc } else { 0.0f32 }
+        let pbase = b * 16u64
+        for pair in 0u64..16u64 {
+            let idx0 = start + pair * 2u64
+            let idx1 = idx0 + 1u64
+            let q0 = if idx0 < end { encode_e2m1_nibble(src[idx0] * inv) } else { 0u8 }
+            let q1 = if idx1 < end { encode_e2m1_nibble(src[idx1] * inv) } else { 0u8 }
+            packed[pbase + pair] = (q0 & 0x0Fu8) | ((q1 & 0x0Fu8) << 4u8)
+        }
+    }
+    Mxfp4Tensor { shape: shape, scales: move scales, packed: move packed }
+}
+
+/// Dequantize an `Mxfp4Tensor` back to FP32.
+pub fn Mxfp4Tensor.dequantize(q: Mxfp4Tensor) -> marrow_core.Tensor {
+    let n = q.shape.numel()
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let b = i / BLOCK_SIZE
+        let within = i % BLOCK_SIZE
+        let byte = q.packed[b * 16u64 + within / 2u64]
+        let nib = if (within & 1u64) == 0u64 { byte & 0x0Fu8 } else { (byte >> 4u8) & 0x0Fu8 }
+        out.push(MXFP4_E2M1_LUT[nib.to_u64()] * e8m0_to_f32(q.scales[b]))
+    }
+    marrow_core.Tensor { shape: q.shape, data: move out }
+}
+
+/// Exact storage size in bytes (17 bytes per 32 elements = 4.25 bits/weight).
+pub fn Mxfp4Tensor.bytes(q: Mxfp4Tensor) -> u64 {
+    q.scales.len() + q.packed.len()
+}
+
+/// Dequantize a single row `row` into `dst[0..cols]` with zero heap allocations.
+@overflow(wrap)
+pub fn Mxfp4Tensor.lookup_row_into(
+    q: Mxfp4Tensor,
+    row: u64,
+    cols: u64,
+    mut dst: [f32],
+) fails { marrow_core.Error } {
+    if cols % BLOCK_SIZE != 0u64 {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "Mxfp4Tensor.lookup_row_into requires cols % 32 == 0" }
+    }
+    let blocks_per_row = cols / BLOCK_SIZE
+    let half_k = blocks_per_row * 16u64
+    if dst.len() < cols || q.scales.len() < (row + 1u64) * blocks_per_row || q.packed.len() < (row + 1u64) * half_k {
+        fail marrow_core.Error.BufferTooSmall { expected: cols, actual: dst.len() }
+    }
+    let b_base = row * blocks_per_row
+    let p_base = row * half_k
+    for bk in 0u64..blocks_per_row {
+        let sc = e8m0_to_f32(q.scales[b_base + bk])
+        let p_off = p_base + bk * 16u64
+        let d_off = bk * BLOCK_SIZE
+        for pair in 0u64..16u64 {
+            let byte = q.packed[p_off + pair]
+            dst[d_off + pair * 2u64] = MXFP4_E2M1_LUT[(byte & 0x0Fu8).to_u64()] * sc
+            dst[d_off + pair * 2u64 + 1u64] = MXFP4_E2M1_LUT[((byte >> 4u8) & 0x0Fu8).to_u64()] * sc
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn unpack_mxfp4_8(packed: [u8], off: u64) -> simd<f32, 8> {
+    let b0 = packed[off].to_u64()
+    let b1 = packed[off + 1u64].to_u64()
+    let b2 = packed[off + 2u64].to_u64()
+    let b3 = packed[off + 3u64].to_u64()
+    std.simd.f32x8.from_array([
+        MXFP4_E2M1_LUT[b0 & 0x0Fu64], MXFP4_E2M1_LUT[(b0 >> 4u64) & 0x0Fu64],
+        MXFP4_E2M1_LUT[b1 & 0x0Fu64], MXFP4_E2M1_LUT[(b1 >> 4u64) & 0x0Fu64],
+        MXFP4_E2M1_LUT[b2 & 0x0Fu64], MXFP4_E2M1_LUT[(b2 >> 4u64) & 0x0Fu64],
+        MXFP4_E2M1_LUT[b3 & 0x0Fu64], MXFP4_E2M1_LUT[(b3 >> 4u64) & 0x0Fu64],
+    ])
+}
+
+/// 4-row N-blocked MXFP4 GEMV (`m == 1`) for output columns `[col_start..col_end)`.
+/// Reuses each 32-float input block across 4 output rows in SIMD registers (`f32x8.fma`).
+@overflow(wrap)
+pub fn mxfp4_gemv_cols(
+    col_start: u64,
+    col_end: u64,
+    k: u64,
+    x: [f32],
+    w: Mxfp4Tensor,
+    mut out: [f32],
+) {
+    let blocks_per_row = k / BLOCK_SIZE
+    let half_k = blocks_per_row * 16u64
+    let col = col_start
+    while col + 4u64 <= col_end {
+        let wb0 = col * blocks_per_row
+        let wb1 = (col + 1u64) * blocks_per_row
+        let wb2 = (col + 2u64) * blocks_per_row
+        let wb3 = (col + 3u64) * blocks_per_row
+        let wp0 = col * half_k
+        let wp1 = (col + 1u64) * half_k
+        let wp2 = (col + 2u64) * half_k
+        let wp3 = (col + 3u64) * half_k
+
+        let acc0: f32 = 0.0f32
+        let acc1: f32 = 0.0f32
+        let acc2: f32 = 0.0f32
+        let acc3: f32 = 0.0f32
+
+        for bk in 0u64..blocks_per_row {
+            let k_off = bk * BLOCK_SIZE
+            let p_off = bk * 16u64
+            let x0 = std.simd.f32x8.load_slice(x, k_off)
+            let x1 = std.simd.f32x8.load_slice(x, k_off + 8u64)
+            let x2 = std.simd.f32x8.load_slice(x, k_off + 16u64)
+            let x3 = std.simd.f32x8.load_slice(x, k_off + 24u64)
+
+            let s0 = std.simd.f32x8.mul(x0, unpack_mxfp4_8(w.packed, wp0 + p_off))
+            s0 = std.simd.f32x8.fma(x1, unpack_mxfp4_8(w.packed, wp0 + p_off + 4u64), s0)
+            s0 = std.simd.f32x8.fma(x2, unpack_mxfp4_8(w.packed, wp0 + p_off + 8u64), s0)
+            s0 = std.simd.f32x8.fma(x3, unpack_mxfp4_8(w.packed, wp0 + p_off + 12u64), s0)
+            acc0 = std.f32.fma(e8m0_to_f32(w.scales[wb0 + bk]), std.simd.f32x8.reduce_add(s0), acc0)
+
+            let s1 = std.simd.f32x8.mul(x0, unpack_mxfp4_8(w.packed, wp1 + p_off))
+            s1 = std.simd.f32x8.fma(x1, unpack_mxfp4_8(w.packed, wp1 + p_off + 4u64), s1)
+            s1 = std.simd.f32x8.fma(x2, unpack_mxfp4_8(w.packed, wp1 + p_off + 8u64), s1)
+            s1 = std.simd.f32x8.fma(x3, unpack_mxfp4_8(w.packed, wp1 + p_off + 12u64), s1)
+            acc1 = std.f32.fma(e8m0_to_f32(w.scales[wb1 + bk]), std.simd.f32x8.reduce_add(s1), acc1)
+
+            let s2 = std.simd.f32x8.mul(x0, unpack_mxfp4_8(w.packed, wp2 + p_off))
+            s2 = std.simd.f32x8.fma(x1, unpack_mxfp4_8(w.packed, wp2 + p_off + 4u64), s2)
+            s2 = std.simd.f32x8.fma(x2, unpack_mxfp4_8(w.packed, wp2 + p_off + 8u64), s2)
+            s2 = std.simd.f32x8.fma(x3, unpack_mxfp4_8(w.packed, wp2 + p_off + 12u64), s2)
+            acc2 = std.f32.fma(e8m0_to_f32(w.scales[wb2 + bk]), std.simd.f32x8.reduce_add(s2), acc2)
+
+            let s3 = std.simd.f32x8.mul(x0, unpack_mxfp4_8(w.packed, wp3 + p_off))
+            s3 = std.simd.f32x8.fma(x1, unpack_mxfp4_8(w.packed, wp3 + p_off + 4u64), s3)
+            s3 = std.simd.f32x8.fma(x2, unpack_mxfp4_8(w.packed, wp3 + p_off + 8u64), s3)
+            s3 = std.simd.f32x8.fma(x3, unpack_mxfp4_8(w.packed, wp3 + p_off + 12u64), s3)
+            acc3 = std.f32.fma(e8m0_to_f32(w.scales[wb3 + bk]), std.simd.f32x8.reduce_add(s3), acc3)
+        }
+        let o = col - col_start
+        out[o] = acc0
+        out[o + 1u64] = acc1
+        out[o + 2u64] = acc2
+        out[o + 3u64] = acc3
+        col += 4u64
+    }
+    while col < col_end {
+        let wb0 = col * blocks_per_row
+        let wp0 = col * half_k
+        let acc0: f32 = 0.0f32
+        for bk in 0u64..blocks_per_row {
+            let k_off = bk * BLOCK_SIZE
+            let p_off = wp0 + bk * 16u64
+            let s0 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, k_off), unpack_mxfp4_8(w.packed, p_off))
+            s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, k_off + 8u64), unpack_mxfp4_8(w.packed, p_off + 4u64), s0)
+            s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, k_off + 16u64), unpack_mxfp4_8(w.packed, p_off + 8u64), s0)
+            s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, k_off + 24u64), unpack_mxfp4_8(w.packed, p_off + 12u64), s0)
+            acc0 = std.f32.fma(e8m0_to_f32(w.scales[wb0 + bk]), std.simd.f32x8.reduce_add(s0), acc0)
+        }
+        out[col - col_start] = acc0
+        col += 1u64
+    }
+}
+
+/// 4-row M-blocked MXFP4 MatMul over rows `[r_start..r_end)` -> `out[(r - r_start)*n + col]`.
+@overflow(wrap)
+priv fn mxfp4_matmul_rows(
+    r_start: u64,
+    r_end: u64,
+    n: u64,
+    k: u64,
+    x: [f32],
+    w: Mxfp4Tensor,
+    mut out: [f32],
+) {
+    let blocks_per_row = k / BLOCK_SIZE
+    let half_k = blocks_per_row * 16u64
+    let r = r_start
+    while r + 4u64 <= r_end {
+        let x0 = r * k
+        let x1 = (r + 1u64) * k
+        let x2 = (r + 2u64) * k
+        let x3 = (r + 3u64) * k
+        let o0 = (r - r_start) * n
+        let o1 = (r - r_start + 1u64) * n
+        let o2 = (r - r_start + 2u64) * n
+        let o3 = (r - r_start + 3u64) * n
+        for col in 0u64..n {
+            let wb = col * blocks_per_row
+            let wp = col * half_k
+            let acc0: f32 = 0.0f32
+            let acc1: f32 = 0.0f32
+            let acc2: f32 = 0.0f32
+            let acc3: f32 = 0.0f32
+            for bk in 0u64..blocks_per_row {
+                let ws = e8m0_to_f32(w.scales[wb + bk])
+                let p_off = wp + bk * 16u64
+                let k_off = bk * BLOCK_SIZE
+                let w0 = unpack_mxfp4_8(w.packed, p_off)
+                let w1 = unpack_mxfp4_8(w.packed, p_off + 4u64)
+                let w2 = unpack_mxfp4_8(w.packed, p_off + 8u64)
+                let w3 = unpack_mxfp4_8(w.packed, p_off + 12u64)
+
+                let s0 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, x0 + k_off), w0)
+                s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x0 + k_off + 8u64), w1, s0)
+                s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x0 + k_off + 16u64), w2, s0)
+                s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x0 + k_off + 24u64), w3, s0)
+                acc0 = std.f32.fma(ws, std.simd.f32x8.reduce_add(s0), acc0)
+
+                let s1 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, x1 + k_off), w0)
+                s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x1 + k_off + 8u64), w1, s1)
+                s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x1 + k_off + 16u64), w2, s1)
+                s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x1 + k_off + 24u64), w3, s1)
+                acc1 = std.f32.fma(ws, std.simd.f32x8.reduce_add(s1), acc1)
+
+                let s2 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, x2 + k_off), w0)
+                s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x2 + k_off + 8u64), w1, s2)
+                s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x2 + k_off + 16u64), w2, s2)
+                s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x2 + k_off + 24u64), w3, s2)
+                acc2 = std.f32.fma(ws, std.simd.f32x8.reduce_add(s2), acc2)
+
+                let s3 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, x3 + k_off), w0)
+                s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x3 + k_off + 8u64), w1, s3)
+                s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x3 + k_off + 16u64), w2, s3)
+                s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x3 + k_off + 24u64), w3, s3)
+                acc3 = std.f32.fma(ws, std.simd.f32x8.reduce_add(s3), acc3)
+            }
+            out[o0 + col] = acc0
+            out[o1 + col] = acc1
+            out[o2 + col] = acc2
+            out[o3 + col] = acc3
+        }
+        r += 4u64
+    }
+    while r < r_end {
+        let x0 = r * k
+        let o0 = (r - r_start) * n
+        mxfp4_gemv_cols(0u64, n, k, x[x0..(x0 + k)], w, mut out[o0..(o0 + n)])
+        r += 1u64
+    }
+}
+
+/// Zero-alloc MXFP4 dequant-fused MatMul: `out[m, n] = x[m, k] @ w[n, k]^T`.
+pub fn mxfp4_matmul_t_into(
+    m: u64,
+    n: u64,
+    k: u64,
+    x: [f32],
+    w: Mxfp4Tensor,
+    mut out: [f32],
+) fails { marrow_core.Error } {
+    if k % BLOCK_SIZE != 0u64 {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "mxfp4_matmul_t_into requires k % 32 == 0" }
+    }
+    if x.len() < m * k || out.len() < m * n {
+        fail marrow_core.Error.BufferTooSmall { expected: m * n, actual: out.len() }
+    }
+    let blocks_per_row = k / BLOCK_SIZE
+    let half_k = blocks_per_row * 16u64
+    if w.scales.len() < n * blocks_per_row || w.packed.len() < n * half_k {
+        fail marrow_core.Error.BufferTooSmall { expected: n * half_k, actual: w.packed.len() }
+    }
+    if m == 0u64 || n == 0u64 { return }
+    if m == 1u64 {
+        mxfp4_gemv_cols(0u64, n, k, x, w, mut out)
+        return
+    }
+    mxfp4_matmul_rows(0u64, m, n, k, x, w, mut out)
+}
+
+/// Multi-core MXFP4 dequant-fused GEMV / GEMM (`out[m, n] = x[m, k] @ w[n, k]^T`, zero allocs).
+pub fn par_mxfp4_matmul_t_into(
+    m: u64,
+    n: u64,
+    k: u64,
+    x: [f32],
+    w: Mxfp4Tensor,
+    mut out: [f32],
+) needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    if k % BLOCK_SIZE != 0u64 {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "par_mxfp4_matmul_t_into requires k % 32 == 0" }
+    }
+    if x.len() < m * k || out.len() < m * n {
+        fail marrow_core.Error.BufferTooSmall { expected: m * n, actual: out.len() }
+    }
+    let blocks_per_row = k / BLOCK_SIZE
+    let half_k = blocks_per_row * 16u64
+    if w.scales.len() < n * blocks_per_row || w.packed.len() < n * half_k {
+        fail marrow_core.Error.BufferTooSmall { expected: n * half_k, actual: w.packed.len() }
+    }
+    if m == 0u64 || n == 0u64 { return }
+
+    let max_w = std.tasks.Tasks.width()
+    if m == 1u64 && max_w > 1u64 && n >= 16u64 && n * k >= PAR_QUANT_WORK_THRESHOLD {
+        let raw = (n + max_w - 1u64) / max_w
+        let chunk_cols = ((raw + 3u64) / 4u64) * 4u64
+        std.tasks.par_for_chunks_mut(mut out[0u64..n], chunk_cols, |chunk_idx: u64, mut out_chunk: [f32]| -> () {
+            let c0 = chunk_idx * chunk_cols
+            let c1 = c0 + out_chunk.len()
+            mxfp4_gemv_cols(c0, c1, k, x, w, mut out_chunk)
+        })
+        return
+    }
+    if m > 1u64 && max_w > 1u64 && m * n * k >= PAR_QUANT_WORK_THRESHOLD {
+        let workers = if max_w < m { max_w } else { m }
+        let chunk_rows = (m + workers - 1u64) / workers
+        std.tasks.par_for_chunks_mut(mut out[0u64..(m * n)], chunk_rows * n, |chunk_idx: u64, mut out_chunk: [f32]| -> () {
+            let r0 = chunk_idx * chunk_rows
+            let rows_c = out_chunk.len() / n
+            mxfp4_matmul_rows(r0, r0 + rows_c, n, k, x, w, mut out_chunk)
+        })
+        return
+    }
+    mxfp4_matmul_t_into(m, n, k, x, w, mut out)?
+}

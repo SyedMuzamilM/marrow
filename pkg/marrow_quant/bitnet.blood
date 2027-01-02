@@ -1,0 +1,353 @@
+/// BitNet b1.58 Ternary (`{-1, 0, +1}`) Quantization + Multiply-Free TL1 LUT Kernels (`caps: []`).
+///
+/// Implements Microsoft BitNet b1.58 absmean ternary quantization with:
+/// - **2-bit packed runtime storage** (`TernaryTensor`, 4 trits/byte = 2.0 bpw + 1 f32 per-row
+///   scale => **~15.5x smaller than FP32**!).
+/// - **BitNet.cpp TL1-style LUT GEMV** (`ternary_lut_gemv_cols`, `ternary_matmul_t_into`):
+///   Precomputes a tiny 16-entry sum table per 2 input activations so the entire matrix-vector
+///   inner loop executes with **ZERO floating-point multiplications** (pure table lookups + adds)!
+/// - **Base-3 ultra-compact 5-trit/byte codec** (`pack_trits_base3` / `unpack_trits_base3`):
+///   Packs 5 ternary weights (`3^5 = 243 <= 256`) into 1 byte = **1.60 bits/weight (true b1.58)**
+///   for checkpoint / disk transport.
+namespace marrow_quant
+
+/// BitNet 2-bit trit encoding inside packed bytes:
+/// - `0` (`0b00`) => `0`
+/// - `1` (`0b01`) => `+1`
+/// - `2` (`0b10`) => `-1`
+pub const TRIT_ZERO: u8 = 0u8
+pub const TRIT_POS: u8  = 1u8
+pub const TRIT_NEG: u8  = 2u8
+
+/// Ternary weight tensor (`[rows, cols]` where `cols % 4 == 0`).
+/// Each row has 1 absmean scale `gamma_r = mean(|W[r, :]|)` and `cols / 4` packed bytes.
+pub struct TernaryTensor {
+    pub shape: marrow_core.Shape
+    pub rows: u64
+    pub cols: u64
+    pub row_scales: Vec<f32>
+    pub packed: Vec<u8>
+}
+
+/// Absmean BitNet b1.58 quantization of a 2D weight matrix `[rows, cols]` (`cols % 4 == 0`).
+pub fn TernaryTensor.quantize(rows: u64, cols: u64, src: [f32]) -> TernaryTensor fails { marrow_core.Error } {
+    if cols == 0u64 || (cols % 4u64) != 0u64 {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "TernaryTensor requires cols > 0 and cols % 4 == 0" }
+    }
+    let total = rows * cols
+    if src.len() < total {
+        fail marrow_core.Error.BufferTooSmall { expected: total, actual: src.len() }
+    }
+    let bytes_per_row = cols / 4u64
+    let row_scales: Vec<f32> = Vec.with_capacity<f32>(rows)
+    let packed: Vec<u8> = Vec.filled<u8>(rows * bytes_per_row, 0u8)
+
+    for r in 0u64..rows {
+        let base = r * cols
+        let abs_sum: f64 = 0.0
+        for c in 0u64..cols {
+            abs_sum = abs_sum + std.f32.abs(src[base + c]).to_f64()
+        }
+        let gamma = (abs_sum / cols.to_f64()).to_f32()
+        row_scales.push(gamma)
+        let inv = if gamma > 1.0e-12f32 { 1.0f32 / gamma } else { 0.0f32 }
+        let pbase = r * bytes_per_row
+        for bi in 0u64..bytes_per_row {
+            let c0 = base + bi * 4u64
+            let b: u8 = 0u8
+            for lane in 0u64..4u64 {
+                let scaled = src[c0 + lane] * inv
+                let code: u8 = if scaled >= 0.5f32 {
+                    TRIT_POS
+                } else if scaled <= -0.5f32 {
+                    TRIT_NEG
+                } else {
+                    TRIT_ZERO
+                }
+                b = b | (code << (lane * 2u64).to_u8())
+            }
+            packed[pbase + bi] = b
+        }
+    }
+    TernaryTensor {
+        shape: marrow_core.Shape.d2(rows, cols),
+        rows: rows,
+        cols: cols,
+        row_scales: move row_scales,
+        packed: move packed,
+    }
+}
+
+/// Decode a single 2-bit trit code to `{-1.0, 0.0, +1.0}`.
+@inline
+priv fn trit_code_to_f32(code: u8) -> f32 {
+    if code == TRIT_POS { 1.0f32 } else if code == TRIT_NEG { -1.0f32 } else { 0.0f32 }
+}
+
+/// Dequantize a `TernaryTensor` back to FP32.
+pub fn TernaryTensor.dequantize(t: TernaryTensor) -> marrow_core.Tensor {
+    let bytes_per_row = t.cols / 4u64
+    let out: Vec<f32> = Vec.with_capacity<f32>(t.rows * t.cols)
+    for r in 0u64..t.rows {
+        let sc = t.row_scales[r]
+        let pbase = r * bytes_per_row
+        for bi in 0u64..bytes_per_row {
+            let b = t.packed[pbase + bi]
+            out.push(trit_code_to_f32(b & 3u8) * sc)
+            out.push(trit_code_to_f32((b >> 2u8) & 3u8) * sc)
+            out.push(trit_code_to_f32((b >> 4u8) & 3u8) * sc)
+            out.push(trit_code_to_f32((b >> 6u8) & 3u8) * sc)
+        }
+    }
+    marrow_core.Tensor { shape: t.shape, data: move out }
+}
+
+/// Dequantize a single row `row` into `dst[0..cols]` with zero heap allocations.
+@overflow(wrap)
+pub fn TernaryTensor.lookup_row_into(
+    t: TernaryTensor,
+    row: u64,
+    mut dst: [f32],
+) fails { marrow_core.Error } {
+    if row >= t.rows {
+        fail marrow_core.Error.IndexOutOfBounds { index: row, len: t.rows }
+    }
+    if dst.len() < t.cols {
+        fail marrow_core.Error.BufferTooSmall { expected: t.cols, actual: dst.len() }
+    }
+    let bytes_per_row = t.cols / 4u64
+    let sc = t.row_scales[row]
+    let pbase = row * bytes_per_row
+    for bi in 0u64..bytes_per_row {
+        let b = t.packed[pbase + bi]
+        let c = bi * 4u64
+        dst[c] = trit_code_to_f32(b & 3u8) * sc
+        dst[c + 1u64] = trit_code_to_f32((b >> 2u8) & 3u8) * sc
+        dst[c + 2u64] = trit_code_to_f32((b >> 4u8) & 3u8) * sc
+        dst[c + 3u64] = trit_code_to_f32((b >> 6u8) & 3u8) * sc
+    }
+}
+
+/// Runtime storage size in bytes (~2.0 bits/weight + 4 bytes/row).
+pub fn TernaryTensor.bytes(t: TernaryTensor) -> u64 {
+    t.row_scales.len() * 4u64 + t.packed.len()
+}
+
+/// Pre-allocated BitNet TL1 activation lookup table scratch (`16 floats per 2 activations`).
+/// Allows zero-allocation, multiply-free LUT GEMV shared across `Wq/Wk/Wv` and `W_gate/W_up`!
+pub struct TernaryLutScratch {
+    pub max_k: u64
+    /// `lut[(k / 2) * 16]`: for each activation pair `(x0, x1)`, `lut[pair*16 + nibble] = t0*x0 + t1*x1`.
+    pub lut: Vec<f32>
+}
+
+pub fn TernaryLutScratch.new(max_k: u64) -> TernaryLutScratch {
+    let pairs = (max_k + 1u64) / 2u64
+    TernaryLutScratch {
+        max_k: max_k,
+        lut: Vec.filled<f32>(pairs * 16u64, 0.0f32),
+    }
+}
+
+/// Populate the TL1 2-trit sum lookup table for activation vector `x[0..k]` (`k % 4 == 0`, 0 allocs).
+/// Uses ONLY additions and negations — zero multiplications!
+@overflow(wrap)
+pub fn ternary_build_lut(k: u64, x: [f32], mut scratch: TernaryLutScratch) fails { marrow_core.Error } {
+    if k % 4u64 != 0u64 {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "ternary_build_lut requires k % 4 == 0" }
+    }
+    if x.len() < k || scratch.max_k < k {
+        fail marrow_core.Error.BufferTooSmall { expected: k, actual: scratch.max_k }
+    }
+    let pairs = k / 2u64
+    for p in 0u64..pairs {
+        let x0 = x[p * 2u64]
+        let x1 = x[p * 2u64 + 1u64]
+        let o = p * 16u64
+        scratch.lut[o + 0u64] = 0.0f32
+        scratch.lut[o + 1u64] = x0
+        scratch.lut[o + 2u64] = -x0
+        scratch.lut[o + 3u64] = 0.0f32
+        scratch.lut[o + 4u64] = x1
+        scratch.lut[o + 5u64] = x0 + x1
+        scratch.lut[o + 6u64] = x1 - x0
+        scratch.lut[o + 7u64] = 0.0f32
+        scratch.lut[o + 8u64] = -x1
+        scratch.lut[o + 9u64] = x0 - x1
+        scratch.lut[o + 10u64] = -(x0 + x1)
+        scratch.lut[o + 11u64] = 0.0f32
+        scratch.lut[o + 12u64] = 0.0f32
+        scratch.lut[o + 13u64] = 0.0f32
+        scratch.lut[o + 14u64] = 0.0f32
+        scratch.lut[o + 15u64] = 0.0f32
+    }
+}
+
+/// 4-row N-blocked multiply-free BitNet TL1 LUT GEMV for output rows `[col_start..col_end)`.
+/// Inner loop performs ZERO floating-point multiplications — only nibble shifts, LUT loads, and adds!
+/// One final multiply per output row applies `w.row_scales[row]`.
+@overflow(wrap)
+pub fn ternary_lut_gemv_cols(
+    col_start: u64,
+    col_end: u64,
+    k: u64,
+    w: TernaryTensor,
+    scratch: TernaryLutScratch,
+    mut out: [f32],
+) {
+    let bpr = k / 4u64
+    let col = col_start
+    while col + 4u64 <= col_end {
+        let p0 = col * bpr
+        let p1 = (col + 1u64) * bpr
+        let p2 = (col + 2u64) * bpr
+        let p3 = (col + 3u64) * bpr
+        let acc0: f32 = 0.0f32
+        let acc1: f32 = 0.0f32
+        let acc2: f32 = 0.0f32
+        let acc3: f32 = 0.0f32
+
+        for bi in 0u64..bpr {
+            let l_lo = bi * 32u64
+            let l_hi = l_lo + 16u64
+
+            let b0 = w.packed[p0 + bi].to_u64()
+            acc0 = acc0 + scratch.lut[l_lo + (b0 & 0x0Fu64)] + scratch.lut[l_hi + ((b0 >> 4u64) & 0x0Fu64)]
+
+            let b1 = w.packed[p1 + bi].to_u64()
+            acc1 = acc1 + scratch.lut[l_lo + (b1 & 0x0Fu64)] + scratch.lut[l_hi + ((b1 >> 4u64) & 0x0Fu64)]
+
+            let b2 = w.packed[p2 + bi].to_u64()
+            acc2 = acc2 + scratch.lut[l_lo + (b2 & 0x0Fu64)] + scratch.lut[l_hi + ((b2 >> 4u64) & 0x0Fu64)]
+
+            let b3 = w.packed[p3 + bi].to_u64()
+            acc3 = acc3 + scratch.lut[l_lo + (b3 & 0x0Fu64)] + scratch.lut[l_hi + ((b3 >> 4u64) & 0x0Fu64)]
+        }
+        let o = col - col_start
+        out[o] = acc0 * w.row_scales[col]
+        out[o + 1u64] = acc1 * w.row_scales[col + 1u64]
+        out[o + 2u64] = acc2 * w.row_scales[col + 2u64]
+        out[o + 3u64] = acc3 * w.row_scales[col + 3u64]
+        col += 4u64
+    }
+    while col < col_end {
+        let p0 = col * bpr
+        let acc0: f32 = 0.0f32
+        for bi in 0u64..bpr {
+            let l_lo = bi * 32u64
+            let l_hi = l_lo + 16u64
+            let b0 = w.packed[p0 + bi].to_u64()
+            acc0 = acc0 + scratch.lut[l_lo + (b0 & 0x0Fu64)] + scratch.lut[l_hi + ((b0 >> 4u64) & 0x0Fu64)]
+        }
+        out[col - col_start] = acc0 * w.row_scales[col]
+        col += 1u64
+    }
+}
+
+/// Zero-alloc BitNet b1.58 TL1 LUT MatMul: `out[m, n] = x[m, k] @ w[n, k]^T`.
+pub fn ternary_matmul_t_into(
+    m: u64,
+    n: u64,
+    k: u64,
+    x: [f32],
+    w: TernaryTensor,
+    mut scratch: TernaryLutScratch,
+    mut out: [f32],
+) fails { marrow_core.Error } {
+    if k % 4u64 != 0u64 || w.cols != k || w.rows < n {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "ternary_matmul_t_into dimension mismatch" }
+    }
+    if x.len() < m * k || out.len() < m * n || scratch.max_k < k {
+        fail marrow_core.Error.BufferTooSmall { expected: m * n, actual: out.len() }
+    }
+    if m == 0u64 || n == 0u64 { return }
+    for r in 0u64..m {
+        let x_off = r * k
+        let o_off = r * n
+        ternary_build_lut(k, x[x_off..(x_off + k)], mut scratch)?
+        ternary_lut_gemv_cols(0u64, n, k, w, scratch, mut out[o_off..(o_off + n)])
+    }
+}
+
+/// Multi-core BitNet b1.58 TL1 LUT MatMul (`out[m, n] = x[m, k] @ w[n, k]^T`, zero allocs).
+pub fn par_ternary_matmul_t_into(
+    m: u64,
+    n: u64,
+    k: u64,
+    x: [f32],
+    w: TernaryTensor,
+    mut scratch: TernaryLutScratch,
+    mut out: [f32],
+) needs { std.tasks.Tasks } fails { marrow_core.Error } {
+    if k % 4u64 != 0u64 || w.cols != k || w.rows < n {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "par_ternary_matmul_t_into dimension mismatch" }
+    }
+    if x.len() < m * k || out.len() < m * n || scratch.max_k < k {
+        fail marrow_core.Error.BufferTooSmall { expected: m * n, actual: out.len() }
+    }
+    if m == 0u64 || n == 0u64 { return }
+
+    let max_w = std.tasks.Tasks.width()
+    if max_w > 1u64 && n >= 16u64 && n * k >= PAR_QUANT_WORK_THRESHOLD {
+        let raw = (n + max_w - 1u64) / max_w
+        let chunk_cols = ((raw + 3u64) / 4u64) * 4u64
+        for r in 0u64..m {
+            let x_off = r * k
+            let o_off = r * n
+            ternary_build_lut(k, x[x_off..(x_off + k)], mut scratch)?
+            std.tasks.par_for_chunks_mut(mut out[o_off..(o_off + n)], chunk_cols, |chunk_idx: u64, mut out_chunk: [f32]| -> () {
+                let c0 = chunk_idx * chunk_cols
+                let c1 = c0 + out_chunk.len()
+                ternary_lut_gemv_cols(c0, c1, k, w, scratch, mut out_chunk)
+            })
+        }
+        return
+    }
+    ternary_matmul_t_into(m, n, k, x, w, mut scratch, mut out)?
+}
+
+/// Ultra-compact base-3 codec: packs 5 ternary trits `{-1, 0, +1}` into 1 byte (`3^5 = 243 <= 256`)
+/// for true **1.60 bits/weight (BitNet b1.58)** checkpoint/storage compression!
+pub fn pack_trits_base3(trits: [i8]) -> Vec<u8> {
+    let n = trits.len()
+    let n_bytes = (n + 4u64) / 5u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(n_bytes)
+    let i: u64 = 0u64
+    while i < n {
+        let acc: u32 = 0u32
+        let pow3: u32 = 1u32
+        for k in 0u64..5u64 {
+            let digit: u32 = if i + k < n {
+                let t = trits[i + k]
+                if t < 0i8 { 0u32 } else if t == 0i8 { 1u32 } else { 2u32 }
+            } else {
+                1u32
+            }
+            acc = acc + digit * pow3
+            pow3 = pow3 * 3u32
+        }
+        out.push(acc.to_u8())
+        i += 5u64
+    }
+    out
+}
+
+/// Unpack `n_trits` ternary values `{-1, 0, +1}` from base-3 5-trit-per-byte representation.
+pub fn unpack_trits_base3(packed: [u8], n_trits: u64) -> Vec<i8> {
+    let out: Vec<i8> = Vec.with_capacity<i8>(n_trits)
+    let i: u64 = 0u64
+    let bi: u64 = 0u64
+    while i < n_trits && bi < packed.len() {
+        let v = packed[bi].to_u32()
+        for _k in 0u64..5u64 {
+            if i >= n_trits { break }
+            let d = v % 3u32
+            v = v / 3u32
+            let t: i8 = if d == 0u32 { -1i8 } else if d == 1u32 { 0i8 } else { 1i8 }
+            out.push(t)
+            i += 1u64
+        }
+        bi += 1u64
+    }
+    out
+}
