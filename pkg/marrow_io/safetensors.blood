@@ -1,0 +1,1227 @@
+/// Standards-compliant, zero-copy HuggingFace `.safetensors` reader (`mmap_ro_os`) and aligned writer
+/// + `config.json` parser for Marrow's LLM inference engine (`marrow_nn.LlmModel`).
+///
+/// Key systems features:
+/// - **Zero-copy `mmap` views**: Parses the 8-byte LE JSON header in O(tensors) without touching or
+///   copying tensor pages; `tensor_slice` returns a direct slice into the mapped file.
+/// - **64-byte / 128-byte tensor alignment**: `encode_safetensors_llm` pads the JSON header with
+///   valid JSON whitespace and aligns every tensor payload to 64/128 bytes so SIMD/AMX and Apple
+///   Metal (`newBufferWithBytesNoCopy`) can consume mapped pages directly.
+/// - **Strict safety validation**: Rejects header sizes > 100 MiB, out-of-bounds offsets, byte-size
+///   mismatches, integer overflow in shape products, and overlapping tensor data ranges.
+/// - **On-the-fly mixed/quantized loading**: Reads `F32`, `F16`, and `BF16` weights directly into
+///   `Fp32`, `F16`, `Q8`, `Q4`, `Mxfp4`, or `Ternary` (`BitNet b1.58`) with multi-core parallelism.
+namespace marrow_io
+
+pub const SAFETENSORS_MAX_HEADER_BYTES: u64 = 104_857_600u64 // 100 MiB spec limit
+pub const SAFETENSORS_ALIGN_64: u64 = 64u64
+pub const SAFETENSORS_ALIGN_128: u64 = 128u64
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum SafetensorsDtype {
+    F32,
+    F16,
+    BF16,
+    F64,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    Bool,
+}
+
+pub fn SafetensorsDtype.elem_bytes(dt: SafetensorsDtype) -> u64 {
+    match dt {
+        .F32 => 4u64,
+        .F16 => 2u64,
+        .BF16 => 2u64,
+        .F64 => 8u64,
+        .I8 => 1u64,
+        .U8 => 1u64,
+        .I16 => 2u64,
+        .U16 => 2u64,
+        .I32 => 4u64,
+        .U32 => 4u64,
+        .I64 => 8u64,
+        .U64 => 8u64,
+        .Bool => 1u64,
+    }
+}
+
+pub fn SafetensorsDtype.as_str(dt: SafetensorsDtype) -> str {
+    match dt {
+        .F32 => "F32",
+        .F16 => "F16",
+        .BF16 => "BF16",
+        .F64 => "F64",
+        .I8 => "I8",
+        .U8 => "U8",
+        .I16 => "I16",
+        .U16 => "U16",
+        .I32 => "I32",
+        .U32 => "U32",
+        .I64 => "I64",
+        .U64 => "U64",
+        .Bool => "BOOL",
+    }
+}
+
+@derive(std.Eq, std.Hash, std.Show)
+pub enum SafetensorsError {
+    Truncated,
+    HeaderTooLarge { size: u64 },
+    InvalidJson { detail: str },
+    UnsupportedDtype { dtype: str },
+    InvalidOffsets { name: str },
+    OverlappingOffsets { name: str },
+    SizeMismatch { name: str, expected: u64, actual: u64 },
+    MissingTensor { name: str },
+    ShapeMismatch { name: str, expected_rows: u64, expected_cols: u64 },
+    FsError { detail: str },
+}
+
+pub struct SafetensorsTensorInfo {
+    pub name: str
+    pub dtype: SafetensorsDtype
+    pub shape: Vec<u64>
+    pub data_begin: u64
+    pub data_end: u64
+}
+
+pub struct SafetensorsHeader {
+    pub header_len: u64
+    pub data_base: u64
+    pub tensors: std.Map<str, SafetensorsTensorInfo>
+    pub tensor_names: Vec<str>
+    pub metadata: std.Map<str, str>
+}
+
+pub fn SafetensorsTensorInfo.abs_offset(info: SafetensorsTensorInfo, hdr: SafetensorsHeader) -> u64 {
+    hdr.data_base + info.data_begin
+}
+
+pub fn SafetensorsTensorInfo.is_aligned(info: SafetensorsTensorInfo, hdr: SafetensorsHeader, align: u64) -> bool {
+    if align == 0u64 { return true }
+    ((hdr.data_base + info.data_begin) % align) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Minimal, strict JSON scanner for Safetensors headers and HF config.json
+// ---------------------------------------------------------------------------
+
+priv fn st_skip_ws(data: [u8], mut pos: u64, end: u64) {
+    while pos < end {
+        let b = data[pos]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn st_expect_byte(data: [u8], mut pos: u64, end: u64, want: u8) fails { SafetensorsError } {
+    st_skip_ws(data, mut pos, end)
+    if pos >= end || data[pos] != want {
+        fail SafetensorsError.InvalidJson { detail: "unexpected token" }
+    }
+    pos += 1u64
+}
+
+priv fn st_parse_string(data: [u8], mut pos: u64, end: u64) -> str fails { SafetensorsError } {
+    st_skip_ws(data, mut pos, end)
+    if pos >= end || data[pos] != 34u8 { // '"'
+        fail SafetensorsError.InvalidJson { detail: "expected JSON string" }
+    }
+    pos += 1u64
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    while pos < end {
+        let b = data[pos]
+        pos += 1u64
+        if b == 34u8 {
+            return std.bytes.Bytes.into_str_lossy(move out)
+        }
+        if b == 92u8 { // '\\'
+            if pos >= end { fail SafetensorsError.InvalidJson { detail: "unterminated escape" } }
+            let esc = data[pos]
+            pos += 1u64
+            if esc == 34u8 { out.push_byte(34u8) }
+            else if esc == 92u8 { out.push_byte(92u8) }
+            else if esc == 47u8 { out.push_byte(47u8) }
+            else if esc == 110u8 { out.push_byte(10u8) }
+            else if esc == 114u8 { out.push_byte(13u8) }
+            else if esc == 116u8 { out.push_byte(9u8) }
+            else if esc == 98u8 { out.push_byte(8u8) }
+            else if esc == 102u8 { out.push_byte(12u8) }
+            else if esc == 117u8 {
+                // \uXXXX -> skip 4 hex digits, emit ASCII if < 128 else '?'
+                if pos + 4u64 > end { fail SafetensorsError.InvalidJson { detail: "short unicode escape" } }
+                let code: u32 = 0u32
+                for _k in 0u64..4u64 {
+                    let h = data[pos]
+                    pos += 1u64
+                    let d: u32 = if h >= 48u8 && h <= 57u8 {
+                        (h - 48u8).to_u32()
+                    } else if h >= 65u8 && h <= 70u8 {
+                        (h - 55u8).to_u32()
+                    } else if h >= 97u8 && h <= 102u8 {
+                        (h - 87u8).to_u32()
+                    } else {
+                        fail SafetensorsError.InvalidJson { detail: "bad unicode hex" }
+                    }
+                    code = (code << 4u32) | d
+                }
+                out.push_byte(if code < 128u32 { code.to_u8() } else { 63u8 })
+            } else {
+                out.push_byte(esc)
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail SafetensorsError.InvalidJson { detail: "unterminated string" }
+}
+
+priv fn st_parse_u64(data: [u8], mut pos: u64, end: u64) -> u64 fails { SafetensorsError } {
+    st_skip_ws(data, mut pos, end)
+    if pos >= end || data[pos] < 48u8 || data[pos] > 57u8 {
+        fail SafetensorsError.InvalidJson { detail: "expected unsigned integer" }
+    }
+    let val: u64 = 0u64
+    while pos < end && data[pos] >= 48u8 && data[pos] <= 57u8 {
+        let digit = (data[pos] - 48u8).to_u64()
+        if val > (std.u64.MAX - digit) / 10u64 {
+            fail SafetensorsError.InvalidJson { detail: "u64 overflow" }
+        }
+        val = val * 10u64 + digit
+        pos += 1u64
+    }
+    val
+}
+
+priv fn st_parse_u64_array(data: [u8], mut pos: u64, end: u64) -> Vec<u64> fails { SafetensorsError } {
+    st_expect_byte(data, mut pos, end, 91u8)? // '['
+    let out: Vec<u64> = []
+    st_skip_ws(data, mut pos, end)
+    if pos < end && data[pos] == 93u8 { // ']'
+        pos += 1u64
+        return out
+    }
+    while true {
+        let v = st_parse_u64(data, mut pos, end)?
+        out.push(v)
+        st_skip_ws(data, mut pos, end)
+        if pos >= end { fail SafetensorsError.InvalidJson { detail: "unterminated array" } }
+        if data[pos] == 93u8 {
+            pos += 1u64
+            break
+        }
+        if data[pos] != 44u8 { fail SafetensorsError.InvalidJson { detail: "expected comma or ']'" } }
+        pos += 1u64
+    }
+    out
+}
+
+priv fn st_skip_json_value(data: [u8], mut pos: u64, end: u64, depth: u64) fails { SafetensorsError } {
+    if depth > 32u64 { fail SafetensorsError.InvalidJson { detail: "max nesting depth exceeded" } }
+    st_skip_ws(data, mut pos, end)
+    if pos >= end { fail SafetensorsError.InvalidJson { detail: "unexpected EOF" } }
+    let b = data[pos]
+    if b == 34u8 {
+        let _ = st_parse_string(data, mut pos, end)?
+    } else if b == 123u8 { // '{'
+        pos += 1u64
+        st_skip_ws(data, mut pos, end)
+        if pos < end && data[pos] == 125u8 {
+            pos += 1u64
+            return
+        }
+        while true {
+            let _ = st_parse_string(data, mut pos, end)?
+            st_expect_byte(data, mut pos, end, 58u8)? // ':'
+            st_skip_json_value(data, mut pos, end, depth + 1u64)?
+            st_skip_ws(data, mut pos, end)
+            if pos >= end { fail SafetensorsError.InvalidJson { detail: "unterminated object" } }
+            if data[pos] == 125u8 {
+                pos += 1u64
+                break
+            }
+            if data[pos] != 44u8 { fail SafetensorsError.InvalidJson { detail: "expected comma or '}'" } }
+            pos += 1u64
+        }
+    } else if b == 91u8 { // '['
+        pos += 1u64
+        st_skip_ws(data, mut pos, end)
+        if pos < end && data[pos] == 93u8 {
+            pos += 1u64
+            return
+        }
+        while true {
+            st_skip_json_value(data, mut pos, end, depth + 1u64)?
+            st_skip_ws(data, mut pos, end)
+            if pos >= end { fail SafetensorsError.InvalidJson { detail: "unterminated array" } }
+            if data[pos] == 93u8 {
+                pos += 1u64
+                break
+            }
+            if data[pos] != 44u8 { fail SafetensorsError.InvalidJson { detail: "expected comma or ']'" } }
+            pos += 1u64
+        }
+    } else {
+        // Primitive token: number, true, false, null
+        let start = pos
+        while pos < end {
+            let c = data[pos]
+            if c == 44u8 || c == 125u8 || c == 93u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+                break
+            }
+            pos += 1u64
+        }
+        if pos == start { fail SafetensorsError.InvalidJson { detail: "empty primitive" } }
+    }
+}
+
+priv fn parse_dtype_str(s: str) -> SafetensorsDtype fails { SafetensorsError } {
+    if s == "F32" { return .F32 }
+    if s == "F16" { return .F16 }
+    if s == "BF16" { return .BF16 }
+    if s == "F64" { return .F64 }
+    if s == "I8" { return .I8 }
+    if s == "U8" { return .U8 }
+    if s == "I16" { return .I16 }
+    if s == "U16" { return .U16 }
+    if s == "I32" { return .I32 }
+    if s == "U32" { return .U32 }
+    if s == "I64" { return .I64 }
+    if s == "U64" { return .U64 }
+    if s == "BOOL" { return .Bool }
+    fail SafetensorsError.UnsupportedDtype { dtype: s.clone() }
+}
+
+priv fn st_read_u64_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1u64].to_u64() << 8u64)
+        | (data[off + 2u64].to_u64() << 16u64)
+        | (data[off + 3u64].to_u64() << 24u64)
+        | (data[off + 4u64].to_u64() << 32u64)
+        | (data[off + 5u64].to_u64() << 40u64)
+        | (data[off + 6u64].to_u64() << 48u64)
+        | (data[off + 7u64].to_u64() << 56u64)
+}
+
+@inline
+priv fn st_read_u16_le(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16)
+}
+
+@inline
+priv fn st_read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+/// Checked product of tensor dimensions with overflow protection.
+priv fn checked_shape_bytes(shape: [u64], elem_bytes: u64, name: str) -> u64 fails { SafetensorsError } {
+    let prod: u64 = 1u64
+    for i in 0u64..shape.len() {
+        let d = shape[i]
+        if d == 0u64 { return 0u64 }
+        if prod > std.u64.MAX / d {
+            fail SafetensorsError.InvalidOffsets { name: name.clone() }
+        }
+        prod = prod * d
+    }
+    if prod > std.u64.MAX / elem_bytes {
+        fail SafetensorsError.InvalidOffsets { name: name.clone() }
+    }
+    prod * elem_bytes
+}
+
+/// Sort index arrays by `begins[i]` (insertion/shell sort) to detect overlapping tensor ranges in O(N log N).
+priv fn verify_non_overlapping(
+    names: [str],
+    begins: [u64],
+    ends: [u64],
+) fails { SafetensorsError } {
+    let n = begins.len()
+    if n <= 1u64 { return }
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    // Shell sort on `order` by `begins[order[k]]`
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp = order[i]
+            let key = begins[tmp]
+            let j = i
+            while j >= gap && begins[order[j - gap]] > key {
+                order[j] = order[j - gap]
+                j -= gap
+            }
+            order[j] = tmp
+        }
+        gap = gap / 2u64
+    }
+    for i in 1u64..n {
+        let prev = order[i - 1u64]
+        let cur = order[i]
+        if begins[cur] < ends[prev] {
+            fail SafetensorsError.OverlappingOffsets { name: names[cur].clone() }
+        }
+    }
+}
+
+/// Parse and strictly validate a `.safetensors` file header without copying any tensor bytes.
+pub fn parse_safetensors_header(data: [u8]) -> SafetensorsHeader fails { SafetensorsError } {
+    if data.len() < 8u64 { fail SafetensorsError.Truncated }
+    let header_len = st_read_u64_le(data, 0u64)
+    if header_len == 0u64 { fail SafetensorsError.InvalidJson { detail: "empty header" } }
+    if header_len > SAFETENSORS_MAX_HEADER_BYTES {
+        fail SafetensorsError.HeaderTooLarge { size: header_len }
+    }
+    if header_len > data.len() - 8u64 { fail SafetensorsError.Truncated }
+
+    let data_base = 8u64 + header_len
+    let data_avail = data.len() - data_base
+    let pos: u64 = 8u64
+    let end = data_base
+
+    st_expect_byte(data, mut pos, end, 123u8)? // '{'
+    let tensors = std.Map.new<str, SafetensorsTensorInfo>()
+    let tensor_names: Vec<str> = []
+    let metadata = std.Map.new<str, str>()
+    let check_names: Vec<str> = []
+    let check_begins: Vec<u64> = []
+    let check_ends: Vec<u64> = []
+
+    st_skip_ws(data, mut pos, end)
+    if pos < end && data[pos] == 125u8 {
+        pos += 1u64
+    } else {
+        while true {
+            let key = st_parse_string(data, mut pos, end)?
+            st_expect_byte(data, mut pos, end, 58u8)? // ':'
+            if key == "__metadata__" {
+                st_expect_byte(data, mut pos, end, 123u8)?
+                st_skip_ws(data, mut pos, end)
+                if pos < end && data[pos] == 125u8 {
+                    pos += 1u64
+                } else {
+                    while true {
+                        let mk = st_parse_string(data, mut pos, end)?
+                        st_expect_byte(data, mut pos, end, 58u8)?
+                        let mv = st_parse_string(data, mut pos, end)?
+                        metadata.insert(mk, mv)
+                        st_skip_ws(data, mut pos, end)
+                        if pos >= end { fail SafetensorsError.InvalidJson { detail: "unterminated metadata" } }
+                        if data[pos] == 125u8 { pos += 1u64; break }
+                        if data[pos] != 44u8 { fail SafetensorsError.InvalidJson { detail: "expected ',' in metadata" } }
+                        pos += 1u64
+                    }
+                }
+            } else {
+                // Parse tensor entry: { "dtype": ..., "shape": [...], "data_offsets": [b, e] }
+                st_expect_byte(data, mut pos, end, 123u8)?
+                let has_dtype = false
+                let has_shape = false
+                let has_offsets = false
+                let dt = SafetensorsDtype.F32
+                let shape: Vec<u64> = []
+                let off_begin: u64 = 0u64
+                let off_end: u64 = 0u64
+
+                st_skip_ws(data, mut pos, end)
+                if pos < end && data[pos] == 125u8 {
+                    pos += 1u64
+                } else {
+                    while true {
+                        let field = st_parse_string(data, mut pos, end)?
+                        st_expect_byte(data, mut pos, end, 58u8)?
+                        if field == "dtype" {
+                            let dts = st_parse_string(data, mut pos, end)?
+                            dt = parse_dtype_str(dts)?
+                            has_dtype = true
+                        } else if field == "shape" {
+                            shape = st_parse_u64_array(data, mut pos, end)?
+                            has_shape = true
+                        } else if field == "data_offsets" {
+                            let offs = st_parse_u64_array(data, mut pos, end)?
+                            if offs.len() != 2u64 {
+                                fail SafetensorsError.InvalidOffsets { name: key.clone() }
+                            }
+                            off_begin = offs[0u64]
+                            off_end = offs[1u64]
+                            has_offsets = true
+                        } else {
+                            st_skip_json_value(data, mut pos, end, 0u64)?
+                        }
+                        st_skip_ws(data, mut pos, end)
+                        if pos >= end { fail SafetensorsError.InvalidJson { detail: "unterminated tensor entry" } }
+                        if data[pos] == 125u8 { pos += 1u64; break }
+                        if data[pos] != 44u8 { fail SafetensorsError.InvalidJson { detail: "expected ',' in tensor entry" } }
+                        pos += 1u64
+                    }
+                }
+
+                if !has_dtype || !has_shape || !has_offsets {
+                    fail SafetensorsError.InvalidJson { detail: "incomplete tensor metadata" }
+                }
+                if off_begin > off_end || off_end > data_avail {
+                    fail SafetensorsError.InvalidOffsets { name: key.clone() }
+                }
+                let expected_bytes = checked_shape_bytes(shape, dt.elem_bytes(), key.clone())?
+                let actual_bytes = off_end - off_begin
+                if actual_bytes != expected_bytes {
+                    fail SafetensorsError.SizeMismatch { name: key.clone(), expected: expected_bytes, actual: actual_bytes }
+                }
+
+                check_names.push(key.clone())
+                check_begins.push(off_begin)
+                check_ends.push(off_end)
+                tensor_names.push(key.clone())
+                tensors.insert(key.clone(), SafetensorsTensorInfo {
+                    name: key,
+                    dtype: dt,
+                    shape: move shape,
+                    data_begin: off_begin,
+                    data_end: off_end,
+                })
+            }
+
+            st_skip_ws(data, mut pos, end)
+            if pos >= end { fail SafetensorsError.InvalidJson { detail: "unterminated header object" } }
+            if data[pos] == 125u8 { pos += 1u64; break }
+            if data[pos] != 44u8 { fail SafetensorsError.InvalidJson { detail: "expected ',' or '}' in header" } }
+            pos += 1u64
+        }
+    }
+
+    verify_non_overlapping(check_names, check_begins, check_ends)?
+
+    SafetensorsHeader {
+        header_len: header_len,
+        data_base: data_base,
+        tensors: move tensors,
+        tensor_names: move tensor_names,
+        metadata: move metadata,
+    }
+}
+
+/// Zero-copy slice directly into the mapped `.safetensors` byte buffer for tensor `name`.
+pub fn SafetensorsHeader.tensor_slice(
+    hdr: SafetensorsHeader,
+    data: [u8],
+    name: str,
+) -> [u8] fails { SafetensorsError } {
+    let info = hdr.tensors.get(name) catch { std.NotFound => fail SafetensorsError.MissingTensor { name: name.clone() } }
+    let s = hdr.data_base + info.data_begin
+    let e = hdr.data_base + info.data_end
+    if e > data.len() { fail SafetensorsError.Truncated }
+    data[s..e]
+}
+
+// ---------------------------------------------------------------------------
+// HuggingFace `config.json` parser -> `marrow_nn.LlmConfig`
+// ---------------------------------------------------------------------------
+
+priv fn st_parse_number_str(data: [u8], mut pos: u64, end: u64) -> str fails { SafetensorsError } {
+    st_skip_ws(data, mut pos, end)
+    let start = pos
+    while pos < end {
+        let c = data[pos]
+        if (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 43u8 || c == 46u8 || c == 101u8 || c == 69u8 {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    if pos == start { fail SafetensorsError.InvalidJson { detail: "expected number" } }
+    let b = std.bytes.Bytes.with_capacity(pos - start)
+    b.push_bytes(data[start..pos])
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn st_parse_bool(data: [u8], mut pos: u64, end: u64) -> bool fails { SafetensorsError } {
+    st_skip_ws(data, mut pos, end)
+    if pos + 4u64 <= end && data[pos] == 116u8 && data[pos + 1u64] == 114u8 && data[pos + 2u64] == 117u8 && data[pos + 3u64] == 101u8 {
+        pos += 4u64
+        return true
+    }
+    if pos + 5u64 <= end && data[pos] == 102u8 && data[pos + 1u64] == 97u8 && data[pos + 2u64] == 108u8 && data[pos + 3u64] == 115u8 && data[pos + 4u64] == 101u8 {
+        pos += 5u64
+        return false
+    }
+    fail SafetensorsError.InvalidJson { detail: "expected boolean" }
+}
+
+/// Parse a HuggingFace `config.json` file (Llama, Qwen2/2.5/3, Mistral, DeepSeek, Gemma) into `LlmConfig`.
+pub fn parse_hf_config_json(raw: [u8]) -> marrow_nn.LlmConfig fails { SafetensorsError } {
+    let pos: u64 = 0u64
+    let end = raw.len()
+    st_expect_byte(raw, mut pos, end, 123u8)?
+
+    let vocab_size: u64 = 32000u64
+    let max_seq: u64 = 2048u64
+    let n_layers: u64 = 1u64
+    let n_heads: u64 = 1u64
+    let n_kv_heads: u64 = 0u64
+    let d_model: u64 = 64u64
+    let head_dim: u64 = 0u64
+    let d_ff: u64 = 128u64
+    let rms_eps: f32 = 1.0e-5f32
+    let rope_theta: f64 = 10000.0
+    let tie_embeddings = false
+    let model_type = ""
+
+    st_skip_ws(raw, mut pos, end)
+    if pos < end && raw[pos] == 125u8 {
+        pos += 1u64
+    } else {
+        while true {
+            let k = st_parse_string(raw, mut pos, end)?
+            st_expect_byte(raw, mut pos, end, 58u8)?
+            if k == "vocab_size" {
+                vocab_size = st_parse_u64(raw, mut pos, end)?
+            } else if k == "max_position_embeddings" {
+                max_seq = st_parse_u64(raw, mut pos, end)?
+            } else if k == "num_hidden_layers" {
+                n_layers = st_parse_u64(raw, mut pos, end)?
+            } else if k == "num_attention_heads" {
+                n_heads = st_parse_u64(raw, mut pos, end)?
+            } else if k == "num_key_value_heads" {
+                n_kv_heads = st_parse_u64(raw, mut pos, end)?
+            } else if k == "hidden_size" {
+                d_model = st_parse_u64(raw, mut pos, end)?
+            } else if k == "head_dim" {
+                head_dim = st_parse_u64(raw, mut pos, end)?
+            } else if k == "intermediate_size" {
+                d_ff = st_parse_u64(raw, mut pos, end)?
+            } else if k == "rms_norm_eps" {
+                let ns = st_parse_number_str(raw, mut pos, end)?
+                let eps_f64 = std.num.parse_f64(ns) catch { std.Malformed { .. } => 1.0e-5 }
+                rms_eps = eps_f64.to_f32()
+            } else if k == "rope_theta" {
+                let ns = st_parse_number_str(raw, mut pos, end)?
+                rope_theta = std.num.parse_f64(ns) catch { std.Malformed { .. } => 10000.0 }
+            } else if k == "tie_word_embeddings" {
+                tie_embeddings = st_parse_bool(raw, mut pos, end)?
+            } else if k == "model_type" {
+                model_type = st_parse_string(raw, mut pos, end)?
+            } else {
+                st_skip_json_value(raw, mut pos, end, 0u64)?
+            }
+            st_skip_ws(raw, mut pos, end)
+            if pos >= end { fail SafetensorsError.InvalidJson { detail: "unterminated config.json" } }
+            if raw[pos] == 125u8 { pos += 1u64; break }
+            if raw[pos] != 44u8 { fail SafetensorsError.InvalidJson { detail: "expected ',' in config.json" } }
+            pos += 1u64
+        }
+    }
+
+    let kv_h = if n_kv_heads == 0u64 { n_heads } else { n_kv_heads }
+    let hd = if head_dim == 0u64 && n_heads > 0u64 { d_model / n_heads } else { head_dim }
+    // HF Llama/Qwen/Mistral/Gemma checkpoints store weights in half-split NeoX RoPE convention
+    let rope_neox = model_type != "llama_interleaved"
+    marrow_nn.LlmConfig {
+        vocab_size: vocab_size,
+        max_seq: max_seq,
+        n_layers: n_layers,
+        n_heads: n_heads,
+        n_kv_heads: kv_h,
+        d_model: d_model,
+        head_dim: hd,
+        d_ff: d_ff,
+        rms_eps: rms_eps,
+        rope_theta: rope_theta,
+        rope_neox: rope_neox,
+        tie_embeddings: tie_embeddings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tensor decoding (F32 / F16 / BF16 -> Vec<f32> or any marrow_nn.WeightMatrix)
+// ---------------------------------------------------------------------------
+
+priv fn has_st_tensor(hdr: SafetensorsHeader, name: str) -> bool {
+    try {
+        let _ = hdr.tensors.get(name)?
+        true
+    } catch {
+        std.NotFound => false,
+    }
+}
+
+priv fn decode_st_f32_vec(
+    hdr: SafetensorsHeader,
+    data: [u8],
+    name: str,
+    expected_len: u64,
+) -> Vec<f32> fails { SafetensorsError } {
+    let info = hdr.tensors.get(name) catch { std.NotFound => fail SafetensorsError.MissingTensor { name: name.clone() } }
+    let n: u64 = 1u64
+    for i in 0u64..info.shape.len() { n = n * info.shape[i] }
+    if n != expected_len {
+        fail SafetensorsError.ShapeMismatch { name: name.clone(), expected_rows: expected_len, expected_cols: 1u64 }
+    }
+    let base = hdr.data_base + info.data_begin
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    match info.dtype {
+        .F32 => {
+            for i in 0u64..n {
+                out.push(std.f32.from_bits(st_read_u32_le(data, base + i * 4u64)))
+            }
+        },
+        .F16 => {
+            for i in 0u64..n {
+                out.push(marrow_quant.f16_bits_to_f32(st_read_u16_le(data, base + i * 2u64)))
+            }
+        },
+        .BF16 => {
+            for i in 0u64..n {
+                let bf = st_read_u16_le(data, base + i * 2u64)
+                out.push(std.f32.from_bits(bf.to_u32() << 16u32))
+            }
+        },
+        _ => fail SafetensorsError.UnsupportedDtype { dtype: info.dtype.as_str() },
+    }
+    out
+}
+
+priv fn decode_st_weight(
+    hdr: SafetensorsHeader,
+    data: [u8],
+    name: str,
+    rows: u64,
+    cols: u64,
+    target_kind: marrow_nn.WeightKind,
+) -> marrow_nn.WeightMatrix fails { SafetensorsError } {
+    let info = hdr.tensors.get(name) catch { std.NotFound => fail SafetensorsError.MissingTensor { name: name.clone() } }
+    if info.shape.len() != 2u64 || info.shape[0u64] != rows || info.shape[1u64] != cols {
+        fail SafetensorsError.ShapeMismatch { name: name.clone(), expected_rows: rows, expected_cols: cols }
+    }
+    let n = rows * cols
+    let base = hdr.data_base + info.data_begin
+
+    // Fast path: F16 -> F16 direct copy without FP32 intermediate!
+    if info.dtype == .F16 && target_kind == .F16 {
+        let bits: Vec<u16> = Vec.with_capacity<u16>(n)
+        for i in 0u64..n {
+            bits.push(st_read_u16_le(data, base + i * 2u64))
+        }
+        return marrow_nn.WeightMatrix.F16 {
+            rows: rows,
+            cols: cols,
+            tensor: marrow_quant.F16Tensor { shape: marrow_core.Shape.d2(rows, cols), bits: move bits },
+        }
+    }
+
+    // Fast path: BF16 -> F16 direct conversion without FP32 intermediate buffer!
+    if info.dtype == .BF16 && target_kind == .F16 {
+        let bits: Vec<u16> = Vec.with_capacity<u16>(n)
+        for i in 0u64..n {
+            let bf = st_read_u16_le(data, base + i * 2u64)
+            let fv = std.f32.from_bits(bf.to_u32() << 16u32)
+            bits.push(marrow_quant.f32_to_f16_bits(fv))
+        }
+        return marrow_nn.WeightMatrix.F16 {
+            rows: rows,
+            cols: cols,
+            tensor: marrow_quant.F16Tensor { shape: marrow_core.Shape.d2(rows, cols), bits: move bits },
+        }
+    }
+
+    // General path: decode to f32 slice then construct target WeightMatrix (Fp32, F16, Q8, Q4, Mxfp4, Ternary)
+    let buf = decode_st_f32_vec(hdr, data, name, n)?
+    marrow_nn.WeightMatrix.from_f32(rows, cols, buf, target_kind) catch {
+        _ => fail SafetensorsError.ShapeMismatch { name: name.clone(), expected_rows: rows, expected_cols: cols }
+    }
+}
+
+priv fn par_decode_st_weight(
+    hdr: SafetensorsHeader,
+    data: [u8],
+    name: str,
+    rows: u64,
+    cols: u64,
+    target_kind: marrow_nn.WeightKind,
+) -> marrow_nn.WeightMatrix needs { std.tasks.Tasks } fails { SafetensorsError } {
+    let info = hdr.tensors.get(name) catch { std.NotFound => fail SafetensorsError.MissingTensor { name: name.clone() } }
+    if info.shape.len() != 2u64 || info.shape[0u64] != rows || info.shape[1u64] != cols {
+        fail SafetensorsError.ShapeMismatch { name: name.clone(), expected_rows: rows, expected_cols: cols }
+    }
+    let w = std.tasks.Tasks.width()
+    let n = rows * cols
+    let base = hdr.data_base + info.data_begin
+
+    if w <= 1u64 || n < 65536u64 {
+        return decode_st_weight(hdr, data, name, rows, cols, target_kind)?
+    }
+
+    if info.dtype == .F16 && target_kind == .F16 {
+        let bits = Vec.filled<u16>(n, 0u16)
+        let chunk = (n + w - 1u64) / w
+        std.tasks.par_for_chunks_mut(mut bits, chunk, |cidx: u64, mut out_c: [u16]| -> () {
+            let start = cidx * chunk
+            for i in 0u64..out_c.len() {
+                out_c[i] = st_read_u16_le(data, base + (start + i) * 2u64)
+            }
+        })
+        return marrow_nn.WeightMatrix.F16 {
+            rows: rows,
+            cols: cols,
+            tensor: marrow_quant.F16Tensor { shape: marrow_core.Shape.d2(rows, cols), bits: move bits },
+        }
+    }
+
+    if info.dtype == .BF16 && target_kind == .F16 {
+        let bits = Vec.filled<u16>(n, 0u16)
+        let chunk = (n + w - 1u64) / w
+        std.tasks.par_for_chunks_mut(mut bits, chunk, |cidx: u64, mut out_c: [u16]| -> () {
+            let start = cidx * chunk
+            for i in 0u64..out_c.len() {
+                let bf = st_read_u16_le(data, base + (start + i) * 2u64)
+                out_c[i] = marrow_quant.f32_to_f16_bits(std.f32.from_bits(bf.to_u32() << 16u32))
+            }
+        })
+        return marrow_nn.WeightMatrix.F16 {
+            rows: rows,
+            cols: cols,
+            tensor: marrow_quant.F16Tensor { shape: marrow_core.Shape.d2(rows, cols), bits: move bits },
+        }
+    }
+
+    // Parallel decode into f32 buffer, then quantize to target format
+    let buf = Vec.filled<f32>(n, 0.0f32)
+    let chunk = (n + w - 1u64) / w
+    match info.dtype {
+        .F32 => {
+            std.tasks.par_for_chunks_mut(mut buf, chunk, |cidx: u64, mut out_c: [f32]| -> () {
+                let start = cidx * chunk
+                for i in 0u64..out_c.len() {
+                    out_c[i] = std.f32.from_bits(st_read_u32_le(data, base + (start + i) * 4u64))
+                }
+            })
+        },
+        .F16 => {
+            std.tasks.par_for_chunks_mut(mut buf, chunk, |cidx: u64, mut out_c: [f32]| -> () {
+                let start = cidx * chunk
+                for i in 0u64..out_c.len() {
+                    out_c[i] = marrow_quant.f16_bits_to_f32(st_read_u16_le(data, base + (start + i) * 2u64))
+                }
+            })
+        },
+        .BF16 => {
+            std.tasks.par_for_chunks_mut(mut buf, chunk, |cidx: u64, mut out_c: [f32]| -> () {
+                let start = cidx * chunk
+                for i in 0u64..out_c.len() {
+                    let bf = st_read_u16_le(data, base + (start + i) * 2u64)
+                    out_c[i] = std.f32.from_bits(bf.to_u32() << 16u32)
+                }
+            })
+        },
+        _ => fail SafetensorsError.UnsupportedDtype { dtype: info.dtype.as_str() },
+    }
+    marrow_nn.WeightMatrix.from_f32(rows, cols, buf, target_kind) catch {
+        _ => fail SafetensorsError.ShapeMismatch { name: name.clone(), expected_rows: rows, expected_cols: cols }
+    }
+}
+
+priv fn hf_layer_name(layer: u64, suffix: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("model.layers.")
+    b.push_u64(layer)
+    b.push_str(".")
+    b.push_str(suffix)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Decode a HuggingFace `.safetensors` byte buffer into an `LlmModel` in `target_kind` precision.
+pub fn decode_safetensors_llm(
+    data: [u8],
+    cfg: marrow_nn.LlmConfig,
+    target_kind: marrow_nn.WeightKind,
+) -> marrow_nn.LlmModel fails { SafetensorsError } {
+    let hdr = parse_safetensors_header(data)?
+    let d = cfg.d_model
+    let qd = cfg.q_dim()
+    let kvd = cfg.kv_dim()
+    let ff = cfg.d_ff
+
+    let tok_emb = decode_st_weight(hdr, data, "model.embed_tokens.weight", cfg.vocab_size, d, target_kind)?
+    let final_norm = decode_st_f32_vec(hdr, data, "model.norm.weight", d)?
+
+    let blocks: Vec<marrow_nn.LlmBlock> = Vec.with_capacity<marrow_nn.LlmBlock>(cfg.n_layers)
+    for l in 0u64..cfg.n_layers {
+        let n1 = decode_st_f32_vec(hdr, data, hf_layer_name(l, "input_layernorm.weight"), d)?
+        let wq = decode_st_weight(hdr, data, hf_layer_name(l, "self_attn.q_proj.weight"), qd, d, target_kind)?
+        let wk = decode_st_weight(hdr, data, hf_layer_name(l, "self_attn.k_proj.weight"), kvd, d, target_kind)?
+        let wv = decode_st_weight(hdr, data, hf_layer_name(l, "self_attn.v_proj.weight"), kvd, d, target_kind)?
+        let wo = decode_st_weight(hdr, data, hf_layer_name(l, "self_attn.o_proj.weight"), d, qd, target_kind)?
+
+        let bq_name = hf_layer_name(l, "self_attn.q_proj.bias")
+        let has_qkv_bias = has_st_tensor(hdr, bq_name)
+        let bq: Vec<f32> = if has_qkv_bias { decode_st_f32_vec(hdr, data, bq_name, qd)? } else { [] }
+        let bk: Vec<f32> = if has_qkv_bias { decode_st_f32_vec(hdr, data, hf_layer_name(l, "self_attn.k_proj.bias"), kvd)? } else { [] }
+        let bv: Vec<f32> = if has_qkv_bias { decode_st_f32_vec(hdr, data, hf_layer_name(l, "self_attn.v_proj.bias"), kvd)? } else { [] }
+
+        let qn_name = hf_layer_name(l, "self_attn.q_norm.weight")
+        let has_qk_norm = has_st_tensor(hdr, qn_name)
+        let q_norm: Vec<f32> = if has_qk_norm { decode_st_f32_vec(hdr, data, qn_name, cfg.head_dim)? } else { [] }
+        let k_norm: Vec<f32> = if has_qk_norm { decode_st_f32_vec(hdr, data, hf_layer_name(l, "self_attn.k_norm.weight"), cfg.head_dim)? } else { [] }
+
+        let n2 = decode_st_f32_vec(hdr, data, hf_layer_name(l, "post_attention_layernorm.weight"), d)?
+        let wg = decode_st_weight(hdr, data, hf_layer_name(l, "mlp.gate_proj.weight"), ff, d, target_kind)?
+        let wu = decode_st_weight(hdr, data, hf_layer_name(l, "mlp.up_proj.weight"), ff, d, target_kind)?
+        let wd = decode_st_weight(hdr, data, hf_layer_name(l, "mlp.down_proj.weight"), d, ff, target_kind)?
+
+        blocks.push(marrow_nn.LlmBlock {
+            norm1_gamma: move n1,
+            wq: move wq,
+            wk: move wk,
+            wv: move wv,
+            wo: move wo,
+            has_qkv_bias: has_qkv_bias,
+            bq: move bq,
+            bk: move bk,
+            bv: move bv,
+            has_qk_norm: has_qk_norm,
+            q_norm_gamma: move q_norm,
+            k_norm_gamma: move k_norm,
+            norm2_gamma: move n2,
+            w_gate: move wg,
+            w_up: move wu,
+            w_down: move wd,
+        })
+    }
+
+    let has_lm_head = has_st_tensor(hdr, "lm_head.weight")
+    let lm_head = if has_lm_head {
+        decode_st_weight(hdr, data, "lm_head.weight", cfg.vocab_size, d, target_kind)?
+    } else {
+        marrow_nn.WeightMatrix.Fp32 { rows: 0u64, cols: 0u64, data: [] }
+    }
+
+    marrow_nn.LlmModel {
+        cfg: cfg,
+        tok_emb: move tok_emb,
+        blocks: move blocks,
+        final_norm: move final_norm,
+        has_lm_head: has_lm_head,
+        lm_head: move lm_head,
+    }
+}
+
+/// Multi-core decode of a HuggingFace `.safetensors` byte buffer into an `LlmModel`.
+pub fn par_decode_safetensors_llm(
+    data: [u8],
+    cfg: marrow_nn.LlmConfig,
+    target_kind: marrow_nn.WeightKind,
+) -> marrow_nn.LlmModel needs { std.tasks.Tasks } fails { SafetensorsError } {
+    let hdr = parse_safetensors_header(data)?
+    let d = cfg.d_model
+    let qd = cfg.q_dim()
+    let kvd = cfg.kv_dim()
+    let ff = cfg.d_ff
+
+    let tok_emb = par_decode_st_weight(hdr, data, "model.embed_tokens.weight", cfg.vocab_size, d, target_kind)?
+    let final_norm = decode_st_f32_vec(hdr, data, "model.norm.weight", d)?
+
+    let blocks: Vec<marrow_nn.LlmBlock> = Vec.with_capacity<marrow_nn.LlmBlock>(cfg.n_layers)
+    for l in 0u64..cfg.n_layers {
+        let n1 = decode_st_f32_vec(hdr, data, hf_layer_name(l, "input_layernorm.weight"), d)?
+        let wq = par_decode_st_weight(hdr, data, hf_layer_name(l, "self_attn.q_proj.weight"), qd, d, target_kind)?
+        let wk = par_decode_st_weight(hdr, data, hf_layer_name(l, "self_attn.k_proj.weight"), kvd, d, target_kind)?
+        let wv = par_decode_st_weight(hdr, data, hf_layer_name(l, "self_attn.v_proj.weight"), kvd, d, target_kind)?
+        let wo = par_decode_st_weight(hdr, data, hf_layer_name(l, "self_attn.o_proj.weight"), d, qd, target_kind)?
+
+        let bq_name = hf_layer_name(l, "self_attn.q_proj.bias")
+        let has_qkv_bias = has_st_tensor(hdr, bq_name)
+        let bq: Vec<f32> = if has_qkv_bias { decode_st_f32_vec(hdr, data, bq_name, qd)? } else { [] }
+        let bk: Vec<f32> = if has_qkv_bias { decode_st_f32_vec(hdr, data, hf_layer_name(l, "self_attn.k_proj.bias"), kvd)? } else { [] }
+        let bv: Vec<f32> = if has_qkv_bias { decode_st_f32_vec(hdr, data, hf_layer_name(l, "self_attn.v_proj.bias"), kvd)? } else { [] }
+
+        let qn_name = hf_layer_name(l, "self_attn.q_norm.weight")
+        let has_qk_norm = has_st_tensor(hdr, qn_name)
+        let q_norm: Vec<f32> = if has_qk_norm { decode_st_f32_vec(hdr, data, qn_name, cfg.head_dim)? } else { [] }
+        let k_norm: Vec<f32> = if has_qk_norm { decode_st_f32_vec(hdr, data, hf_layer_name(l, "self_attn.k_norm.weight"), cfg.head_dim)? } else { [] }
+
+        let n2 = decode_st_f32_vec(hdr, data, hf_layer_name(l, "post_attention_layernorm.weight"), d)?
+        let wg = par_decode_st_weight(hdr, data, hf_layer_name(l, "mlp.gate_proj.weight"), ff, d, target_kind)?
+        let wu = par_decode_st_weight(hdr, data, hf_layer_name(l, "mlp.up_proj.weight"), ff, d, target_kind)?
+        let wd = par_decode_st_weight(hdr, data, hf_layer_name(l, "mlp.down_proj.weight"), d, ff, target_kind)?
+
+        blocks.push(marrow_nn.LlmBlock {
+            norm1_gamma: move n1,
+            wq: move wq,
+            wk: move wk,
+            wv: move wv,
+            wo: move wo,
+            has_qkv_bias: has_qkv_bias,
+            bq: move bq,
+            bk: move bk,
+            bv: move bv,
+            has_qk_norm: has_qk_norm,
+            q_norm_gamma: move q_norm,
+            k_norm_gamma: move k_norm,
+            norm2_gamma: move n2,
+            w_gate: move wg,
+            w_up: move wu,
+            w_down: move wd,
+        })
+    }
+
+    let has_lm_head = has_st_tensor(hdr, "lm_head.weight")
+    let lm_head = if has_lm_head {
+        par_decode_st_weight(hdr, data, "lm_head.weight", cfg.vocab_size, d, target_kind)?
+    } else {
+        marrow_nn.WeightMatrix.Fp32 { rows: 0u64, cols: 0u64, data: [] }
+    }
+
+    marrow_nn.LlmModel {
+        cfg: cfg,
+        tok_emb: move tok_emb,
+        blocks: move blocks,
+        final_norm: move final_norm,
+        has_lm_head: has_lm_head,
+        lm_head: move lm_head,
+    }
+}
+
+/// Zero-copy `mmap_ro_os` loader for `.safetensors` files (falls back to `Fs.read` if mmap fails).
+pub fn load_safetensors_llm(
+    path: str,
+    cfg: marrow_nn.LlmConfig,
+    target_kind: marrow_nn.WeightKind,
+) -> marrow_nn.LlmModel needs { std.sys.Fs } fails { SafetensorsError } {
+    let os_path = std.path.OsPath.from_str(path)
+    let map = std.sys.Fs.mmap_ro_os(os_path) catch {
+        _ => {
+            let raw = std.sys.Fs.read(path) catch {
+                _ => fail SafetensorsError.FsError { detail: path.clone() }
+            }
+            return decode_safetensors_llm(raw, cfg, target_kind)?
+        }
+    }
+    let res = try {
+        decode_safetensors_llm(map.view_of(), cfg, target_kind)?
+    } catch {
+        e => {
+            let _ = try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }
+            fail e
+        }
+    }
+    let _ = try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }
+    res
+}
+
+/// Multi-core zero-copy `mmap_ro_os` loader for `.safetensors` files.
+pub fn par_load_safetensors_llm(
+    path: str,
+    cfg: marrow_nn.LlmConfig,
+    target_kind: marrow_nn.WeightKind,
+) -> marrow_nn.LlmModel needs { std.sys.Fs, std.tasks.Tasks } fails { SafetensorsError } {
+    let os_path = std.path.OsPath.from_str(path)
+    let map = std.sys.Fs.mmap_ro_os(os_path) catch {
+        _ => {
+            let raw = std.sys.Fs.read(path) catch {
+                _ => fail SafetensorsError.FsError { detail: path.clone() }
+            }
+            return par_decode_safetensors_llm(raw, cfg, target_kind)?
+        }
+    }
+    let res = try {
+        par_decode_safetensors_llm(map.view_of(), cfg, target_kind)?
+    } catch {
+        e => {
+            let _ = try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }
+            fail e
+        }
+    }
+    let _ = try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// 64/128-byte aligned `.safetensors` encoder & file writer
+// ---------------------------------------------------------------------------
+
+priv fn st_align_up(x: u64, align: u64) -> u64 {
+    if align <= 1u64 { return x }
+    ((x + align - 1u64) / align) * align
+}
+
+priv fn push_aligned_zeros(mut buf: std.bytes.Bytes, align: u64) {
+    let target = st_align_up(buf.len(), align)
+    let pad = target - buf.len()
+    for _i in 0u64..pad {
+        buf.push_byte(0u8)
+    }
+}
+
+priv fn append_st_entry_1d(
+    mut hdr_json: std.bytes.Bytes,
+    mut first: bool,
+    mut payload: std.bytes.Bytes,
+    name: str,
+    xs: [f32],
+    align: u64,
+) {
+    push_aligned_zeros(mut payload, align)
+    let begin = payload.len()
+    for i in 0u64..xs.len() {
+        payload.push_u32_le(std.f32.to_bits(xs[i]))
+    }
+    let end = payload.len()
+    if !first { hdr_json.push_str(",") }
+    first = false
+    hdr_json.push_str("\"")
+    hdr_json.push_str(name)
+    hdr_json.push_str("\":{\"dtype\":\"F32\",\"shape\":[")
+    hdr_json.push_u64(xs.len())
+    hdr_json.push_str("],\"data_offsets\":[")
+    hdr_json.push_u64(begin)
+    hdr_json.push_str(",")
+    hdr_json.push_u64(end)
+    hdr_json.push_str("]}")
+}
+
+priv fn append_st_entry_weight(
+    mut hdr_json: std.bytes.Bytes,
+    mut first: bool,
+    mut payload: std.bytes.Bytes,
+    name: str,
+    w: marrow_nn.WeightMatrix,
+    align: u64,
+) {
+    push_aligned_zeros(mut payload, align)
+    let begin = payload.len()
+    let rows = w.rows()
+    let cols = w.cols()
+    let dtype_s = match w {
+        .Fp32 { data: xs, .. } => {
+            for i in 0u64..xs.len() {
+                payload.push_u32_le(std.f32.to_bits(xs[i]))
+            }
+            "F32"
+        },
+        .F16 { tensor, .. } => {
+            for i in 0u64..tensor.bits.len() {
+                payload.push_u16_le(tensor.bits[i])
+            }
+            "F16"
+        },
+        .Q8 { tensor, .. } => {
+            let deq = tensor.dequantize()
+            for i in 0u64..deq.data.len() {
+                payload.push_u16_le(marrow_quant.f32_to_f16_bits(deq.data[i]))
+            }
+            "F16"
+        },
+        .Q4 { tensor, .. } => {
+            let deq = tensor.dequantize()
+            for i in 0u64..deq.data.len() {
+                payload.push_u16_le(marrow_quant.f32_to_f16_bits(deq.data[i]))
+            }
+            "F16"
+        },
+        .Mxfp4 { tensor, .. } => {
+            let deq = tensor.dequantize()
+            for i in 0u64..deq.data.len() {
+                payload.push_u16_le(marrow_quant.f32_to_f16_bits(deq.data[i]))
+            }
+            "F16"
+        },
+        .Ternary { tensor, .. } => {
+            let deq = tensor.dequantize()
+            for i in 0u64..deq.data.len() {
+                payload.push_u16_le(marrow_quant.f32_to_f16_bits(deq.data[i]))
+            }
+            "F16"
+        },
+    }
+    let end = payload.len()
+    if !first { hdr_json.push_str(",") }
+    first = false
+    hdr_json.push_str("\"")
+    hdr_json.push_str(name)
+    hdr_json.push_str("\":{\"dtype\":\"")
+    hdr_json.push_str(dtype_s)
+    hdr_json.push_str("\",\"shape\":[")
+    hdr_json.push_u64(rows)
+    hdr_json.push_str(",")
+    hdr_json.push_u64(cols)
+    hdr_json.push_str("],\"data_offsets\":[")
+    hdr_json.push_u64(begin)
+    hdr_json.push_str(",")
+    hdr_json.push_u64(end)
+    hdr_json.push_str("]}")
+}
+
+/// Encode an `LlmModel` into a standards-compliant `.safetensors` binary with `align`-byte
+/// aligned tensor offsets (e.g. `SAFETENSORS_ALIGN_64` or `SAFETENSORS_ALIGN_128`).
+pub fn encode_safetensors_llm(m: marrow_nn.LlmModel, align: u64) -> Vec<u8> {
+    let eff_align = if align < 1u64 { 1u64 } else { align }
+    let hdr_json = std.bytes.Bytes.with_capacity(4096u64)
+    let payload = std.bytes.Bytes.with_capacity(m.weight_bytes() + 4096u64)
+    hdr_json.push_str("{\"__metadata__\":{\"format\":\"marrow-v0.0.3\"}")
+    let first = false
+
+    append_st_entry_weight(mut hdr_json, mut first, mut payload, "model.embed_tokens.weight", m.tok_emb, eff_align)
+    for l in 0u64..m.blocks.len() {
+        append_st_entry_1d(mut hdr_json, mut first, mut payload, hf_layer_name(l, "input_layernorm.weight"), m.blocks[l].norm1_gamma, eff_align)
+        append_st_entry_weight(mut hdr_json, mut first, mut payload, hf_layer_name(l, "self_attn.q_proj.weight"), m.blocks[l].wq, eff_align)
+        append_st_entry_weight(mut hdr_json, mut first, mut payload, hf_layer_name(l, "self_attn.k_proj.weight"), m.blocks[l].wk, eff_align)
+        append_st_entry_weight(mut hdr_json, mut first, mut payload, hf_layer_name(l, "self_attn.v_proj.weight"), m.blocks[l].wv, eff_align)
+        append_st_entry_weight(mut hdr_json, mut first, mut payload, hf_layer_name(l, "self_attn.o_proj.weight"), m.blocks[l].wo, eff_align)
+        if m.blocks[l].has_qkv_bias {
+            append_st_entry_1d(mut hdr_json, mut first, mut payload, hf_layer_name(l, "self_attn.q_proj.bias"), m.blocks[l].bq, eff_align)
+            append_st_entry_1d(mut hdr_json, mut first, mut payload, hf_layer_name(l, "self_attn.k_proj.bias"), m.blocks[l].bk, eff_align)
+            append_st_entry_1d(mut hdr_json, mut first, mut payload, hf_layer_name(l, "self_attn.v_proj.bias"), m.blocks[l].bv, eff_align)
+        }
+        if m.blocks[l].has_qk_norm {
+            append_st_entry_1d(mut hdr_json, mut first, mut payload, hf_layer_name(l, "self_attn.q_norm.weight"), m.blocks[l].q_norm_gamma, eff_align)
+            append_st_entry_1d(mut hdr_json, mut first, mut payload, hf_layer_name(l, "self_attn.k_norm.weight"), m.blocks[l].k_norm_gamma, eff_align)
+        }
+        append_st_entry_1d(mut hdr_json, mut first, mut payload, hf_layer_name(l, "post_attention_layernorm.weight"), m.blocks[l].norm2_gamma, eff_align)
+        append_st_entry_weight(mut hdr_json, mut first, mut payload, hf_layer_name(l, "mlp.gate_proj.weight"), m.blocks[l].w_gate, eff_align)
+        append_st_entry_weight(mut hdr_json, mut first, mut payload, hf_layer_name(l, "mlp.up_proj.weight"), m.blocks[l].w_up, eff_align)
+        append_st_entry_weight(mut hdr_json, mut first, mut payload, hf_layer_name(l, "mlp.down_proj.weight"), m.blocks[l].w_down, eff_align)
+    }
+    append_st_entry_1d(mut hdr_json, mut first, mut payload, "model.norm.weight", m.final_norm, eff_align)
+    if m.has_lm_head {
+        append_st_entry_weight(mut hdr_json, mut first, mut payload, "lm_head.weight", m.lm_head, eff_align)
+    }
+    hdr_json.push_str("}")
+
+    // Pad JSON header with trailing ASCII spaces so (8 + header_len) is `eff_align`-byte aligned!
+    let total_hdr = 8u64 + hdr_json.len()
+    let aligned_base = st_align_up(total_hdr, eff_align)
+    let space_pad = aligned_base - total_hdr
+    for _i in 0u64..space_pad {
+        hdr_json.push_byte(32u8)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(8u64 + hdr_json.len() + payload.len())
+    out.push_u64_le(hdr_json.len())
+    out.push_bytes(hdr_json.view_of())
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Write an aligned `.safetensors` file to disk.
+pub fn save_safetensors_llm(
+    path: str,
+    m: marrow_nn.LlmModel,
+    align: u64,
+) needs { std.sys.Fs } fails { SafetensorsError } {
+    let encoded = encode_safetensors_llm(m, align)
+    std.sys.Fs.write(path, encoded) catch {
+        _ => fail SafetensorsError.FsError { detail: path.clone() }
+    }
+}
