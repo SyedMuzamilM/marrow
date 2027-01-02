@@ -62,10 +62,17 @@ priv fn parse_flag_u64(args: [str], flag: str, default_val: u64) -> u64 {
 priv fn run_info() needs { std.sys.Stdio, marrow_gpu.Sys, marrow_core.Compute } {
     out_line("=== Marrow Hardware & Memory Telemetry (Blood 0.0.30) ===")
     let has_metal = marrow_gpu.metal_available()
-    let has_cuda = marrow_gpu.cuda_available()
+    let cuda_st = marrow_gpu.cuda_status()
     let has_accel = marrow_gpu.accelerate_available()
+    let cuda_line = if cuda_st == 1i32 {
+        marrow_gpu.query_device_name(3i32)
+    } else if cuda_st == -1i32 {
+        "NVIDIA GPU detected, but CUDA kernel/PTX initialization failed (cuda_status=-1)"
+    } else {
+        "not available (runtime dlopen ready on Linux/Win)"
+    }
     out_line("  Apple Metal GPU      : ${if has_metal { marrow_gpu.query_device_name(1i32) } else { "not available" }}")
-    out_line("  NVIDIA CUDA GPU      : ${if has_cuda { marrow_gpu.query_device_name(3i32) } else { "not available (runtime dlopen ready on Linux/Win)" }}")
+    out_line("  NVIDIA CUDA GPU      : ${cuda_line}")
     out_line("  Apple Accelerate AMX : ${if has_accel { "available (cblas_sgemm)" } else { "not available" }}")
     out_line("  Pure Blood SIMD      : available (std.simd.f32x4.fma + i8x16.sdot, caps: [])")
 
