@@ -1,0 +1,605 @@
+/// Hardening & regression tests for tabular/ModSet models:
+/// - `TabMQuantileNet.train_step` with `d_in < d_hidden` AND `d_in > d_hidden`
+/// - CQR monotonicity when `q_hat < 0` and locally scaled CQR-r coverage
+/// - `@budget(max_heap_allocs: 0)` for FP32 & Q8/F16 `predict_item`, batched LOO, and EMA
+/// - Length-bucketed mini-batch training parity vs per-item accumulation
+/// - `PleEncoder.fit_guided` (PLE-T) sharp threshold recovery
+/// - Finite-difference gradient checks for smooth Huber-pinball, FiLM, and `[CLS]` skip
+/// - Input bounds validation on `accum_bucket_grad` and `QuantizedModSetNet` LOO
+namespace marrow_nn
+
+@budget(max_heap_allocs: 0)
+priv fn call_predict_zero_alloc(
+    net: ModSetQuantileNet,
+    num_x: [f32],
+    mod_ids: [u32],
+    mod_vals: [f32],
+    mut scratch: ModSetEvalScratch,
+) -> QuantilePrediction needs { marrow_core.Compute } fails { marrow_core.Error } {
+    net.predict_item_with_scratch(num_x, mod_ids, mod_vals, mut scratch)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn call_loo_zero_alloc(
+    net: ModSetQuantileNet,
+    num_x: [f32],
+    mod_ids: [u32],
+    mod_vals: [f32],
+    mut scratch: ModSetEvalScratch,
+    mut attrs: [ModAttribution],
+) -> QuantilePrediction needs { marrow_core.Compute } fails { marrow_core.Error } {
+    net.explain_mods_loo_with_scratch(num_x, mod_ids, mod_vals, mut scratch, mut attrs)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn call_q8_loo_zero_alloc(
+    q: QuantizedModSetNet,
+    num_x: [f32],
+    mod_ids: [u32],
+    mod_vals: [f32],
+    mut scratch: Q8ModSetScratch,
+    mut attrs: [ModAttribution],
+) -> QuantilePrediction needs { marrow_core.Compute } fails { marrow_core.Error } {
+    q.explain_mods_loo_with_scratch(num_x, mod_ids, mod_vals, mut scratch, mut attrs)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn call_ema_update_zero_alloc(mut ema: ModSetEma, net: ModSetQuantileNet) {
+    ema.update(net)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn call_ema_swap_zero_alloc(mut ema: ModSetEma, mut net: ModSetQuantileNet) {
+    ema.swap_with(mut net)
+}
+
+priv fn make_test_modset(d_model: u64, n_heads: u64, d_ff: u64, n_layers: u64, k: u64, max_mods: u64) -> ModSetQuantileNet fails { marrow_core.Error } {
+    let data: [f32; 12] = [1.0f32, 0.1f32, 0.2f32, 10.0f32, 0.5f32, 0.4f32, 15.0f32, 0.8f32, 0.6f32, 16.0f32, 1.0f32, 0.9f32]
+    let enc = PleEncoder.fit(data, 4u64, 3u64, 4u64)?
+    let cfg = ModSetConfig {
+        n_num_features: 3u64,
+        num_ple_bins: 4u64,
+        mod_vocab_size: 32u64,
+        mod_val_dim: 2u64,
+        max_mods: max_mods,
+        d_model: d_model,
+        n_heads: n_heads,
+        d_ff: d_ff,
+        n_attn_layers: n_layers,
+        k_ensemble: k,
+        n_tabm_blocks: 1u64,
+        dropout_p: 0.0f32,
+        q_cfg: QuantileConfig.default_20_50_80(),
+    }
+    ModSetQuantileNet.new(cfg, move enc, 777u64)
+}
+
+priv fn make_test_modset_v2(d_model: u64, n_heads: u64, d_ff: u64, n_layers: u64, k: u64, max_mods: u64) -> ModSetQuantileNet fails { marrow_core.Error } {
+    let data: [f32; 12] = [1.0f32, 0.1f32, 0.2f32, 10.0f32, 0.5f32, 0.4f32, 15.0f32, 0.8f32, 0.6f32, 16.0f32, 1.0f32, 0.9f32]
+    let enc = PleEncoder.fit(data, 4u64, 3u64, 4u64)?
+    let cfg = ModSetConfig {
+        n_num_features: 3u64,
+        num_ple_bins: 4u64,
+        mod_vocab_size: 32u64,
+        mod_val_dim: 6u64,
+        max_mods: max_mods,
+        d_model: d_model,
+        n_heads: n_heads,
+        d_ff: d_ff,
+        n_attn_layers: n_layers,
+        k_ensemble: k,
+        n_tabm_blocks: 1u64,
+        dropout_p: 0.0f32,
+        q_cfg: QuantileConfig.calibrated_20_50_80(),
+        use_film: true,
+        use_cls_skip: true,
+        rademacher_init: true,
+    }
+    ModSetQuantileNet.new(cfg, move enc, 909u64)
+}
+
+test "tabm train_step handles both d_in < d_hidden and d_in > d_hidden without oob" {
+    provide { marrow_core.Pure } {
+        let rng = std.rand.seeded(101u64)
+        let opt = OptimConfig.adamw(0.01f32, 0.0f32)
+        let y: [f32; 2] = [1.0f32, 2.0f32]
+        let w: [f32; 2] = [1.0f32, 1.0f32]
+
+        let cfg_narrow = TabMConfig {
+            d_in: 3u64, d_hidden: 32u64, n_blocks: 2u64, k_heads: 4u64,
+            dropout_p: 0.0f32, max_batch: 2u64, q_cfg: QuantileConfig.default_20_50_80(),
+        }
+        let net_n = TabMQuantileNet.new(cfg_narrow, 1u64)
+        let x_n: [f32; 6] = [0.1f32, 0.2f32, 0.3f32, 0.4f32, 0.5f32, 0.6f32]
+        let loss_n = net_n.train_step(x_n, y, w, 2u64, opt, opt.lr, 1u64, mut rng)?
+        assert std.f32.is_finite(loss_n)
+
+        let cfg_wide = TabMConfig {
+            d_in: 48u64, d_hidden: 16u64, n_blocks: 2u64, k_heads: 4u64,
+            dropout_p: 0.0f32, max_batch: 2u64, q_cfg: QuantileConfig.default_20_50_80(),
+        }
+        let net_w = TabMQuantileNet.new(cfg_wide, 2u64)
+        let x_w = Vec.filled<f32>(96u64, 0.25f32)
+        let loss_w = net_w.train_step(x_w, y, w, 2u64, opt, opt.lr, 1u64, mut rng)?
+        assert std.f32.is_finite(loss_w)
+
+        net_n.calibrator = CqrCalibrator { alpha: 0.2f32, q_hat: -50.0f32, sample_count: 10u64 }
+        let pred = net_n.predict_one([0.1f32, 0.2f32, 0.3f32])?
+        assert pred.q_lo <= pred.q_mid
+        assert pred.q_mid <= pred.q_hi
+    }
+}
+
+test "modset predict and batched loo execute with zero heap allocations" {
+    provide { marrow_core.Pure } {
+        let net = make_test_modset(32u64, 4u64, 64u64, 2u64, 4u64, 8u64)?
+        let scratch = ModSetEvalScratch.new(net.cfg, net.header_emb.encoder.total_bins)
+        let dummy = ModAttribution { mod_index: 0u64, mod_id: 0u32, log_delta: 0.0f32, exp_delta: 1.0f32 }
+        let attrs: Vec<ModAttribution> = Vec.filled<ModAttribution>(4u64, dummy)
+
+        let num_x: [f32; 3] = [15.0f32, 0.5f32, 0.6f32]
+        let mod_ids: [u32; 4] = [1u32, 5u32, 9u32, 13u32]
+        let mod_vals: [f32; 8] = [0.2f32, 0.8f32, 0.5f32, 0.1f32, 0.9f32, 0.3f32, 0.4f32, 0.7f32]
+
+        let p1 = call_predict_zero_alloc(net, num_x, mod_ids, mod_vals, mut scratch)?
+        let p2 = call_loo_zero_alloc(net, num_x, mod_ids, mod_vals, mut scratch, mut attrs)?
+        assert std.f32.abs(p1.q_mid - p2.q_mid) < 1.0e-5f32
+
+        let qnet = QuantizedModSetNet.from_fp32(net)?
+        let qsc = Q8ModSetScratch.new(qnet)
+        let qattrs: Vec<ModAttribution> = Vec.filled<ModAttribution>(4u64, dummy)
+        let qp = call_q8_loo_zero_alloc(qnet, num_x, mod_ids, mod_vals, mut qsc, mut qattrs)?
+        let fp32_bytes = net.numel() * 4u64
+        let q8_bytes = qnet.weight_bytes()
+        assert q8_bytes * 2u64 < fp32_bytes
+        assert std.f32.abs(p2.q_mid - qp.q_mid) < 0.05f32
+    }
+}
+
+test "bucketed mini-batch gradient matches per-item accumulation" {
+    provide { marrow_core.Pure } {
+        let net_a = make_test_modset(16u64, 2u64, 32u64, 1u64, 2u64, 4u64)?
+        let net_b = make_test_modset(16u64, 2u64, 32u64, 1u64, 2u64, 4u64)?
+        let ws = ModSetBucketWorkspace.new(mut net_b, 4u64)
+
+        let num_x: [f32; 12] = [10.0f32, 0.2f32, 0.3f32, 12.0f32, 0.4f32, 0.5f32, 15.0f32, 0.6f32, 0.7f32, 16.0f32, 0.9f32, 0.8f32]
+        let mod_ids: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32]
+        let mod_vals: [f32; 16] = [0.1f32; 16]
+        let targets: [f32; 4] = [1.0f32, 1.5f32, 2.0f32, 3.0f32]
+        let weights: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+
+        net_a.zero_grad()
+        let loss_a: f32 = 0.0f32
+        let rng_a = std.rand.seeded(9u64)
+        for i in 0u64..4u64 {
+            let l = net_a.accum_item_grad(
+                num_x[(i * 3u64)..((i + 1u64) * 3u64)],
+                mod_ids[(i * 2u64)..((i + 1u64) * 2u64)],
+                mod_vals[(i * 4u64)..((i + 1u64) * 4u64)],
+                targets[i], weights[i], mut rng_a,
+            )?
+            loss_a = loss_a + l * 0.25f32
+        }
+        net_a.scale_grad(0.25f32)
+
+        net_b.zero_grad()
+        let rng_b = std.rand.seeded(9u64)
+        let loss_b = net_b.accum_bucket_grad(4u64, 2u64, num_x, mod_ids, mod_vals, targets, weights, mut ws, mut rng_b)?
+        assert std.f32.abs(loss_a - loss_b) < 1.0e-4f32
+        for i in 0u64..net_a.mod_val_proj.w.grad.len() {
+            assert std.f32.abs(net_a.mod_val_proj.w.grad[i] - net_b.mod_val_proj.w.grad[i]) < 1.0e-3f32
+        }
+    }
+}
+
+test "ple fit_guided discovers sharp threshold discontinuity" {
+    let n: u64 = 40u64
+    let xs: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ys: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let xv = (1u64 + i % 16u64).to_f32()
+        xs.push(xv)
+        // Sharp threshold discontinuity between x=14 and x=15
+        ys.push(if xv >= 15.0f32 { 4.5f32 } else { 0.2f32 })
+    }
+    let enc = PleEncoder.fit_guided(xs, ys, n, 1u64, 3u64, 2u64)?
+    let found_split = for i in 0u64..enc.edges.len() {
+        let e = enc.edges[i]
+        if e > 14.0f32 && e < 15.0f32 { break true }
+    } else {
+        false
+    }
+    assert found_split
+}
+
+test "smooth huber-pinball loss matches finite differences" {
+    let tau: f32 = 0.25f32
+    let delta: f32 = 0.05f32
+    let target: f32 = 1.0f32
+    let eps: f32 = 1.0e-3f32
+    let probes: [f32; 6] = [0.7f32, 0.96f32, 0.99f32, 1.01f32, 1.04f32, 1.3f32]
+    for i in 0u64..6u64 {
+        let p = probes[i]
+        let (_, g) = smooth_pinball_elem_grad(p, target, tau, delta)
+        let (lp, _) = smooth_pinball_elem_grad(p + eps, target, tau, delta)
+        let (lm, _) = smooth_pinball_elem_grad(p - eps, target, tau, delta)
+        let num = ((lp - lm) / (2.0 * eps.to_f64())).to_f32()
+        assert std.f32.abs(g - num) < 1.0e-3f32
+    }
+}
+
+test "modset v2 film + cls skip finite-diff grads and bucket parity" {
+    provide { marrow_core.Pure } {
+        let net = make_test_modset_v2(8u64, 2u64, 16u64, 1u64, 2u64, 4u64)?
+        net.tabm_head.cfg.q_cfg.decouple_mid = false
+        net.cfg.q_cfg.decouple_mid = false
+        let num_x: [f32; 3] = [14.0f32, 0.5f32, 0.7f32]
+        let mod_ids: [u32; 2] = [3u32, 7u32]
+        let mod_vals: [f32; 12] = [0.5f32, 0.8f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, -0.3f32, 0.4f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let y: f32 = 1.75f32
+        let w: f32 = 1.0f32
+
+        net.zero_grad()
+        let rng = std.rand.seeded(55u64)
+        let _ = net.accum_item_grad(num_x, mod_ids, mod_vals, y, w, mut rng)?
+        let g_scale = net.mod_val_scale.w.grad[0u64]
+        let g_shift = net.mod_val_proj.w.grad[0u64]
+        let g_cls = net.cls_token.grad[0u64]
+        let g_hdr = net.header_emb.proj.w.grad[0u64]
+        let g_emb = net.mod_emb.weight.grad[3u64 * 8u64]
+
+        let eps: f32 = 1.0e-3f32
+        let orig_s = net.mod_val_scale.w.data[0u64]
+        net.mod_val_scale.w.data[0u64] = orig_s + eps
+        let r1 = std.rand.seeded(55u64)
+        let lp1 = net.accum_item_grad(num_x, mod_ids, mod_vals, y, w, mut r1)?
+        net.mod_val_scale.w.data[0u64] = orig_s - eps
+        let r2 = std.rand.seeded(55u64)
+        let lm1 = net.accum_item_grad(num_x, mod_ids, mod_vals, y, w, mut r2)?
+        net.mod_val_scale.w.data[0u64] = orig_s
+        let fd_scale = (lp1 - lm1) / (2.0f32 * eps)
+        assert std.f32.abs(g_scale - fd_scale) < 0.02f32 * (1.0f32 + std.f32.abs(g_scale))
+
+        let orig_p = net.mod_val_proj.w.data[0u64]
+        net.mod_val_proj.w.data[0u64] = orig_p + eps
+        let r3 = std.rand.seeded(55u64)
+        let lp2 = net.accum_item_grad(num_x, mod_ids, mod_vals, y, w, mut r3)?
+        net.mod_val_proj.w.data[0u64] = orig_p - eps
+        let r4 = std.rand.seeded(55u64)
+        let lm2 = net.accum_item_grad(num_x, mod_ids, mod_vals, y, w, mut r4)?
+        net.mod_val_proj.w.data[0u64] = orig_p
+        let fd_shift = (lp2 - lm2) / (2.0f32 * eps)
+        assert std.f32.abs(g_shift - fd_shift) < 0.02f32 * (1.0f32 + std.f32.abs(g_shift))
+
+        let orig_c = net.cls_token.data[0u64]
+        net.cls_token.data[0u64] = orig_c + eps
+        let r5 = std.rand.seeded(55u64)
+        let lp3 = net.accum_item_grad(num_x, mod_ids, mod_vals, y, w, mut r5)?
+        net.cls_token.data[0u64] = orig_c - eps
+        let r6 = std.rand.seeded(55u64)
+        let lm3 = net.accum_item_grad(num_x, mod_ids, mod_vals, y, w, mut r6)?
+        net.cls_token.data[0u64] = orig_c
+        let fd_cls = (lp3 - lm3) / (2.0f32 * eps)
+        assert std.f32.abs(g_cls - fd_cls) < 0.02f32 * (1.0f32 + std.f32.abs(g_cls))
+
+        let orig_h = net.header_emb.proj.w.data[0u64]
+        net.header_emb.proj.w.data[0u64] = orig_h + eps
+        let r7 = std.rand.seeded(55u64)
+        let lp4 = net.accum_item_grad(num_x, mod_ids, mod_vals, y, w, mut r7)?
+        net.header_emb.proj.w.data[0u64] = orig_h - eps
+        let r8 = std.rand.seeded(55u64)
+        let lm4 = net.accum_item_grad(num_x, mod_ids, mod_vals, y, w, mut r8)?
+        net.header_emb.proj.w.data[0u64] = orig_h
+        let fd_hdr = (lp4 - lm4) / (2.0f32 * eps)
+        assert std.f32.abs(g_hdr - fd_hdr) < 0.02f32 * (1.0f32 + std.f32.abs(g_hdr))
+
+        let orig_e = net.mod_emb.weight.data[3u64 * 8u64]
+        net.mod_emb.weight.data[3u64 * 8u64] = orig_e + eps
+        let r9 = std.rand.seeded(55u64)
+        let lp5 = net.accum_item_grad(num_x, mod_ids, mod_vals, y, w, mut r9)?
+        net.mod_emb.weight.data[3u64 * 8u64] = orig_e - eps
+        let r10 = std.rand.seeded(55u64)
+        let lm5 = net.accum_item_grad(num_x, mod_ids, mod_vals, y, w, mut r10)?
+        net.mod_emb.weight.data[3u64 * 8u64] = orig_e
+        let fd_emb = (lp5 - lm5) / (2.0f32 * eps)
+        assert std.f32.abs(g_emb - fd_emb) < 0.02f32 * (1.0f32 + std.f32.abs(g_emb))
+
+        let net_a = make_test_modset_v2(16u64, 2u64, 32u64, 1u64, 2u64, 4u64)?
+        let net_b = make_test_modset_v2(16u64, 2u64, 32u64, 1u64, 2u64, 4u64)?
+        let ws = ModSetBucketWorkspace.new(mut net_b, 4u64)
+        let bx: [f32; 9] = [10.0f32, 0.2f32, 0.3f32, 12.0f32, 0.4f32, 0.5f32, 15.0f32, 0.6f32, 0.7f32]
+        let bids: [u32; 6] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32]
+        let bvals = Vec.filled<f32>(36u64, 0.2f32)
+        let by: [f32; 3] = [1.0f32, 1.5f32, 2.0f32]
+        let bw: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+
+        net_a.zero_grad()
+        let ra = std.rand.seeded(12u64)
+        let la: f32 = 0.0f32
+        for i in 0u64..3u64 {
+            la = la + net_a.accum_item_grad(
+                bx[(i * 3u64)..((i + 1u64) * 3u64)],
+                bids[(i * 2u64)..((i + 1u64) * 2u64)],
+                bvals[(i * 12u64)..((i + 1u64) * 12u64)],
+                by[i], bw[i], mut ra,
+            )? / 3.0f32
+        }
+        net_a.scale_grad(1.0f32 / 3.0f32)
+
+        net_b.zero_grad()
+        let rb = std.rand.seeded(12u64)
+        let lb = net_b.accum_bucket_grad(3u64, 2u64, bx, bids, bvals, by, bw, mut ws, mut rb)?
+        assert std.f32.abs(la - lb) < 1.0e-4f32
+        for i in 0u64..net_a.mod_val_scale.w.grad.len() {
+            assert std.f32.abs(net_a.mod_val_scale.w.grad[i] - net_b.mod_val_scale.w.grad[i]) < 1.0e-3f32
+        }
+        for i in 0u64..net_a.cls_token.grad.len() {
+            assert std.f32.abs(net_a.cls_token.grad[i] - net_b.cls_token.grad[i]) < 1.0e-3f32
+        }
+    }
+}
+
+test "cqr-r scaled calibrator preserves coverage and narrows low-spread intervals" {
+    let q_lo: [f32; 10] = [0.9f32, 0.9f32, 0.9f32, 0.9f32, 0.9f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let q_hi: [f32; 10] = [1.1f32, 1.1f32, 1.1f32, 1.1f32, 1.1f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32]
+    let target: [f32; 10] = [0.85f32, 1.15f32, 0.95f32, 1.05f32, 1.0f32, -0.5f32, 2.5f32, 0.5f32, 1.5f32, 1.0f32]
+    let cal_r = CqrCalibrator.fit_scaled(q_lo, q_hi, target, 0.2f32, 0.05f32)?
+    let (lo_narrow, hi_narrow) = cal_r.apply(0.9f32, 1.1f32)
+    let (lo_wide, hi_wide) = cal_r.apply(0.0f32, 2.0f32)
+    assert (hi_narrow - lo_narrow) < (hi_wide - lo_wide) * 0.2f32
+    let cov: u64 = 0u64
+    for i in 0u64..10u64 {
+        let (lo, hi) = cal_r.apply(q_lo[i], q_hi[i])
+        if target[i] >= lo && target[i] <= hi { cov += 1u64 }
+    }
+    assert cov >= 8u64
+}
+
+test "modset v2 fp32 and q8/f16 batched loo match subsets with zero allocs" {
+    provide { marrow_core.Pure } {
+        let net = make_test_modset_v2(32u64, 4u64, 64u64, 2u64, 4u64, 8u64)?
+        net.tabm_head.calibrator = CqrCalibrator { alpha: 0.4f32, q_hat: 0.12f32, sample_count: 50u64, scaled: true, min_spread: 0.05f32 }
+        let scratch = ModSetEvalScratch.new(net.cfg, net.header_emb.encoder.total_bins)
+        let dummy = ModAttribution { mod_index: 0u64, mod_id: 0u32, log_delta: 0.0f32, exp_delta: 1.0f32 }
+        let attrs: Vec<ModAttribution> = Vec.filled<ModAttribution>(3u64, dummy)
+
+        let num_x: [f32; 3] = [15.0f32, 0.5f32, 0.6f32]
+        let mod_ids: [u32; 3] = [1u32, 5u32, 9u32]
+        let mod_vals = Vec.filled<f32>(18u64, 0.4f32)
+
+        let base = call_loo_zero_alloc(net, num_x, mod_ids, mod_vals, mut scratch, mut attrs)?
+        let sub_ids: [u32; 2] = [1u32, 9u32]
+        let sub_vals = Vec.filled<f32>(12u64, 0.4f32)
+        let p_sub = net.predict_item_with_scratch(num_x, sub_ids, sub_vals, mut scratch)?
+        assert std.f32.abs(attrs[1u64].log_delta - (base.q_mid - p_sub.q_mid)) < 1.0e-4f32
+
+        let qnet = QuantizedModSetNet.from_fp32(net)?
+        let qsc = Q8ModSetScratch.new(qnet)
+        let qattrs: Vec<ModAttribution> = Vec.filled<ModAttribution>(3u64, dummy)
+        let qp = call_q8_loo_zero_alloc(qnet, num_x, mod_ids, mod_vals, mut qsc, mut qattrs)?
+        assert std.f32.abs(base.q_mid - qp.q_mid) < 0.08f32
+        assert qnet.weight_bytes() * 2u64 < net.numel() * 4u64
+    }
+}
+
+test "modset ema blends with warmup decay and restores live weights on double swap" {
+    let net = make_test_modset_v2(16u64, 2u64, 32u64, 1u64, 2u64, 4u64)?
+    let ema = ModSetEma.new(net, 0.99f32)
+    let orig_cls = net.cls_token.data[0u64]
+    let orig_hdr = net.header_emb.proj.w.data[0u64]
+    let updated_cls = orig_cls + 1.0f32
+    let updated_hdr = orig_hdr + 2.0f32
+    net.cls_token.data[0u64] = updated_cls
+    net.header_emb.proj.w.data[0u64] = updated_hdr
+
+    call_ema_update_zero_alloc(mut ema, net)
+    // At update 1: eff = min(0.99, 2 / 11) = 2/11
+    let alpha: f32 = 2.0f32 / 11.0f32
+    let exp_cls = alpha * orig_cls + (1.0f32 - alpha) * updated_cls
+    let exp_hdr = alpha * orig_hdr + (1.0f32 - alpha) * updated_hdr
+    assert std.f32.abs(ema.cls_token[0u64] - exp_cls) < 1.0e-5f32
+    assert std.f32.abs(ema.header_w[0u64] - exp_hdr) < 1.0e-5f32
+
+    call_ema_swap_zero_alloc(mut ema, mut net)
+    assert std.f32.abs(net.cls_token.data[0u64] - exp_cls) < 1.0e-5f32
+    call_ema_swap_zero_alloc(mut ema, mut net)
+    assert net.cls_token.data[0u64] == updated_cls
+    assert net.header_emb.proj.w.data[0u64] == updated_hdr
+}
+
+test "bucket and quantized loo validate input lengths and vocab bounds" {
+    provide { marrow_core.Pure } {
+        let net = make_test_modset_v2(16u64, 2u64, 32u64, 1u64, 2u64, 4u64)?
+        let ws = ModSetBucketWorkspace.new(mut net, 2u64)
+        let rng = std.rand.seeded(3u64)
+        let bad_id_hit = try {
+            let _ = net.accum_bucket_grad(
+                1u64, 1u64, [1.0f32, 0.2f32, 0.3f32], [99u32],
+                [0.0f32; 6], [1.0f32], [1.0f32], mut ws, mut rng,
+            )?
+            false
+        } catch {
+            marrow_core.Error.IndexOutOfBounds { .. } => true,
+            marrow_core.Error.InvalidShape { .. } => false,
+            marrow_core.Error.ShapeMismatch { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.BufferTooSmall { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert bad_id_hit
+
+        let qnet = QuantizedModSetNet.from_fp32(net)?
+        let qsc = Q8ModSetScratch.new(qnet)
+        let dummy = ModAttribution { mod_index: 0u64, mod_id: 0u32, log_delta: 0.0f32, exp_delta: 1.0f32 }
+        let attrs = Vec.filled<ModAttribution>(1u64, dummy)
+        let q_bad_id = try {
+            let _ = qnet.explain_mods_loo_with_scratch([1.0f32, 0.2f32, 0.3f32], [99u32], [0.0f32; 6], mut qsc, mut attrs)?
+            false
+        } catch {
+            marrow_core.Error.IndexOutOfBounds { .. } => true,
+            marrow_core.Error.InvalidShape { .. } => false,
+            marrow_core.Error.ShapeMismatch { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.BufferTooSmall { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert q_bad_id
+    }
+}
+
+priv fn expect_invalid_quantile_cfg(cfg: QuantileConfig) -> bool {
+    let raw: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let target: [f32; 1] = [1.0f32]
+    let weights: [f32; 1] = [1.0f32]
+    let q_out: [f32; 3] = [0.0f32; 3]
+    let draw: [f32; 3] = [0.0f32; 3]
+    try {
+        let _ = quantile_head3_loss_backward(raw, target, weights, 1u64, cfg, mut q_out, mut draw)?
+        false
+    } catch {
+        marrow_core.Error.InvalidShape { .. } => true,
+        marrow_core.Error.ShapeMismatch { .. } => false,
+        marrow_core.Error.DimMismatch { .. } => false,
+        marrow_core.Error.DimensionOverflow => false,
+        marrow_core.Error.BufferTooSmall { .. } => false,
+        marrow_core.Error.IndexOutOfBounds { .. } => false,
+        marrow_core.Error.InvalidQuantBlock { .. } => false,
+        marrow_core.Error.BackendError { .. } => false,
+    }
+}
+
+test "quantile_head3_loss_backward rejects non-monotonic tau levels" {
+    assert expect_invalid_quantile_cfg(QuantileConfig { tau_lo: 0.6f32, tau_mid: 0.5f32, tau_hi: 0.9f32 })
+    assert expect_invalid_quantile_cfg(QuantileConfig { tau_lo: 0.2f32, tau_mid: 0.5f32, tau_hi: 0.5f32 })
+    assert expect_invalid_quantile_cfg(QuantileConfig { tau_lo: 0.0f32, tau_mid: 0.5f32, tau_hi: 0.8f32 })
+    assert expect_invalid_quantile_cfg(QuantileConfig { tau_lo: std.f32.NAN, tau_mid: 0.5f32, tau_hi: 0.8f32 })
+}
+
+test "cqr fit and fit_scaled return +inf virtual order statistic when alpha < 1/(n+1)" {
+    let q_lo: [f32; 4] = [0.8f32, 0.9f32, 1.0f32, 1.1f32]
+    let q_hi: [f32; 4] = [1.2f32, 1.3f32, 1.4f32, 1.5f32]
+    let target: [f32; 4] = [0.7f32, 1.0f32, 1.6f32, 1.3f32]
+    // n = 4 => 1 / (n + 1) = 0.2 > alpha = 0.1
+    let cal = CqrCalibrator.fit(q_lo, q_hi, target, 0.1f32)?
+    assert cal.q_hat.is_infinite() && cal.q_hat > 0.0f32
+    let (lo, hi) = cal.apply(1.0f32, 2.0f32)
+    assert lo.is_infinite() && lo < 0.0f32 && hi.is_infinite() && hi > 0.0f32
+
+    let cal_r = CqrCalibrator.fit_scaled(q_lo, q_hi, target, 0.1f32, 0.05f32)?
+    assert cal_r.q_hat.is_infinite() && cal_r.q_hat > 0.0f32
+    let (lor, hir) = cal_r.apply(1.0f32, 2.0f32)
+    assert lor.is_infinite() && lor < 0.0f32 && hir.is_infinite() && hir > 0.0f32
+}
+
+test "modset accum_item_grad preserves nonuniform sample weights and matches accum_bucket_grad" {
+    provide { marrow_core.Pure } {
+        let net_a = make_test_modset_v2(16u64, 2u64, 32u64, 1u64, 2u64, 4u64)?
+        let net_b = make_test_modset_v2(16u64, 2u64, 32u64, 1u64, 2u64, 4u64)?
+        let net_u = make_test_modset_v2(16u64, 2u64, 32u64, 1u64, 2u64, 4u64)?
+        let ws = ModSetBucketWorkspace.new(mut net_b, 4u64)
+
+        let bx: [f32; 12] = [10.0f32, 0.2f32, 0.3f32, 12.0f32, 0.4f32, 0.5f32, 15.0f32, 0.6f32, 0.7f32, 16.0f32, 0.9f32, 0.8f32]
+        let bids: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32]
+        let bvals = Vec.filled<f32>(48u64, 0.2f32)
+        let by: [f32; 4] = [1.0f32, 2.5f32, 0.5f32, 3.0f32]
+        let bw: [f32; 4] = [0.25f32, 2.0f32, 0.0f32, 1.75f32]
+        let bu: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        let sum_w: f32 = 4.0f32
+
+        net_a.zero_grad()
+        let ra = std.rand.seeded(19u64)
+        let la_sum: f32 = 0.0f32
+        for i in 0u64..4u64 {
+            la_sum = la_sum + net_a.accum_item_grad(
+                bx[(i * 3u64)..((i + 1u64) * 3u64)],
+                bids[(i * 2u64)..((i + 1u64) * 2u64)],
+                bvals[(i * 12u64)..((i + 1u64) * 12u64)],
+                by[i], bw[i], mut ra,
+            )?
+        }
+        let la = la_sum / sum_w
+        net_a.scale_grad(1.0f32 / sum_w)
+
+        net_b.zero_grad()
+        let rb = std.rand.seeded(19u64)
+        let lb = net_b.accum_bucket_grad(4u64, 2u64, bx, bids, bvals, by, bw, mut ws, mut rb)?
+
+        net_u.zero_grad()
+        let ru = std.rand.seeded(19u64)
+        let _ = net_u.accum_bucket_grad(4u64, 2u64, bx, bids, bvals, by, bu, mut ws, mut ru)?
+
+        assert std.f32.abs(la - lb) < 1.0e-4f32
+        let diff_vs_uniform: f32 = 0.0f32
+        for i in 0u64..net_a.mod_val_proj.w.grad.len() {
+            assert std.f32.abs(net_a.mod_val_proj.w.grad[i] - net_b.mod_val_proj.w.grad[i]) < 1.0e-3f32
+            diff_vs_uniform = diff_vs_uniform + std.f32.abs(net_a.mod_val_proj.w.grad[i] - net_u.mod_val_proj.w.grad[i])
+        }
+        for i in 0u64..net_a.mod_val_scale.w.grad.len() {
+            assert std.f32.abs(net_a.mod_val_scale.w.grad[i] - net_b.mod_val_scale.w.grad[i]) < 1.0e-3f32
+        }
+        for i in 0u64..net_a.cls_token.grad.len() {
+            assert std.f32.abs(net_a.cls_token.grad[i] - net_b.cls_token.grad[i]) < 1.0e-3f32
+        }
+        assert diff_vs_uniform > 1.0e-3f32
+    }
+}
+
+test "attention blocks reject zero or non-divisible head counts" {
+    provide { marrow_core.Pure } {
+        let bad_zero = try {
+            let _ = checked_head_dim(16u64, 0u64)?
+            false
+        } catch {
+            marrow_core.Error.InvalidShape { .. } => true,
+            marrow_core.Error.ShapeMismatch { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.BufferTooSmall { .. } => false,
+            marrow_core.Error.IndexOutOfBounds { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert bad_zero
+
+        let bad_mod = try {
+            let _ = checked_head_dim(16u64, 5u64)?
+            false
+        } catch {
+            marrow_core.Error.InvalidShape { .. } => true,
+            marrow_core.Error.ShapeMismatch { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.BufferTooSmall { .. } => false,
+            marrow_core.Error.IndexOutOfBounds { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert bad_mod
+
+        let net = make_test_modset_v2(16u64, 2u64, 32u64, 1u64, 2u64, 4u64)?
+        net.attn_blocks[0u64].n_heads = 5u64
+        let ws = ModSetBucketWorkspace.new(mut net, 2u64)
+        let rng = std.rand.seeded(7u64)
+        let block_bad = try {
+            let _ = net.accum_bucket_grad(
+                1u64, 1u64, [1.0f32, 0.2f32, 0.3f32], [1u32],
+                [0.0f32; 6], [1.0f32], [1.0f32], mut ws, mut rng,
+            )?
+            false
+        } catch {
+            marrow_core.Error.InvalidShape { .. } => true,
+            marrow_core.Error.ShapeMismatch { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.BufferTooSmall { .. } => false,
+            marrow_core.Error.IndexOutOfBounds { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert block_bad
+    }
+}

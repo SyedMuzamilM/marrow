@@ -1,0 +1,663 @@
+/// Unit, gradient-check, permutation-invariance, CQR coverage, and end-to-end
+/// synthetic weighted-set tests for tabular/quantile/set-attention layers.
+namespace marrow_nn
+
+priv fn td_abs(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn assert_grad_close(analytic: f32, numeric: f32, tol: f32) {
+    let diff = td_abs(analytic - numeric)
+    let scale = if td_abs(analytic) > td_abs(numeric) { td_abs(analytic) } else { td_abs(numeric) }
+    let limit = if scale > 1.0f32 { tol * scale } else { tol }
+    assert diff <= limit
+}
+
+test "huber and pinball losses pass finite-difference gradcheck with and without weights" {
+    let pred: [f32; 4] = [-1.4f32, -0.25f32, 0.35f32, 1.8f32]
+    let target: [f32; 4] = [0.2f32, 0.4f32, -0.15f32, 0.5f32]
+    let empty_w: [f32] = []
+    let weights: [f32; 4] = [1.0f32, 2.5f32, 0.5f32, 1.5f32]
+    let eps: f32 = 1.0e-3f32
+
+    // Huber unweighted
+    let dp: Vec<f32> = Vec.filled<f32>(4u64, 0.0f32)
+    let _ = huber_loss(pred, target, empty_w, 0.5f32, mut dp)?
+    let p_tmp: Vec<f32> = pred.to_vec()
+    let d_tmp: Vec<f32> = Vec.filled<f32>(4u64, 0.0f32)
+    for i in 0u64..4u64 {
+        let orig = p_tmp[i]
+        p_tmp[i] = orig + eps
+        let lp = huber_loss(p_tmp, target, empty_w, 0.5f32, mut d_tmp)?
+        p_tmp[i] = orig - eps
+        let lm = huber_loss(p_tmp, target, empty_w, 0.5f32, mut d_tmp)?
+        p_tmp[i] = orig
+        assert_grad_close(dp[i], (lp - lm) / (2.0f32 * eps), 4.0e-3f32)
+    }
+
+    // Huber weighted
+    let _ = huber_loss(pred, target, weights, 0.5f32, mut dp)?
+    for i in 0u64..4u64 {
+        let orig = p_tmp[i]
+        p_tmp[i] = orig + eps
+        let lp = huber_loss(p_tmp, target, weights, 0.5f32, mut d_tmp)?
+        p_tmp[i] = orig - eps
+        let lm = huber_loss(p_tmp, target, weights, 0.5f32, mut d_tmp)?
+        p_tmp[i] = orig
+        assert_grad_close(dp[i], (lp - lm) / (2.0f32 * eps), 4.0e-3f32)
+    }
+
+    // Pinball unweighted & weighted (inputs strictly away from target)
+    let _ = pinball_loss(pred, target, empty_w, 0.2f32, mut dp)?
+    for i in 0u64..4u64 {
+        let orig = p_tmp[i]
+        p_tmp[i] = orig + eps
+        let lp = pinball_loss(p_tmp, target, empty_w, 0.2f32, mut d_tmp)?
+        p_tmp[i] = orig - eps
+        let lm = pinball_loss(p_tmp, target, empty_w, 0.2f32, mut d_tmp)?
+        p_tmp[i] = orig
+        assert_grad_close(dp[i], (lp - lm) / (2.0f32 * eps), 4.0e-3f32)
+    }
+
+    let _ = pinball_loss(pred, target, weights, 0.8f32, mut dp)?
+    for i in 0u64..4u64 {
+        let orig = p_tmp[i]
+        p_tmp[i] = orig + eps
+        let lp = pinball_loss(p_tmp, target, weights, 0.8f32, mut d_tmp)?
+        p_tmp[i] = orig - eps
+        let lm = pinball_loss(p_tmp, target, weights, 0.8f32, mut d_tmp)?
+        p_tmp[i] = orig
+        assert_grad_close(dp[i], (lp - lm) / (2.0f32 * eps), 4.0e-3f32)
+    }
+}
+
+test "quantile_head3 enforces non-crossing and passes finite-difference gradcheck" {
+    let raw: [f32; 6] = [
+        0.4f32, -0.7f32, 0.3f32,
+        1.1f32, 0.2f32, -1.2f32,
+    ]
+    let target: [f32; 2] = [0.95f32, 0.25f32]
+    let weights: [f32; 2] = [1.0f32, 2.0f32]
+    let q_cfg = QuantileConfig.default_20_50_80()
+    let q_out = Vec.filled<f32>(6u64, 0.0f32)
+    let draw = Vec.filled<f32>(6u64, 0.0f32)
+
+    let _ = quantile_head3_loss_backward(raw, target, weights, 2u64, q_cfg, mut q_out, mut draw)?
+    assert q_out[0u64] <= q_out[1u64] && q_out[1u64] <= q_out[2u64]
+    assert q_out[3u64] <= q_out[4u64] && q_out[4u64] <= q_out[5u64]
+
+    let eps: f32 = 1.0e-3f32
+    let r_tmp = raw.to_vec()
+    let q_tmp = Vec.filled<f32>(6u64, 0.0f32)
+    let d_tmp = Vec.filled<f32>(6u64, 0.0f32)
+    for i in 0u64..6u64 {
+        let orig = r_tmp[i]
+        r_tmp[i] = orig + eps
+        let lp = quantile_head3_loss_backward(r_tmp, target, weights, 2u64, q_cfg, mut q_tmp, mut d_tmp)?
+        r_tmp[i] = orig - eps
+        let lm = quantile_head3_loss_backward(r_tmp, target, weights, 2u64, q_cfg, mut q_tmp, mut d_tmp)?
+        r_tmp[i] = orig
+        assert_grad_close(draw[i], (lp - lm) / (2.0f32 * eps), 5.0e-3f32)
+    }
+}
+
+test "dropout is identity in eval mode and preserves forward mask in backward" {
+    let rng = std.rand.seeded(11u64)
+    let d = Dropout.new(0.4f32, 64u64)
+    let x = Vec.filled<f32>(64u64, 2.0f32)
+    let out = Vec.filled<f32>(64u64, 0.0f32)
+    let dx = Vec.filled<f32>(64u64, 0.0f32)
+
+    d.forward(x, 64u64, false, mut rng, mut out)?
+    for i in 0u64..64u64 { assert out[i] == 2.0f32 }
+
+    d.forward(x, 64u64, true, mut rng, mut out)?
+    let zeros: u64 = 0u64
+    let expected_scale = 1.0f32 / 0.6f32
+    for i in 0u64..64u64 {
+        if out[i] == 0.0f32 {
+            zeros += 1u64
+        } else {
+            assert td_abs(out[i] - 2.0f32 * expected_scale) < 1.0e-5f32
+        }
+    }
+    assert zeros > 8u64 && zeros < 48u64
+
+    let dout = Vec.filled<f32>(64u64, 3.0f32)
+    d.backward(dout, 64u64, true, mut dx)?
+    for i in 0u64..64u64 {
+        if out[i] == 0.0f32 {
+            assert dx[i] == 0.0f32
+        } else {
+            assert td_abs(dx[i] - 3.0f32 * expected_scale) < 1.0e-5f32
+        }
+    }
+}
+
+test "ple encoder is monotone, clamped, and handles constant features safely" {
+    // 5 rows, 2 features: feat0 varies [10..50], feat1 is constant [7.0]
+    let vals: [f32; 10] = [
+        10.0f32, 7.0f32,
+        20.0f32, 7.0f32,
+        30.0f32, 7.0f32,
+        40.0f32, 7.0f32,
+        50.0f32, 7.0f32,
+    ]
+    let enc = PleEncoder.fit(vals, 5u64, 2u64, 4u64)?
+    let row_lo: [f32; 2] = [-5.0f32, 7.0f32]
+    let row_mid: [f32; 2] = [25.0f32, 99.0f32]
+    let row_hi: [f32; 2] = [90.0f32, -3.0f32]
+    let out_lo = Vec.filled<f32>(enc.total_bins, 0.0f32)
+    let out_mid = Vec.filled<f32>(enc.total_bins, 0.0f32)
+    let out_hi = Vec.filled<f32>(enc.total_bins, 0.0f32)
+
+    enc.encode_row(row_lo, mut out_lo)?
+    enc.encode_row(row_mid, mut out_mid)?
+    enc.encode_row(row_hi, mut out_hi)?
+
+    let f0_end = enc.bin_offsets[1u64]
+    for b in 0u64..f0_end {
+        assert out_lo[b] == 0.0f32
+        assert out_hi[b] == 1.0f32
+        assert out_mid[b] >= 0.0f32 && out_mid[b] <= 1.0f32
+    }
+    // Constant feature outputs 0.0 with no NaN/Inf
+    for b in f0_end..enc.total_bins {
+        assert out_lo[b] == 0.0f32
+        assert out_mid[b] == 0.0f32
+        assert out_hi[b] == 0.0f32
+    }
+    assert out_mid[0u64] == 1.0f32
+    assert td_abs(out_mid[1u64] - 0.5f32) < 1.0e-5f32
+    assert out_mid[2u64] == 0.0f32
+}
+
+test "ple embedding passes finite-difference gradcheck" {
+    provide { marrow_core.Pure } {
+        let rng = std.rand.seeded(19u64)
+        let data: [f32; 8] = [
+            14.0f32, 10.0f32,
+            15.0f32, 40.0f32,
+            16.0f32, 80.0f32,
+            16.0f32, 120.0f32,
+        ]
+        let enc = PleEncoder.fit(data, 4u64, 2u64, 3u64)?
+        let pe = PleEmbedding.new(move enc, 4u64, 2u64, .Silu, mut rng)
+        let x: [f32; 4] = [14.5f32, 55.0f32, 15.7f32, 95.0f32]
+        let out = Vec.filled<f32>(8u64, 0.0f32)
+        let dout: [f32; 8] = [0.2f32, -0.3f32, 0.5f32, 0.1f32, -0.4f32, 0.3f32, 0.6f32, -0.2f32]
+
+        pe.forward(x, 2u64, mut out)?
+        pe.zero_grad()
+        pe.backward(dout, 2u64)?
+
+        let eps: f32 = 1.0e-3f32
+        let w_grad_0 = pe.proj.w.grad[0u64]
+        let w_grad_5 = pe.proj.w.grad[5u64]
+        let b_grad_1 = pe.proj.b.grad[1u64]
+        let ple_s = Vec.filled<f32>(2u64 * pe.encoder.total_bins, 0.0f32)
+        let out_p = Vec.filled<f32>(8u64, 0.0f32)
+        let out_m = Vec.filled<f32>(8u64, 0.0f32)
+
+        let orig_w0 = pe.proj.w.data[0u64]
+        pe.proj.w.data[0u64] = orig_w0 + eps
+        pe.forward_eval(x, 2u64, mut ple_s, mut out_p)?
+        pe.proj.w.data[0u64] = orig_w0 - eps
+        pe.forward_eval(x, 2u64, mut ple_s, mut out_m)?
+        pe.proj.w.data[0u64] = orig_w0
+        let num_w0: f32 = 0.0f32
+        for i in 0u64..8u64 { num_w0 = num_w0 + dout[i] * (out_p[i] - out_m[i]) }
+        assert_grad_close(w_grad_0, num_w0 / (2.0f32 * eps), 6.0e-3f32)
+
+        let orig_w5 = pe.proj.w.data[5u64]
+        pe.proj.w.data[5u64] = orig_w5 + eps
+        pe.forward_eval(x, 2u64, mut ple_s, mut out_p)?
+        pe.proj.w.data[5u64] = orig_w5 - eps
+        pe.forward_eval(x, 2u64, mut ple_s, mut out_m)?
+        pe.proj.w.data[5u64] = orig_w5
+        let num_w5: f32 = 0.0f32
+        for i in 0u64..8u64 { num_w5 = num_w5 + dout[i] * (out_p[i] - out_m[i]) }
+        assert_grad_close(w_grad_5, num_w5 / (2.0f32 * eps), 6.0e-3f32)
+
+        let orig_b1 = pe.proj.b.data[1u64]
+        pe.proj.b.data[1u64] = orig_b1 + eps
+        pe.forward_eval(x, 2u64, mut ple_s, mut out_p)?
+        pe.proj.b.data[1u64] = orig_b1 - eps
+        pe.forward_eval(x, 2u64, mut ple_s, mut out_m)?
+        pe.proj.b.data[1u64] = orig_b1
+        let num_b1: f32 = 0.0f32
+        for i in 0u64..8u64 { num_b1 = num_b1 + dout[i] * (out_p[i] - out_m[i]) }
+        assert_grad_close(b_grad_1, num_b1 / (2.0f32 * eps), 6.0e-3f32)
+    }
+}
+
+priv fn dot_f32(a: [f32], b: [f32]) -> f32 {
+    let s: f32 = 0.0f32
+    for i in 0u64..a.len() { s = s + a[i] * b[i] }
+    s
+}
+
+test "tabm linear passes finite-difference gradcheck for W, b, r, s, head_b, and dx" {
+    provide { marrow_core.Pure } {
+        let rng = std.rand.seeded(23u64)
+        let m: u64 = 2u64
+        let kh: u64 = 3u64
+        let inf: u64 = 3u64
+        let outf: u64 = 2u64
+        let l = TabMLinear.new(inf, outf, kh, mut rng)
+        let rows = m * kh
+        let x = marrow_core.Tensor.randn(marrow_core.Shape.d2(rows, inf), 0.0f32, 0.7f32, mut rng)
+        let dout = marrow_core.Tensor.randn(marrow_core.Shape.d2(rows, outf), 0.0f32, 0.7f32, mut rng)
+        let x_sc = Vec.filled<f32>(rows * inf, 0.0f32)
+        let y_lin = Vec.filled<f32>(rows * outf, 0.0f32)
+        let out = Vec.filled<f32>(rows * outf, 0.0f32)
+        let dy_lin = Vec.filled<f32>(rows * outf, 0.0f32)
+        let dx_sc = Vec.filled<f32>(rows * inf, 0.0f32)
+        let dx = Vec.filled<f32>(rows * inf, 0.0f32)
+
+        l.forward(x.data, m, mut x_sc, mut y_lin, mut out)?
+        l.zero_grad()
+        l.backward(x.data, x_sc, y_lin, dout.data, m, mut dy_lin, mut dx_sc, mut dx, true)?
+
+        let eps: f32 = 1.0e-3f32
+        let xs_t = Vec.filled<f32>(rows * inf, 0.0f32)
+        let yl_t = Vec.filled<f32>(rows * outf, 0.0f32)
+        let op = Vec.filled<f32>(rows * outf, 0.0f32)
+        let om = Vec.filled<f32>(rows * outf, 0.0f32)
+
+        // Check W[2]
+        let gw = l.linear.w.grad[2u64]
+        let ov = l.linear.w.data[2u64]
+        l.linear.w.data[2u64] = ov + eps
+        l.forward(x.data, m, mut xs_t, mut yl_t, mut op)?
+        l.linear.w.data[2u64] = ov - eps
+        l.forward(x.data, m, mut xs_t, mut yl_t, mut om)?
+        l.linear.w.data[2u64] = ov
+        assert_grad_close(gw, (dot_f32(op, dout.data) - dot_f32(om, dout.data)) / (2.0f32 * eps), 8.0e-3f32)
+
+        // Check b[1]
+        let gb = l.linear.b.grad[1u64]
+        let ovb = l.linear.b.data[1u64]
+        l.linear.b.data[1u64] = ovb + eps
+        l.forward(x.data, m, mut xs_t, mut yl_t, mut op)?
+        l.linear.b.data[1u64] = ovb - eps
+        l.forward(x.data, m, mut xs_t, mut yl_t, mut om)?
+        l.linear.b.data[1u64] = ovb
+        assert_grad_close(gb, (dot_f32(op, dout.data) - dot_f32(om, dout.data)) / (2.0f32 * eps), 8.0e-3f32)
+
+        // Check r[4]
+        let gr = l.r.grad[4u64]
+        let ovr = l.r.data[4u64]
+        l.r.data[4u64] = ovr + eps
+        l.forward(x.data, m, mut xs_t, mut yl_t, mut op)?
+        l.r.data[4u64] = ovr - eps
+        l.forward(x.data, m, mut xs_t, mut yl_t, mut om)?
+        l.r.data[4u64] = ovr
+        assert_grad_close(gr, (dot_f32(op, dout.data) - dot_f32(om, dout.data)) / (2.0f32 * eps), 8.0e-3f32)
+
+        // Check s[3]
+        let gs = l.s.grad[3u64]
+        let ovs = l.s.data[3u64]
+        l.s.data[3u64] = ovs + eps
+        l.forward(x.data, m, mut xs_t, mut yl_t, mut op)?
+        l.s.data[3u64] = ovs - eps
+        l.forward(x.data, m, mut xs_t, mut yl_t, mut om)?
+        l.s.data[3u64] = ovs
+        assert_grad_close(gs, (dot_f32(op, dout.data) - dot_f32(om, dout.data)) / (2.0f32 * eps), 8.0e-3f32)
+
+        // Check head_b[2]
+        let ghb = l.head_b.grad[2u64]
+        let ovhb = l.head_b.data[2u64]
+        l.head_b.data[2u64] = ovhb + eps
+        l.forward(x.data, m, mut xs_t, mut yl_t, mut op)?
+        l.head_b.data[2u64] = ovhb - eps
+        l.forward(x.data, m, mut xs_t, mut yl_t, mut om)?
+        l.head_b.data[2u64] = ovhb
+        assert_grad_close(ghb, (dot_f32(op, dout.data) - dot_f32(om, dout.data)) / (2.0f32 * eps), 8.0e-3f32)
+
+        // Check dx[7]
+        let gdx = dx[7u64]
+        let ovx = x.data[7u64]
+        x.data[7u64] = ovx + eps
+        l.forward(x.data, m, mut xs_t, mut yl_t, mut op)?
+        x.data[7u64] = ovx - eps
+        l.forward(x.data, m, mut xs_t, mut yl_t, mut om)?
+        x.data[7u64] = ovx
+        assert_grad_close(gdx, (dot_f32(op, dout.data) - dot_f32(om, dout.data)) / (2.0f32 * eps), 8.0e-3f32)
+    }
+}
+
+priv fn eval_biattn_loss(
+    blk: BiAttnBlock,
+    x_in: [f32],
+    dout: [f32],
+    seq: u64,
+) -> f32 needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let d = blk.d_model
+    let td = seq * d
+    let tff = seq * blk.d_ff
+    let xc = x_in.to_vec()
+    let h = Vec.filled<f32>(td, 0.0f32)
+    let rstd = Vec.filled<f32>(seq, 0.0f32)
+    let t1 = Vec.filled<f32>(td, 0.0f32)
+    let t2 = Vec.filled<f32>(td, 0.0f32)
+    let t3 = Vec.filled<f32>(td, 0.0f32)
+    let qh = Vec.filled<f32>(td, 0.0f32)
+    let kh = Vec.filled<f32>(td, 0.0f32)
+    let vh = Vec.filled<f32>(td, 0.0f32)
+    let ah = Vec.filled<f32>(td, 0.0f32)
+    let lse = Vec.filled<f32>(blk.n_heads * seq, 0.0f32)
+    let gate = Vec.filled<f32>(tff, 0.0f32)
+    let up = Vec.filled<f32>(tff, 0.0f32)
+    blk.forward_eval(seq, mut xc, mut h, mut rstd, mut t1, mut t2, mut t3, mut qh, mut kh, mut vh, mut ah, mut lse, mut gate, mut up)?
+    dot_f32(xc, dout)
+}
+
+test "biattn block is permutation-invariant over mod tokens and passes gradcheck" {
+    provide { marrow_core.Pure } {
+        let rng = std.rand.seeded(31u64)
+        let d: u64 = 8u64
+        let nh: u64 = 2u64
+        let ff: u64 = 16u64
+        let seq: u64 = 4u64
+        let td = seq * d
+        let tff = seq * ff
+        let blk = BiAttnBlock.new(d, nh, ff, seq, mut rng)
+
+        let x_a = marrow_core.Tensor.randn(marrow_core.Shape.d2(seq, d), 0.0f32, 0.5f32, mut rng)
+        // Swap token 1 and token 3; token 0 (CLS) must remain identical
+        let x_b = x_a.data.clone()
+        for c in 0u64..d {
+            x_b[1u64 * d + c] = x_a.data[3u64 * d + c]
+            x_b[3u64 * d + c] = x_a.data[1u64 * d + c]
+        }
+        let h = Vec.filled<f32>(td, 0.0f32)
+        let rstd = Vec.filled<f32>(seq, 0.0f32)
+        let t1 = Vec.filled<f32>(td, 0.0f32)
+        let t2 = Vec.filled<f32>(td, 0.0f32)
+        let t3 = Vec.filled<f32>(td, 0.0f32)
+        let qh = Vec.filled<f32>(td, 0.0f32)
+        let kh = Vec.filled<f32>(td, 0.0f32)
+        let vh = Vec.filled<f32>(td, 0.0f32)
+        let ah = Vec.filled<f32>(td, 0.0f32)
+        let lse = Vec.filled<f32>(nh * seq, 0.0f32)
+        let gate = Vec.filled<f32>(tff, 0.0f32)
+        let up = Vec.filled<f32>(tff, 0.0f32)
+        let out_a = x_a.data.clone()
+        let out_b = x_b.clone()
+        blk.forward_eval(seq, mut out_a, mut h, mut rstd, mut t1, mut t2, mut t3, mut qh, mut kh, mut vh, mut ah, mut lse, mut gate, mut up)?
+        blk.forward_eval(seq, mut out_b, mut h, mut rstd, mut t1, mut t2, mut t3, mut qh, mut kh, mut vh, mut ah, mut lse, mut gate, mut up)?
+        for c in 0u64..d {
+            assert td_abs(out_a[c] - out_b[c]) < 1.0e-5f32
+        }
+
+        // Gradcheck key parameters + dx
+        let dout = marrow_core.Tensor.randn(marrow_core.Shape.d2(seq, d), 0.0f32, 0.4f32, mut rng)
+        let xc = x_a.data.clone()
+        blk.zero_grad()
+        blk.forward_train(seq, mut xc, mut t1, mut t2, mut t3)?
+        let dx_cur = dout.data.clone()
+        let dx_next = Vec.filled<f32>(td, 0.0f32)
+        let dq = Vec.filled<f32>(td, 0.0f32)
+        let dk = Vec.filled<f32>(td, 0.0f32)
+        let dv = Vec.filled<f32>(td, 0.0f32)
+        let ff1 = Vec.filled<f32>(tff, 0.0f32)
+        let ff2 = Vec.filled<f32>(tff, 0.0f32)
+        blk.backward(seq, mut dx_cur, mut dx_next, mut t1, mut t2, mut t3, mut dq, mut dk, mut dv, mut ff1, mut ff2)?
+
+        let eps: f32 = 2.0e-3f32
+        let check_params: [u64; 1] = [5u64]
+        let idx = check_params[0u64]
+
+        // wq, wk, wv, wo, w_gate, w_up, w_down, norm1, norm2, dx
+        let gwq = blk.wq.w.grad[idx]
+        let ov = blk.wq.w.data[idx]
+        blk.wq.w.data[idx] = ov + eps
+        let lp = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.wq.w.data[idx] = ov - eps
+        let lm = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.wq.w.data[idx] = ov
+        assert_grad_close(gwq, (lp - lm) / (2.0f32 * eps), 1.5e-2f32)
+
+        let gwk = blk.wk.w.grad[idx]
+        let ovk = blk.wk.w.data[idx]
+        blk.wk.w.data[idx] = ovk + eps
+        let lp2 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.wk.w.data[idx] = ovk - eps
+        let lm2 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.wk.w.data[idx] = ovk
+        assert_grad_close(gwk, (lp2 - lm2) / (2.0f32 * eps), 1.5e-2f32)
+
+        let gwv = blk.wv.w.grad[idx]
+        let ovv = blk.wv.w.data[idx]
+        blk.wv.w.data[idx] = ovv + eps
+        let lp3 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.wv.w.data[idx] = ovv - eps
+        let lm3 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.wv.w.data[idx] = ovv
+        assert_grad_close(gwv, (lp3 - lm3) / (2.0f32 * eps), 1.5e-2f32)
+
+        let gwo = blk.wo.w.grad[idx]
+        let ovo = blk.wo.w.data[idx]
+        blk.wo.w.data[idx] = ovo + eps
+        let lp4 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.wo.w.data[idx] = ovo - eps
+        let lm4 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.wo.w.data[idx] = ovo
+        assert_grad_close(gwo, (lp4 - lm4) / (2.0f32 * eps), 1.5e-2f32)
+
+        let gwg = blk.w_gate.w.grad[idx]
+        let ovg = blk.w_gate.w.data[idx]
+        blk.w_gate.w.data[idx] = ovg + eps
+        let lp5 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.w_gate.w.data[idx] = ovg - eps
+        let lm5 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.w_gate.w.data[idx] = ovg
+        assert_grad_close(gwg, (lp5 - lm5) / (2.0f32 * eps), 1.5e-2f32)
+
+        let gwu = blk.w_up.w.grad[idx]
+        let ovu = blk.w_up.w.data[idx]
+        blk.w_up.w.data[idx] = ovu + eps
+        let lp6 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.w_up.w.data[idx] = ovu - eps
+        let lm6 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.w_up.w.data[idx] = ovu
+        assert_grad_close(gwu, (lp6 - lm6) / (2.0f32 * eps), 1.5e-2f32)
+
+        let gwd = blk.w_down.w.grad[idx]
+        let ovd = blk.w_down.w.data[idx]
+        blk.w_down.w.data[idx] = ovd + eps
+        let lp7 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.w_down.w.data[idx] = ovd - eps
+        let lm7 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.w_down.w.data[idx] = ovd
+        assert_grad_close(gwd, (lp7 - lm7) / (2.0f32 * eps), 1.5e-2f32)
+
+        let gn1 = blk.norm1.gamma.grad[2u64]
+        let ovn1 = blk.norm1.gamma.data[2u64]
+        blk.norm1.gamma.data[2u64] = ovn1 + eps
+        let lp8 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.norm1.gamma.data[2u64] = ovn1 - eps
+        let lm8 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.norm1.gamma.data[2u64] = ovn1
+        assert_grad_close(gn1, (lp8 - lm8) / (2.0f32 * eps), 1.5e-2f32)
+
+        let gn2 = blk.norm2.gamma.grad[2u64]
+        let ovn2 = blk.norm2.gamma.data[2u64]
+        blk.norm2.gamma.data[2u64] = ovn2 + eps
+        let lp9 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.norm2.gamma.data[2u64] = ovn2 - eps
+        let lm9 = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        blk.norm2.gamma.data[2u64] = ovn2
+        assert_grad_close(gn2, (lp9 - lm9) / (2.0f32 * eps), 1.5e-2f32)
+
+        let gdx = dx_cur[idx]
+        let ovx = x_a.data[idx]
+        x_a.data[idx] = ovx + eps
+        let lpx = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        x_a.data[idx] = ovx - eps
+        let lmx = eval_biattn_loss(blk, x_a.data, dout.data, seq)?
+        x_a.data[idx] = ovx
+        assert_grad_close(gdx, (lpx - lmx) / (2.0f32 * eps), 1.5e-2f32)
+    }
+}
+
+test "cqr calibrator achieves finite-sample target coverage" {
+    let n: u64 = 50u64
+    let rng = std.rand.seeded(42u64)
+    let q_lo: Vec<f32> = Vec.with_capacity<f32>(n)
+    let q_hi: Vec<f32> = Vec.with_capacity<f32>(n)
+    let tgt: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _i in 0u64..n {
+        q_lo.push(-0.2f32)
+        q_hi.push(0.2f32)
+        tgt.push(rng.normal_f32() * 0.6f32)
+    }
+    let cal = CqrCalibrator.fit(q_lo, q_hi, tgt, 0.2f32)?
+    let covered: u64 = 0u64
+    for i in 0u64..n {
+        let (lo, hi) = cal.apply(q_lo[i], q_hi[i])
+        assert lo <= hi
+        if tgt[i] >= lo && tgt[i] <= hi {
+            covered += 1u64
+        }
+    }
+    assert covered.to_f64() / n.to_f64() >= 0.8
+}
+
+test "synthetic weighted-set modset net converges, calibrates, and attributes elements" {
+    provide { marrow_core.Pure } {
+        let rng = std.rand.seeded(2027u64)
+        let n_train: u64 = 96u64
+        let n_cal: u64 = 32u64
+        let n_val: u64 = 32u64
+        let n_total = n_train + n_cal + n_val
+        let n_num: u64 = 3u64 // [level, x1, x2]
+
+        // Generate synthetic set-regression samples:
+        // level in {14, 15, 16}, x1 in [0, 1.5], x2 in [0, 0.8]
+        // token 1 = positive (+0.55 log target), token 2 = negative (-0.65 log target), tokens 3..6 neutral
+        let all_num: Vec<f32> = Vec.with_capacity<f32>(n_total * n_num)
+        let all_ids: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n_total)
+        let all_vals: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_total)
+        let all_y: Vec<f32> = Vec.with_capacity<f32>(n_total)
+
+        for i in 0u64..n_total {
+            let lvl_idx = i % 3u64
+            let lvl: f32 = if lvl_idx == 0u64 { 14.0f32 } else if lvl_idx == 1u64 { 15.0f32 } else { 16.0f32 }
+            let x1 = rng.range_f32(0.0f32, 1.5f32)
+            let x2 = rng.range_f32(0.0f32, 0.8f32)
+            all_num.push(lvl)
+            all_num.push(x1)
+            all_num.push(x2)
+
+            let ids: Vec<u32> = []
+            let vals: Vec<f32> = []
+            let has_pos = rng.range_f32(0.0f32, 1.0f32) < 0.45f32
+            let has_neg = rng.range_f32(0.0f32, 1.0f32) < 0.40f32
+            if has_pos {
+                ids.push(1u32)
+                vals.push(1.0f32)
+            }
+            if has_neg {
+                ids.push(2u32)
+                vals.push(1.0f32)
+            }
+            let n1 = (3u64 + (i % 4u64)).to_u32()
+            ids.push(n1)
+            vals.push(rng.range_f32(0.2f32, 1.0f32))
+
+            let base_lvl: f32 = if lvl >= 16.0f32 { 0.8f32 } else if lvl >= 15.0f32 { 0.2f32 } else { -0.4f32 }
+            let synergy = 0.4f32 * x1 * x2
+            let tok_eff = (if has_pos { 0.55f32 } else { 0.0f32 }) + (if has_neg { -0.65f32 } else { 0.0f32 })
+            let noise = rng.normal_f32() * 0.04f32
+            all_y.push(base_lvl + synergy + tok_eff + noise)
+            all_ids.push(move ids)
+            all_vals.push(move vals)
+        }
+
+        let train_num = all_num.slice(0u64, n_train * n_num)
+        let enc = PleEncoder.fit(train_num, n_train, n_num, 4u64)?
+        let cfg = ModSetConfig {
+            n_num_features: n_num,
+            num_ple_bins: 4u64,
+            mod_vocab_size: 8u64,
+            mod_val_dim: 1u64,
+            max_mods: 4u64,
+            d_model: 16u64,
+            n_heads: 2u64,
+            d_ff: 32u64,
+            n_attn_layers: 1u64,
+            k_ensemble: 4u64,
+            n_tabm_blocks: 1u64,
+            dropout_p: 0.0f32,
+            q_cfg: QuantileConfig.default_20_50_80(),
+        }
+        let net = ModSetQuantileNet.new(cfg, move enc, 99u64)
+        let opt = OptimConfig.adamw(0.015f32, 0.0f32)
+        let total_steps: u64 = 320u64
+        let batch_size: u64 = 8u64
+        let step_num: u64 = 0u64
+        let drop_rng = std.rand.seeded(555u64)
+
+        while step_num < total_steps {
+            step_num += 1u64
+            let lr = cosine_lr(step_num - 1u64, 20u64, total_steps, opt.lr, opt.lr * 0.05f32)
+            net.zero_grad()
+            for b in 0u64..batch_size {
+                let idx = ((step_num * batch_size + b) * 7u64) % n_train
+                let nx = all_num.slice(idx * n_num, (idx + 1u64) * n_num)
+                let _ = net.accum_item_grad(nx, all_ids[idx], all_vals[idx], all_y[idx], 1.0f32, mut drop_rng)?
+            }
+            let inv_b = 1.0f32 / batch_size.to_f64().to_f32()
+            net.scale_grad(inv_b)
+            let gnorm = std.f64.sqrt(net.grad_sq_norm()).to_f32()
+            if gnorm > opt.grad_clip {
+                net.scale_grad(opt.grad_clip / (gnorm + 1.0e-6f32))
+            }
+            net.step(opt, lr, step_num)?
+        }
+
+        // Calibrate CQR on cal split
+        let c_lo: Vec<f32> = Vec.with_capacity<f32>(n_cal)
+        let c_hi: Vec<f32> = Vec.with_capacity<f32>(n_cal)
+        let c_y: Vec<f32> = Vec.with_capacity<f32>(n_cal)
+        for j in 0u64..n_cal {
+            let idx = n_train + j
+            let nx = all_num.slice(idx * n_num, (idx + 1u64) * n_num)
+            let p = net.predict_item(nx, all_ids[idx], all_vals[idx])?
+            c_lo.push(p.q_lo)
+            c_hi.push(p.q_hi)
+            c_y.push(all_y[idx])
+        }
+        net.tabm_head.calibrator = CqrCalibrator.fit(c_lo, c_hi, c_y, 0.4f32)?
+
+        // Naive train mean baseline
+        let mean_y: f64 = 0.0
+        for i in 0u64..n_train { mean_y = mean_y + all_y[i].to_f64() }
+        mean_y = mean_y / n_train.to_f64()
+
+        let model_mae: f64 = 0.0
+        let base_mae: f64 = 0.0
+        for j in 0u64..n_val {
+            let idx = n_train + n_cal + j
+            let nx = all_num.slice(idx * n_num, (idx + 1u64) * n_num)
+            let p = net.predict_item(nx, all_ids[idx], all_vals[idx])?
+            assert p.q_lo <= p.q_hi
+            model_mae = model_mae + td_abs(p.q_mid - all_y[idx]).to_f64()
+            base_mae = base_mae + td_abs(mean_y.to_f32() - all_y[idx]).to_f64()
+        }
+        model_mae = model_mae / n_val.to_f64()
+        base_mae = base_mae / n_val.to_f64()
+        assert model_mae < base_mae * 0.45
+
+        // Verify LOO attribution separates positive token (1) from negative token (2)
+        let probe_num: [f32; 3] = [16.0f32, 0.8f32, 0.5f32]
+        let probe_ids: [u32; 3] = [1u32, 2u32, 4u32]
+        let probe_vals: [f32; 3] = [1.0f32, 1.0f32, 0.5f32]
+        let (_, attrs) = net.explain_mods_loo(probe_num, probe_ids, probe_vals)?
+        assert attrs.len() == 3u64
+        assert attrs[0u64].mod_id == 1u32 && attrs[0u64].exp_delta > 1.15f32
+        assert attrs[1u64].mod_id == 2u32 && attrs[1u64].exp_delta < 0.85f32
+    }
+}

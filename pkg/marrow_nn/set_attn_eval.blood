@@ -1,0 +1,315 @@
+/// Pre-allocated zero-alloc inference & single-pass batched LOO attribution for `ModSetQuantileNet`.
+namespace marrow_nn
+
+/// Pre-allocated scratch buffers for zero-alloc `ModSetQuantileNet` inference & batched LOO.
+pub struct ModSetEvalScratch {
+    pub max_seq: u64
+    pub max_mods: u64
+    pub d_model: u64
+    pub token_cache: Vec<f32>
+    pub header_save: Vec<f32>
+    pub mod_id_out: Vec<f32>
+    pub mod_val_out: Vec<f32>
+    pub mod_scale_pre: Vec<f32>
+    pub ple_scratch: Vec<f32>
+    pub cls_batch: Vec<f32>
+    pub x_cur: Vec<f32>
+    pub h: Vec<f32>
+    pub rstd: Vec<f32>
+    pub t1: Vec<f32>
+    pub t2: Vec<f32>
+    pub t3: Vec<f32>
+    pub qh: Vec<f32>
+    pub kh: Vec<f32>
+    pub vh: Vec<f32>
+    pub ah: Vec<f32>
+    pub lse: Vec<f32>
+    pub gate: Vec<f32>
+    pub up: Vec<f32>
+    pub cls_out: Vec<f32>
+    pub cls_rstd: Vec<f32>
+    pub tabm_scratch: TabMEvalScratch
+    pub preds_buf: Vec<QuantilePrediction>
+}
+
+pub fn ModSetEvalScratch.new(cfg: ModSetConfig, ple_total_bins: u64) -> ModSetEvalScratch {
+    let max_seq = cfg.max_seq()
+    let d = cfg.d_model
+    let md = cfg.max_mods * d
+    let tin = cfg.tabm_in_dim()
+    let loo_rows = if cfg.max_mods > 0u64 { cfg.max_mods * (max_seq - 1u64) } else { max_seq }
+    let max_toks = if loo_rows > max_seq { loo_rows } else { max_seq }
+    let max_batch_n = if cfg.max_mods > 1u64 { cfg.max_mods } else { 1u64 }
+    let td = max_toks * d
+    let tff = max_toks * cfg.d_ff
+    let tabm_cfg = TabMConfig {
+        d_in: tin, d_hidden: d, n_blocks: cfg.n_tabm_blocks,
+        k_heads: cfg.k_ensemble, dropout_p: cfg.dropout_p,
+        max_batch: 1u64 + cfg.max_mods, q_cfg: cfg.q_cfg,
+        rademacher_init: cfg.rademacher_init,
+    }
+    let dummy = QuantilePrediction {
+        q_lo: 0.0f32, q_mid: 0.0f32, q_hi: 0.0f32,
+        epistemic_std: 0.0f32, aleatoric_spread: 0.0f32, reliability: .Low,
+    }
+    ModSetEvalScratch {
+        max_seq: max_seq,
+        max_mods: cfg.max_mods,
+        d_model: d,
+        token_cache: Vec.filled<f32>(max_seq * d, 0.0f32),
+        header_save: Vec.filled<f32>(d, 0.0f32),
+        mod_id_out: Vec.filled<f32>(md, 0.0f32),
+        mod_val_out: Vec.filled<f32>(md, 0.0f32),
+        mod_scale_pre: Vec.filled<f32>(if cfg.use_film { md } else { 0u64 }, 0.0f32),
+        ple_scratch: Vec.filled<f32>(ple_total_bins, 0.0f32),
+        cls_batch: Vec.filled<f32>((1u64 + cfg.max_mods) * tin, 0.0f32),
+        x_cur: Vec.filled<f32>(td, 0.0f32),
+        h: Vec.filled<f32>(td, 0.0f32),
+        rstd: Vec.filled<f32>(max_toks, 0.0f32),
+        t1: Vec.filled<f32>(td, 0.0f32),
+        t2: Vec.filled<f32>(td, 0.0f32),
+        t3: Vec.filled<f32>(td, 0.0f32),
+        qh: Vec.filled<f32>(td, 0.0f32),
+        kh: Vec.filled<f32>(td, 0.0f32),
+        vh: Vec.filled<f32>(td, 0.0f32),
+        ah: Vec.filled<f32>(td, 0.0f32),
+        lse: Vec.filled<f32>(max_batch_n * cfg.n_heads * max_seq, 0.0f32),
+        gate: Vec.filled<f32>(tff, 0.0f32),
+        up: Vec.filled<f32>(tff, 0.0f32),
+        cls_out: Vec.filled<f32>(max_batch_n * d, 0.0f32),
+        cls_rstd: Vec.filled<f32>(max_batch_n, 0.0f32),
+        tabm_scratch: TabMEvalScratch.new(tabm_cfg, tin, 1u64 + cfg.max_mods),
+        preds_buf: Vec.filled<QuantilePrediction>(1u64 + cfg.max_mods, dummy),
+    }
+}
+
+priv fn encode_tokens_once(
+    net: ModSetQuantileNet,
+    num_x: [f32],
+    mod_ids: [u32],
+    mod_vals: [f32],
+    mut scratch: ModSetEvalScratch,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let n_mods = mod_ids.len()
+    let d = net.cfg.d_model
+    let hdr_toks = net.cfg.header_tokens()
+    let mod_off = hdr_toks * d
+    if net.cfg.use_cls_skip {
+        for c in 0u64..d { scratch.token_cache[c] = net.cls_token.data[c] }
+        net.header_emb.forward_eval(num_x, 1u64, mut scratch.ple_scratch, mut scratch.header_save)?
+        for c in 0u64..d { scratch.token_cache[d + c] = scratch.header_save[c] }
+    } else {
+        net.header_emb.forward_eval(num_x, 1u64, mut scratch.ple_scratch, mut scratch.token_cache)?
+    }
+    if n_mods > 0u64 {
+        let md = n_mods * d
+        net.mod_emb.forward(mod_ids, mut scratch.mod_id_out)?
+        net.mod_val_proj.forward(mod_vals, n_mods, .None, mut scratch.mod_val_out)?
+        if net.cfg.use_film {
+            net.mod_val_scale.forward(mod_vals, n_mods, .None, mut scratch.mod_scale_pre)?
+            for i in 0u64..md {
+                let t = marrow_core.eval_activation(.Tanh, scratch.mod_scale_pre[i])
+                scratch.token_cache[mod_off + i] = scratch.mod_id_out[i] * (1.0f32 + t) + scratch.mod_val_out[i]
+            }
+        } else {
+            for i in 0u64..md {
+                scratch.token_cache[mod_off + i] = scratch.mod_id_out[i] + scratch.mod_val_out[i]
+            }
+        }
+    }
+}
+
+priv fn write_cls_row(
+    use_cls_skip: bool,
+    d: u64,
+    src_cls: [f32],
+    src_off: u64,
+    header_save: [f32],
+    dst_row: u64,
+    mut cls_batch: [f32],
+) {
+    let tin = if use_cls_skip { 2u64 * d } else { d }
+    let dst_off = dst_row * tin
+    for c in 0u64..d {
+        cls_batch[dst_off + c] = src_cls[src_off + c]
+    }
+    if use_cls_skip {
+        for c in 0u64..d {
+            cls_batch[dst_off + d + c] = header_save[c]
+        }
+    }
+}
+
+priv fn run_attn_to_cls(
+    net: ModSetQuantileNet,
+    seq: u64,
+    cls_dst_row: u64,
+    mut scratch: ModSetEvalScratch,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let d = net.cfg.d_model
+    for l in 0u64..net.attn_blocks.len() {
+        net.attn_blocks[l].forward_eval(
+            seq, mut scratch.x_cur, mut scratch.h, mut scratch.rstd,
+            mut scratch.t1, mut scratch.t2, mut scratch.t3,
+            mut scratch.qh, mut scratch.kh, mut scratch.vh,
+            mut scratch.ah, mut scratch.lse, mut scratch.gate, mut scratch.up,
+        )?
+    }
+    net.cls_norm.forward(scratch.x_cur[0u64..d], 1u64, mut scratch.cls_out, mut scratch.cls_rstd)?
+    write_cls_row(net.cfg.use_cls_skip, d, scratch.cls_out, 0u64, scratch.header_save, cls_dst_row, mut scratch.cls_batch)
+}
+
+priv fn run_attn_batch_to_cls(
+    net: ModSetQuantileNet,
+    batch: u64,
+    seq: u64,
+    first_dst_row: u64,
+    mut scratch: ModSetEvalScratch,
+) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let d = net.cfg.d_model
+    for l in 0u64..net.attn_blocks.len() {
+        net.attn_blocks[l].forward_eval_batch(
+            batch, seq, mut scratch.x_cur, mut scratch.h, mut scratch.rstd,
+            mut scratch.t1, mut scratch.t2, mut scratch.t3,
+            mut scratch.qh, mut scratch.kh, mut scratch.vh,
+            mut scratch.ah, mut scratch.lse, mut scratch.gate, mut scratch.up,
+        )?
+    }
+    for b in 0u64..batch {
+        let s_off = b * seq * d
+        let d_off = b * d
+        for c in 0u64..d { scratch.t1[d_off + c] = scratch.x_cur[s_off + c] }
+    }
+    net.cls_norm.forward(scratch.t1, batch, mut scratch.cls_out, mut scratch.cls_rstd)?
+    for b in 0u64..batch {
+        write_cls_row(net.cfg.use_cls_skip, d, scratch.cls_out, b * d, scratch.header_save, first_dst_row + b, mut scratch.cls_batch)
+    }
+}
+
+/// Zero-alloc immutable single-item inference using caller-owned `ModSetEvalScratch`.
+pub fn ModSetQuantileNet.predict_item_with_scratch(
+    net: ModSetQuantileNet,
+    num_x: [f32],
+    mod_ids: [u32],
+    mod_vals: [f32],
+    mut scratch: ModSetEvalScratch,
+) -> QuantilePrediction needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let n_mods = mod_ids.len()
+    if num_x.len() < net.cfg.n_num_features {
+        fail marrow_core.Error.BufferTooSmall { expected: net.cfg.n_num_features, actual: num_x.len() }
+    }
+    if n_mods > net.cfg.max_mods {
+        fail marrow_core.Error.InvalidShape { detail: "mod count exceeds max_mods" }
+    }
+    if mod_vals.len() != n_mods * net.cfg.mod_val_dim {
+        fail marrow_core.Error.ShapeMismatch {
+            expected: n_mods * net.cfg.mod_val_dim,
+            got: mod_vals.len(),
+        }
+    }
+    let d = net.cfg.d_model
+    let seq = net.cfg.header_tokens() + n_mods
+    encode_tokens_once(net, num_x, mod_ids, mod_vals, mut scratch)?
+    for i in 0u64..(seq * d) { scratch.x_cur[i] = scratch.token_cache[i] }
+    run_attn_to_cls(net, seq, 0u64, mut scratch)?
+    net.tabm_head.predict_batch_into(scratch.cls_batch, 1u64, mut scratch.tabm_scratch, mut scratch.preds_buf)?
+    scratch.preds_buf[0u64]
+}
+
+/// Immutable inference returning calibrated quantile prediction + epistemic disagreement.
+pub fn ModSetQuantileNet.predict_item(
+    net: ModSetQuantileNet,
+    num_x: [f32],
+    mod_ids: [u32],
+    mod_vals: [f32],
+) -> QuantilePrediction needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let scratch = ModSetEvalScratch.new(net.cfg, net.header_emb.encoder.total_bins)
+    net.predict_item_with_scratch(num_x, mod_ids, mod_vals, mut scratch)?
+}
+
+/// Zero-alloc truly batched leave-one-out attribution:
+/// encodes header + all modifier tokens ONCE, runs baseline (`batch=1`),
+/// packs ALL `n_mods` omitted subsets into a single `[n_mods, sub_seq, d]` batch
+/// through `BiAttnBlock.forward_eval_batch`, and scores ALL `1 + n_mods` CLS vectors
+/// in a single batched TabM GEMM call!
+pub fn ModSetQuantileNet.explain_mods_loo_with_scratch(
+    net: ModSetQuantileNet,
+    num_x: [f32],
+    mod_ids: [u32],
+    mod_vals: [f32],
+    mut scratch: ModSetEvalScratch,
+    mut out_attrs: [ModAttribution],
+) -> QuantilePrediction needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let n_mods = mod_ids.len()
+    if num_x.len() < net.cfg.n_num_features {
+        fail marrow_core.Error.BufferTooSmall { expected: net.cfg.n_num_features, actual: num_x.len() }
+    }
+    if n_mods > net.cfg.max_mods {
+        fail marrow_core.Error.InvalidShape { detail: "mod count exceeds max_mods" }
+    }
+    if mod_vals.len() != n_mods * net.cfg.mod_val_dim {
+        fail marrow_core.Error.ShapeMismatch {
+            expected: n_mods * net.cfg.mod_val_dim,
+            got: mod_vals.len(),
+        }
+    }
+    if out_attrs.len() < n_mods {
+        fail marrow_core.Error.BufferTooSmall { expected: n_mods, actual: out_attrs.len() }
+    }
+    let d = net.cfg.d_model
+    let hdr_toks = net.cfg.header_tokens()
+    let full_seq = hdr_toks + n_mods
+    encode_tokens_once(net, num_x, mod_ids, mod_vals, mut scratch)?
+
+    for i in 0u64..(full_seq * d) { scratch.x_cur[i] = scratch.token_cache[i] }
+    run_attn_to_cls(net, full_seq, 0u64, mut scratch)?
+
+    if n_mods > 0u64 {
+        let sub_seq = full_seq - 1u64
+        for omit in 0u64..n_mods {
+            let b_base = omit * sub_seq * d
+            for h in 0u64..hdr_toks {
+                let s_off = h * d
+                let d_off = b_base + h * d
+                for c in 0u64..d { scratch.x_cur[d_off + c] = scratch.token_cache[s_off + c] }
+            }
+            let dst_row = hdr_toks
+            for j in 0u64..n_mods {
+                if j == omit { continue }
+                let s_off = (hdr_toks + j) * d
+                let d_off = b_base + dst_row * d
+                for c in 0u64..d { scratch.x_cur[d_off + c] = scratch.token_cache[s_off + c] }
+                dst_row += 1u64
+            }
+        }
+        run_attn_batch_to_cls(net, n_mods, sub_seq, 1u64, mut scratch)?
+    }
+
+    net.tabm_head.predict_batch_into(scratch.cls_batch, 1u64 + n_mods, mut scratch.tabm_scratch, mut scratch.preds_buf)?
+    let base = scratch.preds_buf[0u64]
+    for omit in 0u64..n_mods {
+        let delta = base.q_mid - scratch.preds_buf[1u64 + omit].q_mid
+        out_attrs[omit] = ModAttribution {
+            mod_index: omit,
+            mod_id: mod_ids[omit],
+            log_delta: delta,
+            exp_delta: std.f32.exp(delta),
+        }
+    }
+    base
+}
+
+/// Exact leave-one-out mod price attribution (allocating convenience wrapper).
+pub fn ModSetQuantileNet.explain_mods_loo(
+    net: ModSetQuantileNet,
+    num_x: [f32],
+    mod_ids: [u32],
+    mod_vals: [f32],
+) -> (QuantilePrediction, Vec<ModAttribution>) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let n_mods = mod_ids.len()
+    let scratch = ModSetEvalScratch.new(net.cfg, net.header_emb.encoder.total_bins)
+    let dummy_attr = ModAttribution { mod_index: 0u64, mod_id: 0u32, log_delta: 0.0f32, exp_delta: 1.0f32 }
+    let attrs: Vec<ModAttribution> = Vec.filled<ModAttribution>(n_mods, dummy_attr)
+    let base = net.explain_mods_loo_with_scratch(num_x, mod_ids, mod_vals, mut scratch, mut attrs)?
+    (base, move attrs)
+}
