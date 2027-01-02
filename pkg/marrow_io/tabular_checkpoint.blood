@@ -1,0 +1,77 @@
+/// Thin `.Fs` wrappers around the pure (`caps: []`, WASM-safe) `marrow_nn` MRWT codec.
+namespace marrow_io
+
+pub const MRWT_MAGIC: [u8; 4] = [77u8, 82u8, 87u8, 84u8] // "MRWT"
+pub const MRWT_VERSION: u32 = 1u32
+pub const MRWT_KIND_TABM: u8 = 1u8
+pub const MRWT_KIND_MODSET: u8 = 2u8
+pub const MRWT_KIND_MODSET_Q8: u8 = 3u8
+
+priv fn map_codec_err(e: marrow_nn.CodecError) -> IoError {
+    match e {
+        .BadMagic => IoError.BadMagic,
+        .Truncated => IoError.Truncated,
+        .ChecksumMismatch { expected, got } => IoError.ChecksumMismatch { expected: expected, got: got },
+        .InvalidConfig => IoError.Truncated,
+    }
+}
+
+pub fn encode_tabm_checkpoint(m: marrow_nn.TabMQuantileNet) -> Vec<u8> {
+    marrow_nn.encode_tabm_bytes(m)
+}
+
+pub fn decode_tabm_checkpoint(data: [u8]) -> marrow_nn.TabMQuantileNet fails { IoError } {
+    try { marrow_nn.decode_tabm_bytes(data)? } catch { e => fail map_codec_err(e) }
+}
+
+pub fn encode_modset_checkpoint(m: marrow_nn.ModSetQuantileNet) -> Vec<u8> {
+    marrow_nn.encode_modset_bytes(m)
+}
+
+pub fn decode_modset_checkpoint(data: [u8]) -> marrow_nn.ModSetQuantileNet fails { IoError } {
+    try { marrow_nn.decode_modset_bytes(data)? } catch { e => fail map_codec_err(e) }
+}
+
+pub fn save_tabm_checkpoint(path: str, m: marrow_nn.TabMQuantileNet) -> u64 needs { std.sys.Fs } fails { IoError } {
+    let bytes = encode_tabm_checkpoint(m)
+    let len = bytes.len()
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => fail IoError.FsError { detail: "write failed" } }
+    len
+}
+
+pub fn load_tabm_checkpoint(path: str) -> marrow_nn.TabMQuantileNet needs { std.sys.Fs } fails { IoError } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail IoError.FsError { detail: "read failed" } }
+    decode_tabm_checkpoint(bytes)?
+}
+
+pub fn save_modset_checkpoint(path: str, m: marrow_nn.ModSetQuantileNet) -> u64 needs { std.sys.Fs } fails { IoError } {
+    let bytes = encode_modset_checkpoint(m)
+    let len = bytes.len()
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => fail IoError.FsError { detail: "write failed" } }
+    len
+}
+
+pub fn load_modset_checkpoint(path: str) -> marrow_nn.ModSetQuantileNet needs { std.sys.Fs } fails { IoError } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail IoError.FsError { detail: "read failed" } }
+    decode_modset_checkpoint(bytes)?
+}
+
+pub fn encode_q8_modset_checkpoint(q: marrow_nn.QuantizedModSetNet) -> Vec<u8> {
+    marrow_nn.encode_q8_modset_bytes(q)
+}
+
+pub fn decode_q8_modset_checkpoint(data: [u8]) -> marrow_nn.QuantizedModSetNet fails { IoError } {
+    try { marrow_nn.decode_q8_modset_bytes(data)? } catch { e => fail map_codec_err(e) }
+}
+
+pub fn save_q8_modset_checkpoint(path: str, q: marrow_nn.QuantizedModSetNet) -> u64 needs { std.sys.Fs } fails { IoError } {
+    let bytes = encode_q8_modset_checkpoint(q)
+    let len = bytes.len()
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => fail IoError.FsError { detail: "write failed" } }
+    len
+}
+
+pub fn load_q8_modset_checkpoint(path: str) -> marrow_nn.QuantizedModSetNet needs { std.sys.Fs } fails { IoError } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail IoError.FsError { detail: "read failed" } }
+    decode_q8_modset_checkpoint(bytes)?
+}

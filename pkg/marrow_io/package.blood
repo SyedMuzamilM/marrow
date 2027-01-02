@@ -1,5 +1,5 @@
-/// marrow_io: compact `.mrw` binary model checkpoint serializer & deserializer with FNV-1a
-/// integrity checksums and optional Q8_0 quantized export.
+/// marrow_io: compact `.mrw` and `.mrwt` (FP32 + hybrid Q8_0/F16) binary model checkpoint
+/// serializer & deserializer with FNV-1a integrity checksums and GGUF v2/v3 support.
 Package {
     name: "marrow_io"
     src: "."

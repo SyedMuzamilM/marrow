@@ -45,6 +45,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out_line("  marrow bench-llm [--size 15m|42m|110m|1.1b|1.5b|1.7b] [--quant fp32|f16|q8|q4|all] [--tokens N] [--prompt-len P] [--kv-f16|--kv-q8|--kv-q4] [--spec] [--json]")
     out_line("  marrow train-mlp [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw] [--epochs N]")
     out_line("  marrow train-gpt [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw] [--steps N] [--save FILE]")
+    out_line("  marrow train-modset --data FILE.jsonl [--vocab FILE.json] [--save FILE.mrwt] [--preds-out FILE.jsonl] [--epochs N] [--batch N]")
     out_line("  marrow demo-lora                               QLoRA Q8_0 + Rank-4 low-memory fine-tuning demo")
     out_line("  marrow bench                                   Full GPU/AMX/SIMD + Arena Memory + Quantization benchmarks")
 }
@@ -388,6 +389,73 @@ priv fn bench_matmul_layout(n: u64, iters: u64, trans_a: bool, trans_b: bool, la
 
 priv fn bench_matmul_size(n: u64, iters: u64) needs { std.sys.Stdio, marrow_core.Compute } fails { marrow_core.Error } {
     bench_matmul_layout(n, iters, false, false, "NN")?
+}
+
+priv fn bench_modset() needs { std.sys.Stdio, marrow_core.Compute } fails { marrow_core.Error } {
+    out_line("")
+    out_line("[5] ModSetQuantileNet Latency (d=64, 2L, 4H, d_ff=128, K=16, 8 tokens)")
+    let rng = std.rand.seeded(2027u64)
+    let n_fit: u64 = 64u64
+    let fit_x: Vec<f32> = Vec.with_capacity<f32>(n_fit * 6u64)
+    for _i in 0u64..(n_fit * 6u64) { fit_x.push(rng.range_f32(0.0f32, 16.0f32)) }
+    let enc = marrow_nn.PleEncoder.fit(fit_x, n_fit, 6u64, 8u64)?
+    let cfg = marrow_nn.ModSetConfig {
+        n_num_features: 6u64,
+        num_ple_bins: 8u64,
+        mod_vocab_size: 128u64,
+        mod_val_dim: 2u64,
+        max_mods: 8u64,
+        d_model: 64u64,
+        n_heads: 4u64,
+        d_ff: 128u64,
+        n_attn_layers: 2u64,
+        k_ensemble: 16u64,
+        n_tabm_blocks: 2u64,
+        dropout_p: 0.0f32,
+        q_cfg: marrow_nn.QuantileConfig.default_20_50_80(),
+    }
+    let net = marrow_nn.ModSetQuantileNet.new(cfg, move enc, 42u64)
+    let scratch = marrow_nn.ModSetEvalScratch.new(net.cfg, net.header_emb.encoder.total_bins)
+    let dummy_a = marrow_nn.ModAttribution { mod_index: 0u64, mod_id: 0u32, log_delta: 0.0f32, exp_delta: 1.0f32 }
+    let attrs: Vec<marrow_nn.ModAttribution> = Vec.filled<marrow_nn.ModAttribution>(8u64, dummy_a)
+    let num_x: [f32; 6] = [15.0f32, 85.0f32, 42.0f32, 110.0f32, 12.0f32, 1.0f32]
+    let mod_ids: [u32; 8] = [1u32, 4u32, 7u32, 12u32, 19u32, 23u32, 31u32, 45u32]
+    let mod_vals: [f32; 16] = [0.5f32; 16]
+
+    // Warmup + verify zero allocs
+    let _ = net.predict_item_with_scratch(num_x, mod_ids, mod_vals, mut scratch)?
+    let _ = net.explain_mods_loo_with_scratch(num_x, mod_ids, mod_vals, mut scratch, mut attrs)?
+    let iters: u64 = 200u64
+
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for _i in 0u64..iters {
+        let _ = net.predict_item_with_scratch(num_x, mod_ids, mod_vals, mut scratch)?
+    }
+    let pred_ms = ((std.perf.now_ns() - t0).to_f64() / iters.to_f64()) / 1_000_000.0
+    let pred_allocs = std.perf.heap_allocs() - a0
+
+    let a1 = std.perf.heap_allocs()
+    let t1 = std.perf.now_ns()
+    for _i in 0u64..iters {
+        let _ = net.explain_mods_loo_with_scratch(num_x, mod_ids, mod_vals, mut scratch, mut attrs)?
+    }
+    let loo_ms = ((std.perf.now_ns() - t1).to_f64() / iters.to_f64()) / 1_000_000.0
+    let loo_allocs = std.perf.heap_allocs() - a1
+
+    let qnet = marrow_nn.QuantizedModSetNet.from_fp32(net)?
+    let qsc = marrow_nn.Q8ModSetScratch.new(qnet)
+    let _ = qnet.explain_mods_loo_with_scratch(num_x, mod_ids, mod_vals, mut qsc, mut attrs)?
+    let a2 = std.perf.heap_allocs()
+    let t2 = std.perf.now_ns()
+    for _i in 0u64..iters {
+        let _ = qnet.explain_mods_loo_with_scratch(num_x, mod_ids, mod_vals, mut qsc, mut attrs)?
+    }
+    let qloo_ms = ((std.perf.now_ns() - t2).to_f64() / iters.to_f64()) / 1_000_000.0
+    let qloo_allocs = std.perf.heap_allocs() - a2
+
+    out_line("    FP32 weights (${fmt_kib(net.numel() * 4u64)}) : predict=${fmt_fixed2(pred_ms)} ms (allocs=${pred_allocs}) | 8x LOO=${fmt_fixed2(loo_ms)} ms (allocs=${loo_allocs})")
+    out_line("    Q8_0 weights (${fmt_kib(qnet.weight_bytes())}) : 8x LOO=${fmt_fixed2(qloo_ms)} ms (allocs=${qloo_allocs})")
 }
 
 priv fn run_bench_memory_and_quant() needs { std.sys.Stdio, marrow_gpu.Sys } fails { marrow_core.Error } {
@@ -863,6 +931,14 @@ pub fn main() -> u8 {
                 "demo-lora" => {
                     provide { marrow_gpu.AutoGpu } { run_demo_lora()? }
                 },
+                "train-modset" => {
+                    match backend {
+                        "parallel" => provide { std.tasks.PoolTasks, marrow_core.ParallelPure } { run_train_modset(rest)? },
+                        "cuda" => provide { marrow_gpu.CudaGpu } { run_train_modset(rest)? },
+                        "auto" => provide { marrow_gpu.AutoGpu } { run_train_modset(rest)? },
+                        _ => provide { marrow_core.Pure } { run_train_modset(rest)? },
+                    }
+                },
                 "bench" => {
                     out_line("=======================================================================")
                     out_line("  MARROW BENCHMARK SUITE — Blood 0.0.30 (Zero-GC Native LLVM)")
@@ -899,6 +975,7 @@ pub fn main() -> u8 {
                         }
                     }
                     run_bench_memory_and_quant()?
+                    provide { marrow_core.Pure } { bench_modset()? }
                 },
                 _ => print_usage(),
             }

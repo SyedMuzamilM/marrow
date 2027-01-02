@@ -314,5 +314,158 @@ test "gguf roundtrips qwen3 qk-norm weights and decodes Q5_K and Q3_K superblock
     assert std.f32.abs(out3[0u64] - 2.0f32) < 1.0e-4f32
 }
 
+test "mrwt tabm checkpoint roundtrip is bit-exact and detects bit-flips" {
+    provide { marrow_core.Pure } {
+        let data: [f32; 6] = [
+            14.0f32, 0.2f32,
+            15.0f32, 0.6f32,
+            16.0f32, 1.1f32,
+        ]
+        let enc = marrow_nn.PleEncoder.fit(data, 3u64, 2u64, 2u64)?
+        let cfg = marrow_nn.TabMConfig {
+            d_in: 2u64,
+            d_hidden: 8u64,
+            n_blocks: 1u64,
+            k_heads: 3u64,
+            dropout_p: 0.1f32,
+            max_batch: 4u64,
+            q_cfg: marrow_nn.QuantileConfig.default_20_50_80(),
+        }
+        let net = marrow_nn.TabMQuantileNet.new_with_ple(cfg, move enc, 123u64)
+        net.calibrator = marrow_nn.CqrCalibrator { alpha: 0.2f32, q_hat: 0.08f32, sample_count: 10u64 }
+        let probe: [f32; 2] = [15.5f32, 0.7f32]
+        let p_before = net.predict_one(probe)?
 
+        let encoded = encode_tabm_checkpoint(net)
+        let loaded = decode_tabm_checkpoint(encoded)?
+        let p_after = loaded.predict_one(probe)?
+        assert p_before.q_lo == p_after.q_lo
+        assert p_before.q_mid == p_after.q_mid
+        assert p_before.q_hi == p_after.q_hi
+        assert p_before.epistemic_std == p_after.epistemic_std
+        assert loaded.calibrator == net.calibrator
 
+        let corrupted = encoded.clone()
+        corrupted[18u64] = corrupted[18u64] ^ 1u8
+        let ok = try {
+            let _ = decode_tabm_checkpoint(corrupted)?
+            true
+        } catch {
+            IoError.ChecksumMismatch { .. } => false,
+            IoError.BadMagic => false,
+            IoError.Truncated => false,
+            IoError.FsError { .. } => false,
+        }
+        assert !ok
+    }
+}
+
+test "mrwt modset checkpoint roundtrip preserves predictions and loo attributions" {
+    provide { marrow_core.Pure } {
+        let data: [f32; 6] = [
+            14.0f32, 0.2f32,
+            15.0f32, 0.6f32,
+            16.0f32, 1.1f32,
+        ]
+        let enc = marrow_nn.PleEncoder.fit(data, 3u64, 2u64, 2u64)?
+        let cfg = marrow_nn.ModSetConfig {
+            n_num_features: 2u64,
+            num_ple_bins: 2u64,
+            mod_vocab_size: 6u64,
+            mod_val_dim: 1u64,
+            max_mods: 4u64,
+            d_model: 8u64,
+            n_heads: 2u64,
+            d_ff: 16u64,
+            n_attn_layers: 1u64,
+            k_ensemble: 3u64,
+            n_tabm_blocks: 1u64,
+            dropout_p: 0.0f32,
+            q_cfg: marrow_nn.QuantileConfig.default_20_50_80(),
+        }
+        let net = marrow_nn.ModSetQuantileNet.new(cfg, move enc, 321u64)
+        let probe_num: [f32; 2] = [15.2f32, 0.8f32]
+        let probe_ids: [u32; 2] = [1u32, 3u32]
+        let probe_vals: [f32; 2] = [0.7f32, 0.4f32]
+        let (p0, a0) = net.explain_mods_loo(probe_num, probe_ids, probe_vals)?
+
+        let encoded = encode_modset_checkpoint(net)
+        let loaded = decode_modset_checkpoint(encoded)?
+        let (p1, a1) = loaded.explain_mods_loo(probe_num, probe_ids, probe_vals)?
+
+        assert p0.q_lo == p1.q_lo
+        assert p0.q_mid == p1.q_mid
+        assert p0.q_hi == p1.q_hi
+        assert p0.epistemic_std == p1.epistemic_std
+        assert a0.len() == a1.len()
+        for i in 0u64..a0.len() {
+            assert a0[i].mod_id == a1[i].mod_id
+            assert a0[i].log_delta == a1[i].log_delta
+            assert a0[i].exp_delta == a1[i].exp_delta
+        }
+    }
+}
+
+test "mrwt v2 fp32 and q8/f16 modset checkpoints roundtrip with film, cls skip, and cqr-r" {
+    provide { marrow_core.Pure } {
+        let data: [f32; 6] = [14.0f32, 0.2f32, 15.0f32, 0.6f32, 16.0f32, 1.1f32]
+        let enc = marrow_nn.PleEncoder.fit(data, 3u64, 2u64, 2u64)?
+        let cfg = marrow_nn.ModSetConfig {
+            n_num_features: 2u64,
+            num_ple_bins: 2u64,
+            mod_vocab_size: 16u64,
+            mod_val_dim: 6u64,
+            max_mods: 4u64,
+            d_model: 32u64,
+            n_heads: 4u64,
+            d_ff: 64u64,
+            n_attn_layers: 1u64,
+            k_ensemble: 4u64,
+            n_tabm_blocks: 1u64,
+            dropout_p: 0.0f32,
+            q_cfg: marrow_nn.QuantileConfig.calibrated_20_50_80(),
+            use_film: true,
+            use_cls_skip: true,
+            rademacher_init: true,
+        }
+        let net = marrow_nn.ModSetQuantileNet.new(cfg, move enc, 444u64)
+        net.tabm_head.calibrator = marrow_nn.CqrCalibrator {
+            alpha: 0.4f32, q_hat: 0.15f32, sample_count: 100u64, scaled: true, min_spread: 0.05f32,
+        }
+        let probe_num: [f32; 2] = [15.2f32, 0.8f32]
+        let probe_ids: [u32; 2] = [1u32, 3u32]
+        let probe_vals = Vec.filled<f32>(12u64, 0.5f32)
+        let (p0, a0) = net.explain_mods_loo(probe_num, probe_ids, probe_vals)?
+
+        let fp32_bytes = encode_modset_checkpoint(net)
+        let loaded = decode_modset_checkpoint(fp32_bytes)?
+        assert loaded.cfg.use_film && loaded.cfg.use_cls_skip && loaded.cfg.rademacher_init
+        assert loaded.tabm_head.calibrator.scaled
+        let (p1, a1) = loaded.explain_mods_loo(probe_num, probe_ids, probe_vals)?
+        assert p0.q_lo == p1.q_lo && p0.q_mid == p1.q_mid && p0.q_hi == p1.q_hi
+        assert a0[0u64].log_delta == a1[0u64].log_delta
+
+        let qnet = marrow_nn.QuantizedModSetNet.from_fp32(net)?
+        let qbytes = encode_q8_modset_checkpoint(qnet)
+        assert qbytes.len() * 2u64 < fp32_bytes.len()
+        let qloaded = decode_q8_modset_checkpoint(qbytes)?
+        let qsc = marrow_nn.Q8ModSetScratch.new(qloaded)
+        let dummy = marrow_nn.ModAttribution { mod_index: 0u64, mod_id: 0u32, log_delta: 0.0f32, exp_delta: 1.0f32 }
+        let qattrs = Vec.filled<marrow_nn.ModAttribution>(2u64, dummy)
+        let qp = qloaded.explain_mods_loo_with_scratch(probe_num, probe_ids, probe_vals, mut qsc, mut qattrs)?
+        assert std.f32.abs(p0.q_mid - qp.q_mid) < 0.08f32
+
+        let bad = qbytes.clone()
+        bad[20u64] = bad[20u64] ^ 1u8
+        let rejected = try {
+            let _ = decode_q8_modset_checkpoint(bad)?
+            false
+        } catch {
+            IoError.ChecksumMismatch { .. } => true,
+            IoError.BadMagic => false,
+            IoError.Truncated => false,
+            IoError.FsError { .. } => false,
+        }
+        assert rejected
+    }
+}
