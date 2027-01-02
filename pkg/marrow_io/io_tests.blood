@@ -89,3 +89,113 @@ test "mrw checkpoint roundtrip preserves weights and detects bit-flips" {
     }
     assert !part_ok
 }
+
+test "gguf v3 encode and decode roundtrip preserves fp32, f16, q8_0, and q4_0 gqa models" {
+    let cfg = marrow_nn.LlmConfig {
+        vocab_size: 32u64,
+        max_seq: 32u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        d_model: 64u64,
+        head_dim: 16u64,
+        d_ff: 128u64,
+        rms_eps: 1.0e-5f32,
+        rope_theta: 10000.0,
+        rope_neox: false,
+        tie_embeddings: true,
+    }
+    let vocab: Vec<str> = Vec.with_capacity<str>(32u64)
+    let scores = Vec.filled<f32>(32u64, -1.0f32)
+    for i in 0u64..32u64 {
+        let b = std.bytes.Bytes.with_capacity(8u64)
+        b.push_byte((65u64 + (i % 26u64)).to_u8())
+        vocab.push(std.bytes.Bytes.into_str_lossy(move b))
+    }
+    let tok = marrow_nn.BpeTokenizer.from_sentencepiece(move vocab, move scores, 1u32, 2u32, 0u32, true, false)
+
+    // 1. FP32 exact roundtrip
+    let m_f32 = marrow_nn.LlmModel.random(cfg, .Fp32, 101u64)?
+    let gguf_f32 = encode_gguf_llm(m_f32, tok)
+    let (loaded_f32, loaded_tok) = decode_gguf_llm(gguf_f32)?
+    assert loaded_f32.cfg == m_f32.cfg
+    assert loaded_tok.vocab_size() == 32u64
+    let st_ref = marrow_nn.LlmState.new(cfg, 8u64, false)
+    let st_got = marrow_nn.LlmState.new(loaded_f32.cfg, 8u64, false)
+    m_f32.forward_token(mut st_ref, 5u32, 0u64)?
+    loaded_f32.forward_token(mut st_got, 5u32, 0u64)?
+    for v in 0u64..cfg.vocab_size {
+        assert std.f32.abs(st_ref.logits[v] - st_got.logits[v]) < 1.0e-6f32
+    }
+
+    // 2. Q4_0 roundtrip (exercises GGUF split-half <-> Marrow interleaved nibble conversion!)
+    let m_q4 = marrow_nn.LlmModel.random(cfg, .Q4, 202u64)?
+    let gguf_q4 = encode_gguf_llm(m_q4, tok)
+    let (loaded_q4, _) = decode_gguf_llm(gguf_q4)?
+    // Verify packed nibbles are bit-for-bit identical after split-half -> interleaved roundtrip!
+    match m_q4.blocks[0u64].wq {
+        .Q4 { tensor: ref_t, .. } => {
+            match loaded_q4.blocks[0u64].wq {
+                .Q4 { tensor: got_t, .. } => {
+                    assert ref_t.packed.len() == got_t.packed.len()
+                    for i in 0u64..ref_t.packed.len() {
+                        assert ref_t.packed[i] == got_t.packed[i]
+                    }
+                },
+                _ => { assert false },
+            }
+        },
+        _ => { assert false },
+    }
+    let st_q4_ref = marrow_nn.LlmState.new(cfg, 8u64, false)
+    let st_q4_got = marrow_nn.LlmState.new(loaded_q4.cfg, 8u64, false)
+    m_q4.forward_token(mut st_q4_ref, 3u32, 0u64)?
+    loaded_q4.forward_token(mut st_q4_got, 3u32, 0u64)?
+    for v in 0u64..cfg.vocab_size {
+        assert std.f32.abs(st_q4_ref.logits[v] - st_q4_got.logits[v]) < 5.0e-3f32
+    }
+
+    // 3. F16 exact roundtrip
+    let m_f16 = marrow_nn.LlmModel.random(cfg, .F16, 250u64)?
+    let gguf_f16 = encode_gguf_llm(m_f16, tok)
+    let (loaded_f16, _) = decode_gguf_llm(gguf_f16)?
+    let st_f16_ref = marrow_nn.LlmState.new(cfg, 8u64, false)
+    let st_f16_got = marrow_nn.LlmState.new(loaded_f16.cfg, 8u64, false)
+    m_f16.forward_token(mut st_f16_ref, 4u32, 0u64)?
+    loaded_f16.forward_token(mut st_f16_got, 4u32, 0u64)?
+    for v in 0u64..cfg.vocab_size {
+        assert std.f32.abs(st_f16_ref.logits[v] - st_f16_got.logits[v]) < 1.0e-6f32
+    }
+
+    // 4. Q8_0 roundtrip via real file + zero-copy mmap_ro_os (`save_gguf_llm` / `load_gguf_llm`)
+    let m_q8 = marrow_nn.LlmModel.random(cfg, .Q8, 303u64)?
+    let path = "/tmp/marrow_test_roundtrip_q8.gguf"
+    let (mmap_q8, mmap_tok) = provide { std.sys.SystemFs } {
+        save_gguf_llm(path, m_q8, tok)?
+        let loaded = load_gguf_llm(path)?
+        std.sys.Fs.remove(path) catch { _ => {} }
+        loaded
+    }
+    assert mmap_q8.cfg == m_q8.cfg
+    assert mmap_tok.vocab_size() == 32u64
+    let st_q8_ref = marrow_nn.LlmState.new(cfg, 8u64, false)
+    let st_q8_got = marrow_nn.LlmState.new(mmap_q8.cfg, 8u64, false)
+    m_q8.forward_token(mut st_q8_ref, 7u32, 0u64)?
+    mmap_q8.forward_token(mut st_q8_got, 7u32, 0u64)?
+    for v in 0u64..cfg.vocab_size {
+        assert std.f32.abs(st_q8_ref.logits[v] - st_q8_got.logits[v]) < 5.0e-3f32
+    }
+
+    // 4. Reject bad magic & truncated headers cleanly
+    let bad = gguf_f32.clone()
+    bad[0u64] = 0u8
+    let bad_ok = try {
+        let _ = decode_gguf_llm(bad)?
+        true
+    } catch {
+        GgufError.BadMagic => false,
+        _ => true,
+    }
+    assert !bad_ok
+}
+
