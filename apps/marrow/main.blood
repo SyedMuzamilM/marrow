@@ -435,6 +435,7 @@ priv fn run_llm_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Ta
     let rep_pen = parse_flag_f32(rest, "--rep-penalty", 1.1f32)
     let kv_f16 = has_flag(rest, "--kv-f16")
     let seed = parse_flag_u64(rest, "--seed", 42u64)
+    let ctx_override = parse_flag_u64(rest, "--ctx", 0u64)
 
     let t_load0 = std.perf.now_ns()
     let (model, tok) = marrow_io.load_gguf_llm(model_path) catch {
@@ -449,6 +450,13 @@ priv fn run_llm_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Ta
         marrow_io.GgufError.FsError { detail } => { out_line("error: failed to read ${detail}"); return },
     }
     let load_ms = (std.perf.now_ns() - t_load0).to_f64() / 1_000_000.0
+    // Cap default KV-cache context at 2048 unless --ctx is specified (prevents 32K models from
+    // pre-allocating ~1 GiB of unused KV cache for short interactive prompts!).
+    if ctx_override > 0u64 && ctx_override < model.cfg.max_seq {
+        model.cfg.max_seq = ctx_override
+    } else if ctx_override == 0u64 && model.cfg.max_seq > 2048u64 {
+        model.cfg.max_seq = 2048u64
+    }
     let cfg = model.cfg
 
     let prompt_ids = tok.encode(prompt, tok.add_bos)
@@ -471,7 +479,7 @@ priv fn run_llm_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Ta
 
     out_line("=== Marrow LLM Inference (GGUF Zero-Copy mmap) ===")
     out_line("  Model       : ${model_path} (loaded in ${fmt_fixed2(load_ms)} ms)")
-    out_line("  Arch        : ${cfg.n_layers}L | D=${cfg.d_model} | FF=${cfg.d_ff} | H=${cfg.n_heads} (KV=${cfg.n_kv_heads}) | V=${cfg.vocab_size} | MaxSeq=${cfg.max_seq}")
+    out_line("  Arch        : ${cfg.n_layers}L | D=${cfg.d_model} | FF=${cfg.d_ff} | H=${cfg.n_heads} (KV=${cfg.n_kv_heads}) | V=${cfg.vocab_size} | Ctx=${cfg.max_seq}")
     out_line("  Memory      : Weights ${fmt_mib(model.weight_bytes())} | KV-Cache ${fmt_mib(st.kv_cache_bytes())} (${if kv_f16 { "F16" } else { "FP32" }}) | Threads: ${threads}")
     out_line("")
 
@@ -578,7 +586,11 @@ priv fn run_bench_llm(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks } fail
     let decode_tokens = parse_flag_u64(rest, "--tokens", 64u64)
     let kv_f16 = has_flag(rest, "--kv-f16")
 
-    let cfg = if size == "110m" {
+    let cfg = if size == "1.5b" {
+        marrow_nn.LlmConfig.qwen2_1_5b()
+    } else if size == "1.1b" {
+        marrow_nn.LlmConfig.tinyllama_1_1b()
+    } else if size == "110m" {
         marrow_nn.LlmConfig.stories_110m()
     } else if size == "42m" {
         marrow_nn.LlmConfig.stories_42m()

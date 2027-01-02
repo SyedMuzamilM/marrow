@@ -13,12 +13,12 @@ Marrow includes a complete, zero-allocation autoregressive LLM inference stack b
    - Column-sharded `std.tasks.par_for_chunks_mut` across all CPU cores for `FP32`, `F16` (hardware cast intrinsics), `Q8_0` (`u8x32.usdot` -> AVX-512 VNNI / AVX2 / NEON), and `Q4_0` (4-row N-blocked nibble unpacking).
    - Multi-core head-parallel `par_decode_gqa_f32` / `par_decode_gqa_f16` online-softmax Grouped-Query Attention (GQA).
 3. **Zero-Copy GGUF v2/v3 Loading (`mmap_ro_os`) & Pure BPE Tokenizers**:
-   - Loads standard `.gguf` files (Llama 1/2/3, Mistral, TinyLlama, SmolLM, Qwen2, Stories) preserving native mixed-precision tensors (`F32`, `F16`, `Q8_0`, `Q4_0`) with automatic GGUF split-half <-> Marrow interleaved nibble conversion.
-   - Pure `caps: []` `BpeTokenizer` supporting both SentencePiece (`▁`, score merges, `<0xNN>` byte fallback) and GPT-2 / Llama-3 / Qwen2 byte-level BPE (`merges`, `Ġ`/`Ċ` bijection).
+   - Loads real HuggingFace `.gguf` files (TinyLlama-1.1B, Qwen2.5-1.5B, SmolLM2-1.7B, Llama 1/2/3, Mistral, Stories) supporting `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, and `Q6_K` tensors.
+   - Pure `caps: []` `BpeTokenizer` supporting SentencePiece (`▁`, score merges, `<0xNN>` byte fallback), GPT-2 / Llama-3 / Qwen2 byte-level BPE (`merges`, `Ġ`/`Ċ` bijection), and exact special-token splitting (`<|im_start|>`, `<|im_end|>`, `<s>`, `</s>`).
 4. **Native Metal & CUDA LLM Kernels**:
    - Dynamically growing GPU-resident buffer table (no 64-buffer limit) plus simdgroup/warp-reduced `Q8_0` GEMV, `Q4_0` GEMV, fused SwiGLU, and decode-position RoPE shaders on Apple Metal and NVIDIA CUDA.
 
-## Running a `.gguf` Model
+## Running Real 1B–2B Open-Weight `.gguf` Models
 
 Build an optimized native binary:
 
@@ -26,19 +26,24 @@ Build an optimized native binary:
 BLOOD_CPU=native blood build marrow.main -o target/marrow --opt 3
 ```
 
-Stream text generation directly from any GGUF v2/v3 model (`F32`, `F16`, `Q8_0`, or `Q4_0`):
+Run **TinyLlama-1.1B-Chat-v1.0** (`Q4_0` + `Q6_K`, 609 MiB):
 
 ```bash
+curl -LO https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q4_0.gguf
 ./target/marrow run \
-  --model path/to/model-q4_0.gguf \
-  --prompt "Once upon a time" \
-  --max-tokens 128 \
-  --temp 0.8 \
-  --top-k 40 \
-  --top-p 0.9 \
-  --min-p 0.05 \
-  --rep-penalty 1.1 \
-  --kv-f16
+  --model tinyllama-1.1b-chat-v1.0.Q4_0.gguf \
+  --prompt "<|user|>\nExplain why compiled languages are fast for LLMs.</s>\n<|assistant|>\n" \
+  --max-tokens 128 --kv-f16 --ctx 2048
+```
+
+Run **Qwen2.5-1.5B-Instruct** (`Q4_0` + `Q6_K`, 1.54B params, 152K vocab):
+
+```bash
+curl -LO https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_0.gguf
+./target/marrow run \
+  --model qwen2.5-1.5b-instruct-q4_0.gguf \
+  --prompt "<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n" \
+  --max-tokens 64 --kv-f16 --ctx 2048
 ```
 
 ## Benchmarking Against PyTorch

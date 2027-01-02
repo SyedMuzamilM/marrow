@@ -33,6 +33,8 @@ PRESETS = {
     "15m": dict(vocab_size=32000, max_seq=256, n_layers=6, n_heads=6, n_kv_heads=6, d_model=288, d_ff=768),
     "42m": dict(vocab_size=32000, max_seq=512, n_layers=8, n_heads=8, n_kv_heads=8, d_model=512, d_ff=1408),
     "110m": dict(vocab_size=32000, max_seq=1024, n_layers=12, n_heads=12, n_kv_heads=12, d_model=768, d_ff=2048),
+    "1.1b": dict(vocab_size=32000, max_seq=2048, n_layers=22, n_heads=32, n_kv_heads=4, d_model=2048, d_ff=5632),
+    "1.5b": dict(vocab_size=151936, max_seq=2048, n_layers=28, n_heads=12, n_kv_heads=2, d_model=1536, d_ff=8960),
 }
 
 

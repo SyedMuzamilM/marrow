@@ -51,13 +51,15 @@ Measured with `BLOOD_CPU=native blood build marrow.main -o target/marrow --opt 3
 | **Llama-110M** (`12L, D=768, FF=2048, V=32K`) | `FP32` / `F16` | 417.82 MiB | 445.48 MiB | 117.87 tok/s (271.49 ms TTFT) | 31.48 tok/s | 31.77 ms/tok | **0** |
 | **Llama-110M** (`12L, D=768, FF=2048, V=32K`) | `Q8_0` / `F16` | 117.57 MiB | 147.85 MiB | **146.17 tok/s** (218.93 ms TTFT) | **52.32 tok/s** | **19.11 ms/tok** | **0** |
 | **Llama-110M** (`12L, D=768, FF=2048, V=32K`) | `Q4_0` / `F16` | **65.35 MiB** | **109.93 MiB** | 112.84 tok/s (283.58 ms TTFT) | **48.01 tok/s** | 20.83 ms/tok | **0** |
+| **TinyLlama-1.1B-Chat-v1.0** *(live HF GGUF)* | `Q4_0`+`Q6_K` / `F16` | **687.23 MiB** | 1,301.27 MiB | **17.55 tok/s** (56 tok) | **12.85 tok/s** | **77.83 ms/tok** | **0** |
+| **Qwen2.5-1.5B-Instruct** *(live HF GGUF)* | `Q4_0`+`Q6_K` / `F16` | **1,170.97 MiB** | 2,230.57 MiB | **11.15 tok/s** (22 tok) | **9.54 tok/s** | **104.84 ms/tok** | **0** |
 
-*\*`Q8_0` on Llama-15M was measured inside a `--quant all` sweep process whose high-water mark included the prior `FP32` run; isolated `Q4_0` runs in `42.31 MiB` Peak RSS.*
+*\*`Q8_0` on Llama-15M was measured inside a `--quant all` sweep process whose high-water mark included the prior `FP32` run; isolated `Q4_0` runs in `42.31 MiB` Peak RSS. Live TinyLlama-1.1B and Qwen2.5-1.5B runs used real HuggingFace GGUF weights via `./target/marrow run --kv-f16` (256-bit `u8x32.usdot` + zero-in-loop-reduce SIMD, `44 MiB` / `56 MiB` F16 KV-cache).*
 
 To compare directly against PyTorch on your own CPU, Apple Silicon, or NVIDIA GPU, run:
 
 ```bash
-python3 scripts/bench_vs_pytorch.py --size 110m --dtype fp32 --marrow-bin ./target/marrow
+python3 scripts/bench_vs_pytorch.py --size 1.1b --dtype fp32 --marrow-bin ./target/marrow
 ```
 
 ## 4. Honest Hardware-Floor Note

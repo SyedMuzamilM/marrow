@@ -81,3 +81,14 @@ test "example 05: sentiment classifier (Lion) + Q8_0 QLoRA domain adaptation" {
         assert r.lora_final_loss < r.lora_initial_loss * 0.6f32
     }
 }
+
+test "example 06: gguf v3 llm demo runs zero-alloc multi-core q4_0 gqa decode" {
+    provide { std.tasks.PoolTasks } {
+        let r = marrow_examples.llm_gguf.run_self_contained_gguf_demo(12u64)?
+        assert r.tokens_generated == 12u64
+        assert r.decode_heap_allocs == 0u64
+        assert r.weight_bytes > 0u64
+        assert r.kv_bytes > 0u64
+    }
+}
+
