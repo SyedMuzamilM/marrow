@@ -1,0 +1,179 @@
+/// Zero-allocation prompt-lookup N-gram suffix matcher for lossless speculative decoding (`caps: []`).
+///
+/// Indexes token suffixes of orders `2, 4, 8, 16` into fixed pre-allocated chained hash tables
+/// so appending tokens is O(1) and drafting probes longest-match-first, most-recent-first with
+/// zero steady-state heap allocations.
+namespace marrow_nn
+
+priv const NGRAM_NUM_ORDERS: u64 = 4u64
+priv const NGRAM_NIL: u32 = 0xFFFFFFFFu32
+priv const NGRAM_MAX_PROBES: u64 = 8u64
+
+@overflow(wrap)
+priv fn ngram_hash_suffix(tokens: [u32], end_excl: u64, order: u64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64 ^ (order * 0x9e3779b97f4a7c15u64)
+    let start = end_excl - order
+    for i in 0u64..order {
+        let v = tokens[start + i].to_u64() + 1u64
+        h = (h ^ v) * 0x100000001b3u64
+    }
+    h ^ (h >> 33u64)
+}
+
+priv fn ngram_order_len(ord_idx: u64) -> u64 {
+    if ord_idx == 0u64 { 2u64 }
+    else if ord_idx == 1u64 { 4u64 }
+    else if ord_idx == 2u64 { 8u64 }
+    else { 16u64 }
+}
+
+priv fn next_pow2_at_least(n: u64, min_v: u64) -> u64 {
+    let p = min_v
+    while p < n && p < 65536u64 {
+        p = p * 2u64
+    }
+    p
+}
+
+/// Pre-allocated multi-order suffix matcher over a token stream (zero heap allocations after `new`).
+pub struct NgramMatcher {
+    pub capacity: u64
+    pub len: u64
+    pub max_draft: u64
+    pub window: u64
+    pub bucket_mask: u64
+    pub buckets_per_order: u64
+    pub tokens: Vec<u32>
+    /// `[NGRAM_NUM_ORDERS * buckets_per_order]` head position (end_excl - 1) or `NGRAM_NIL`.
+    pub head: Vec<u32>
+    /// `[NGRAM_NUM_ORDERS * capacity]` previous position in the same hash bucket or `NGRAM_NIL`.
+    pub prev: Vec<u32>
+}
+
+pub fn NgramMatcher.new(capacity: u64, max_draft: u64) -> NgramMatcher {
+    let cap = if capacity < 64u64 { 64u64 } else { capacity }
+    let md = if max_draft == 0u64 { 1u64 } else if max_draft > 16u64 { 16u64 } else { max_draft }
+    let buckets = next_pow2_at_least(cap * 2u64, 1024u64)
+    NgramMatcher {
+        capacity: cap,
+        len: 0u64,
+        max_draft: md,
+        window: md,
+        bucket_mask: buckets - 1u64,
+        buckets_per_order: buckets,
+        tokens: Vec.filled<u32>(cap, 0u32),
+        head: Vec.filled<u32>(NGRAM_NUM_ORDERS * buckets, NGRAM_NIL),
+        prev: Vec.filled<u32>(NGRAM_NUM_ORDERS * cap, NGRAM_NIL),
+    }
+}
+
+pub fn NgramMatcher.reset(mut ng: NgramMatcher) {
+    ng.len = 0u64
+    ng.window = ng.max_draft
+    for i in 0u64..ng.head.len() {
+        ng.head[i] = NGRAM_NIL
+    }
+}
+
+/// Append one token in O(1) time (zero heap allocations).
+pub fn NgramMatcher.append(mut ng: NgramMatcher, tok: u32) {
+    if ng.len >= ng.capacity { return }
+    let pos = ng.len
+    ng.tokens[pos] = tok
+    ng.len = pos + 1u64
+
+    // Index every suffix ending at `ng.len` (so `pos` is the last token of the suffix)
+    for o in 0u64..NGRAM_NUM_ORDERS {
+        let ord = ngram_order_len(o)
+        if ng.len >= ord {
+            let h = ngram_hash_suffix(ng.tokens, ng.len, ord) & ng.bucket_mask
+            let h_idx = o * ng.buckets_per_order + h
+            let p_idx = o * ng.capacity + pos
+            ng.prev[p_idx] = ng.head[h_idx]
+            ng.head[h_idx] = pos.to_u32()
+        }
+    }
+}
+
+/// Append a slice of tokens in O(n) time (zero heap allocations).
+pub fn NgramMatcher.append_slice(mut ng: NgramMatcher, toks: [u32]) {
+    for i in 0u64..toks.len() {
+        ng.append(toks[i])
+    }
+}
+
+/// Propose up to `min(room, ng.window, ng.max_draft)` continuation tokens into `out_draft`.
+/// Selects the longest matching earlier suffix (tie-breaking by most recent occurrence).
+/// Returns number of drafted tokens `0..=room` with zero heap allocations.
+pub fn NgramMatcher.draft(ng: NgramMatcher, room: u64, mut out_draft: [u32]) -> u64 {
+    if room == 0u64 || ng.len < 2u64 || out_draft.len() == 0u64 {
+        return 0u64
+    }
+    let lim = room
+    if out_draft.len() < lim { lim = out_draft.len() }
+    if ng.window < lim { lim = ng.window }
+    if ng.max_draft < lim { lim = ng.max_draft }
+    if lim == 0u64 { return 0u64 }
+
+    let cur_end = ng.len
+    let best_match: u64 = 0u64
+    let best_next_pos: u64 = 0u64
+
+    // Probe longest indexed order down to shortest (16 -> 8 -> 4 -> 2)
+    let oi: u64 = NGRAM_NUM_ORDERS
+    while oi > 0u64 {
+        oi -= 1u64
+        let ord = ngram_order_len(oi)
+        if cur_end < ord { continue }
+        let h = ngram_hash_suffix(ng.tokens, cur_end, ord) & ng.bucket_mask
+        let cand = ng.head[oi * ng.buckets_per_order + h]
+        let probes: u64 = 0u64
+        while cand != NGRAM_NIL && probes < NGRAM_MAX_PROBES {
+            let cpos = cand.to_u64() // inclusive end index of candidate suffix
+            let next_pos = cpos + 1u64
+            // Candidate must be strictly earlier AND have at least 1 continuation token before cur_end
+            if next_pos < cur_end {
+                // Measure exact backward suffix match length up to 64 tokens
+                let max_cmp = cpos + 1u64
+                if cur_end < max_cmp { max_cmp = cur_end }
+                if max_cmp > 64u64 { max_cmp = 64u64 }
+                let mlen: u64 = 0u64
+                while mlen < max_cmp && ng.tokens[cpos - mlen] == ng.tokens[cur_end - 1u64 - mlen] {
+                    mlen += 1u64
+                }
+                if mlen >= ord && mlen > best_match {
+                    best_match = mlen
+                    best_next_pos = next_pos
+                }
+            }
+            cand = ng.prev[oi * ng.capacity + cpos]
+            probes += 1u64
+        }
+        if best_match >= ord {
+            break
+        }
+    }
+
+    if best_match < 2u64 {
+        return 0u64
+    }
+    let avail = cur_end - best_next_pos
+    let count = if avail < lim { avail } else { lim }
+    for i in 0u64..count {
+        out_draft[i] = ng.tokens[best_next_pos + i]
+    }
+    count
+}
+
+/// Adapt the speculative draft window based on acceptance: doubles on full acceptance,
+/// shrinks smoothly to `accepted + 1` on partial rejection.
+pub fn NgramMatcher.feedback(mut ng: NgramMatcher, drafted: u64, accepted: u64) {
+    if drafted == 0u64 { return }
+    if accepted >= drafted {
+        let next_w = ng.window * 2u64
+        ng.window = if next_w > ng.max_draft { ng.max_draft } else { next_w }
+    } else {
+        let next_w = accepted + 1u64
+        ng.window = if next_w > ng.max_draft { ng.max_draft } else { next_w }
+    }
+}

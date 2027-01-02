@@ -39,8 +39,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out_line("USAGE:")
     out_line("  marrow info                                    Hardware, Metal/CUDA/AMX & RSS telemetry")
     out_line("  marrow doctor [--json]                         System & runtime diagnostic check")
-    out_line("  marrow run --model FILE.gguf [--prompt TEXT] [--max-tokens N] [--ctx N] [--temp F] [--top-k K] [--top-p P] [--min-p M] [--rep-penalty R] [--kv-f16|--kv-q8] [--seed S]")
-    out_line("  marrow bench-llm [--size 15m|42m|110m|1.1b|1.5b] [--quant fp32|f16|q8|q4|all] [--tokens N] [--prompt-len P] [--kv-f16|--kv-q8]")
+    out_line("  marrow run --model FILE.gguf [--prompt TEXT] [--max-tokens N] [--ctx N] [--temp F] [--top-k K] [--top-p P] [--min-p M] [--rep-penalty R] [--kv-f16|--kv-q8] [--spec] [--spec-draft N] [--seed S]")
+    out_line("  marrow bench-llm [--size 15m|42m|110m|1.1b|1.5b] [--quant fp32|f16|q8|q4|all] [--tokens N] [--prompt-len P] [--kv-f16|--kv-q8] [--spec] [--spec-draft N]")
     out_line("  marrow train-mlp [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw] [--epochs N]")
     out_line("  marrow train-gpt [--backend auto|metal|accel|cuda|pure] [--optim lion|adamw] [--steps N] [--save FILE]")
     out_line("  marrow demo-lora                               QLoRA Q8_0 + Rank-4 low-memory fine-tuning demo")
@@ -477,6 +477,8 @@ priv fn run_llm_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Ta
     let kv_q8 = has_flag(rest, "--kv-q8")
     let kv_f16 = has_flag(rest, "--kv-f16")
     let kv_dtype: marrow_nn.KvDtype = if kv_q8 { .Q8 } else if kv_f16 { .F16 } else { .Fp32 }
+    let use_spec = has_flag(rest, "--spec")
+    let spec_draft = parse_flag_u64(rest, "--spec-draft", 5u64)
     let seed = parse_flag_u64(rest, "--seed", 42u64)
     let ctx_override = parse_flag_u64(rest, "--ctx", 0u64)
 
@@ -493,8 +495,6 @@ priv fn run_llm_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Ta
         marrow_io.GgufError.FsError { detail } => { out_line("error: failed to read ${detail}"); return },
     }
     let load_ms = (std.perf.now_ns() - t_load0).to_f64() / 1_000_000.0
-    // Cap default KV-cache context at 2048 unless --ctx is specified (prevents 32K models from
-    // pre-allocating ~1 GiB of unused KV cache for short interactive prompts!).
     if ctx_override > 0u64 && ctx_override < model.cfg.max_seq {
         model.cfg.max_seq = ctx_override
     } else if ctx_override == 0u64 && model.cfg.max_seq > 2048u64 {
@@ -506,7 +506,9 @@ priv fn run_llm_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Ta
     if prompt_ids.len() == 0u64 {
         prompt_ids.push(if tok.bos_id != marrow_nn.NO_TOKEN { tok.bos_id } else { 0u32 })
     }
+    let min_chunk = if use_spec { spec_draft + 1u64 } else { 1u64 }
     let chunk_cap = if prompt_ids.len() < 64u64 { prompt_ids.len() } else { 64u64 }
+    if chunk_cap < min_chunk { chunk_cap = min_chunk }
     let st = marrow_nn.LlmState.new_with_kv(cfg, chunk_cap, kv_dtype)
     let sampler = marrow_nn.Sampler.new(cfg.vocab_size)
     let scfg = marrow_nn.SamplerConfig {
@@ -523,14 +525,14 @@ priv fn run_llm_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Ta
     out_line("=== Marrow LLM Inference (GGUF Zero-Copy mmap, Parallel Decode) ===")
     out_line("  Model       : ${model_path} (loaded in ${fmt_fixed2(load_ms)} ms)")
     out_line("  Arch        : ${cfg.n_layers}L | D=${cfg.d_model} | FF=${cfg.d_ff} | H=${cfg.n_heads} (KV=${cfg.n_kv_heads}) | V=${cfg.vocab_size} | Ctx=${cfg.max_seq}")
-    out_line("  Memory      : Weights ${fmt_mib(model.weight_bytes())} | KV-Cache ${fmt_mib(st.kv_cache_bytes())} (${kv_dtype_label(kv_dtype)}) | Threads: ${threads}")
+    out_line("  Memory      : Weights ${fmt_mib(model.weight_bytes())} | KV-Cache ${fmt_mib(st.kv_cache_bytes())} (${kv_dtype_label(kv_dtype)}) | Threads: ${threads}${if use_spec { " | Spec: N-gram(draft=${spec_draft})" } else { "" }}")
     out_line("")
 
     let t_pf0 = std.perf.now_ns()
     model.par_prefill(mut st, prompt_ids)?
     let t_pf_ns = std.perf.now_ns() - t_pf0
 
-    let history: Vec<u32> = Vec.with_capacity<u32>(prompt_ids.len() + max_tokens)
+    let history: Vec<u32> = Vec.with_capacity<u32>(prompt_ids.len() + max_tokens + spec_draft + 4u64)
     for i in 0u64..prompt_ids.len() { history.push(prompt_ids[i]) }
     out_raw(prompt)
 
@@ -538,23 +540,64 @@ priv fn run_llm_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Ta
     let generated = 0u64
     let t_dec0 = std.perf.now_ns()
     let dec_allocs: u64 = 0u64
-    let pos = prompt_ids.len()
+    let spec_stats = marrow_nn.SpeculativeStats { steps: 0u64, total_emitted: 0u64, total_drafted: 0u64, total_accepted: 0u64 }
 
-    while generated < max_tokens && pos < cfg.max_seq {
-        if next_tok == tok.eos_id && tok.eos_id != marrow_nn.NO_TOKEN {
-            break
+    if use_spec {
+        let ng = marrow_nn.NgramMatcher.new(cfg.max_seq + spec_draft + 4u64, spec_draft)
+        ng.append_slice(prompt_ids)
+        let ws = marrow_nn.SpeculativeWorkspace.new(cfg.vocab_size, spec_draft)
+
+        if !(next_tok == tok.eos_id && tok.eos_id != marrow_nn.NO_TOKEN) && max_tokens > 0u64 {
+            let piece0 = tok.decode_token(next_tok, prompt.is_empty())
+            out_raw(piece0)
+            history.push(next_tok)
+            ng.append(next_tok)
+            generated += 1u64
+
+            let cur_tok = next_tok
+            while generated < max_tokens && st.pos < cfg.max_seq {
+                let rem = max_tokens - generated
+                let a_before = std.perf.heap_allocs()
+                let emitted = model.par_speculative_step(
+                    mut st, mut sampler, scfg, mut ng, mut ws,
+                    cur_tok, mut history, rem, mut rng, mut spec_stats,
+                )?
+                dec_allocs += std.perf.heap_allocs() - a_before
+                if emitted == 0u64 { break }
+
+                let hit_eos = false
+                for i in 0u64..emitted {
+                    let ti = ws.out_tokens[i]
+                    if ti == tok.eos_id && tok.eos_id != marrow_nn.NO_TOKEN {
+                        hit_eos = true
+                        break
+                    }
+                    let piece = tok.decode_token(ti, false)
+                    out_raw(piece)
+                    generated += 1u64
+                }
+                if hit_eos { break }
+                cur_tok = ws.out_tokens[emitted - 1u64]
+            }
         }
-        let a_before = std.perf.heap_allocs()
-        model.par_forward_token(mut st, next_tok, pos)?
-        let sampled = sampler.sample(scfg, st.logits, history, mut rng)?
-        dec_allocs += std.perf.heap_allocs() - a_before
+    } else {
+        let pos = prompt_ids.len()
+        while generated < max_tokens && pos < cfg.max_seq {
+            if next_tok == tok.eos_id && tok.eos_id != marrow_nn.NO_TOKEN {
+                break
+            }
+            let a_before = std.perf.heap_allocs()
+            model.par_forward_token(mut st, next_tok, pos)?
+            let sampled = sampler.sample(scfg, st.logits, history, mut rng)?
+            dec_allocs += std.perf.heap_allocs() - a_before
 
-        let piece = tok.decode_token(next_tok, generated == 0u64 && prompt.is_empty())
-        out_raw(piece)
-        history.push(next_tok)
-        next_tok = sampled
-        pos += 1u64
-        generated += 1u64
+            let piece = tok.decode_token(next_tok, generated == 0u64 && prompt.is_empty())
+            out_raw(piece)
+            history.push(next_tok)
+            next_tok = sampled
+            pos += 1u64
+            generated += 1u64
+        }
     }
     let t_dec_ns = std.perf.now_ns() - t_dec0
     out_line("")
@@ -568,6 +611,11 @@ priv fn run_llm_cli(rest: [str]) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Ta
 
     out_line("  Prefill     : ${prompt_ids.len()} tokens in ${fmt_fixed2(pf_ms)} ms (${fmt_fixed2(pf_tps)} tok/s, TTFT=${fmt_fixed2(pf_ms)} ms)")
     out_line("  Decode      : ${generated} tokens | ${fmt_fixed2(dec_tps)} tok/s (${fmt_fixed2(ms_per_tok)} ms/tok) | Kernel Heap Allocs: ${dec_allocs}")
+    if use_spec && spec_stats.steps > 0u64 {
+        let hit_pct = if spec_stats.total_drafted > 0u64 { (spec_stats.total_accepted.to_f64() * 100.0) / spec_stats.total_drafted.to_f64() } else { 0.0 }
+        let tps_step = spec_stats.total_emitted.to_f64() / spec_stats.steps.to_f64()
+        out_line("  Speculative : accepted ${spec_stats.total_accepted}/${spec_stats.total_drafted} drafts (${fmt_fixed2(hit_pct)}% hit) | ${fmt_fixed2(tps_step)} tok/step over ${spec_stats.steps} steps")
+    }
     out_line("  Peak RSS    : ${fmt_mib(peak)}")
 }
 
@@ -578,9 +626,12 @@ priv fn bench_one_llm_quant(
     prompt_len: u64,
     decode_tokens: u64,
     kv_dtype: marrow_nn.KvDtype,
+    use_spec: bool,
+    spec_draft: u64,
 ) needs { std.sys.Stdio, std.tasks.Tasks } fails { marrow_core.Error } {
     let model = marrow_nn.LlmModel.random(cfg, kind, 1337u64)?
-    let st = marrow_nn.LlmState.new_with_kv(cfg, prompt_len, kv_dtype)
+    let prefill_cap = if use_spec && spec_draft + 1u64 > prompt_len { spec_draft + 1u64 } else { prompt_len }
+    let st = marrow_nn.LlmState.new_with_kv(cfg, prefill_cap, kv_dtype)
     let sampler = marrow_nn.Sampler.new(cfg.vocab_size)
     let scfg = marrow_nn.SamplerConfig.greedy()
     let rng = std.rand.seeded(7u64)
@@ -603,14 +654,45 @@ priv fn bench_one_llm_quant(
 
     // Measure zero-alloc multi-core incremental decode + sampling
     let tok = sampler.sample(scfg, st.logits, [], mut rng)?
-    let allocs0 = std.perf.heap_allocs()
-    let t_dec0 = std.perf.now_ns()
-    for step in 0u64..decode_tokens {
-        model.par_forward_token(mut st, tok, prompt_len + step)?
-        tok = sampler.sample(scfg, st.logits, [], mut rng)?
+    let allocs_delta: u64 = 0u64
+    let t_dec_ns: u64 = 0u64
+    let spec_stats = marrow_nn.SpeculativeStats { steps: 0u64, total_emitted: 0u64, total_drafted: 0u64, total_accepted: 0u64 }
+
+    if use_spec {
+        let ng = marrow_nn.NgramMatcher.new(cfg.max_seq + spec_draft + 4u64, spec_draft)
+        ng.append_slice(prompt)
+        ng.append(tok)
+        let ws = marrow_nn.SpeculativeWorkspace.new(cfg.vocab_size, spec_draft)
+        let hist: Vec<u32> = Vec.with_capacity<u32>(prompt_len + decode_tokens + spec_draft + 4u64)
+        for i in 0u64..prompt_len { hist.push(prompt[i]) }
+        hist.push(tok)
+
+        let produced: u64 = 0u64
+        let cur_tok = tok
+        let allocs0 = std.perf.heap_allocs()
+        let t_dec0 = std.perf.now_ns()
+        while produced < decode_tokens && st.pos < cfg.max_seq {
+            let rem = decode_tokens - produced
+            let emitted = model.par_speculative_step(
+                mut st, mut sampler, scfg, mut ng, mut ws,
+                cur_tok, mut hist, rem, mut rng, mut spec_stats,
+            )?
+            if emitted == 0u64 { break }
+            produced += emitted
+            cur_tok = ws.out_tokens[emitted - 1u64]
+        }
+        t_dec_ns = std.perf.now_ns() - t_dec0
+        allocs_delta = std.perf.heap_allocs() - allocs0
+    } else {
+        let allocs0 = std.perf.heap_allocs()
+        let t_dec0 = std.perf.now_ns()
+        for step in 0u64..decode_tokens {
+            model.par_forward_token(mut st, tok, prompt_len + step)?
+            tok = sampler.sample(scfg, st.logits, [], mut rng)?
+        }
+        t_dec_ns = std.perf.now_ns() - t_dec0
+        allocs_delta = std.perf.heap_allocs() - allocs0
     }
-    let t_dec_ns = std.perf.now_ns() - t_dec0
-    let allocs_delta = std.perf.heap_allocs() - allocs0
 
     let pf_ms = t_pf_ns.to_f64() / 1_000_000.0
     let pf_tps = if t_pf_ns > 0u64 { (prompt_len.to_f64() * 1_000_000_000.0) / t_pf_ns.to_f64() } else { 0.0 }
@@ -620,6 +702,10 @@ priv fn bench_one_llm_quant(
 
     out_line("  [${label}] Weights: ${fmt_mib(model.weight_bytes())} | KV(${kv_dtype_label(kv_dtype)}): ${fmt_mib(st.kv_cache_bytes())} | Peak RSS: ${fmt_mib(peak)}")
     out_line("         Prefill (${prompt_len} tok): ${fmt_fixed2(pf_tps)} tok/s (${fmt_fixed2(pf_ms)} ms TTFT) | Decode (${decode_tokens} tok): ${fmt_fixed2(dec_tps)} tok/s (${fmt_fixed2(ms_tok)} ms/tok) | Heap Allocs: ${allocs_delta}")
+    if use_spec && spec_stats.steps > 0u64 {
+        let tps_step = spec_stats.total_emitted.to_f64() / spec_stats.steps.to_f64()
+        out_line("         Speculative: accepted ${spec_stats.total_accepted}/${spec_stats.total_drafted} drafts | ${fmt_fixed2(tps_step)} tok/step over ${spec_stats.steps} steps")
+    }
 }
 
 priv fn run_bench_llm(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks } fails { marrow_core.Error } {
@@ -630,6 +716,8 @@ priv fn run_bench_llm(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks } fail
     let kv_q8 = has_flag(rest, "--kv-q8")
     let kv_f16 = has_flag(rest, "--kv-f16")
     let kv_dtype: marrow_nn.KvDtype = if kv_q8 { .Q8 } else if kv_f16 { .F16 } else { .Fp32 }
+    let use_spec = has_flag(rest, "--spec")
+    let spec_draft = parse_flag_u64(rest, "--spec-draft", 5u64)
 
     let cfg = if size == "1.5b" {
         marrow_nn.LlmConfig.qwen2_1_5b()
@@ -648,20 +736,20 @@ priv fn run_bench_llm(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks } fail
     out_line("  MARROW LLM INFERENCE BENCHMARK — Blood 0.0.30 (${threads} CPU threads)")
     out_line("=======================================================================")
     out_line("  Model Preset : Llama-${size} (${cfg.n_layers}L, D=${cfg.d_model}, FF=${cfg.d_ff}, H=${cfg.n_heads}/${cfg.n_kv_heads}, V=${cfg.vocab_size})")
-    out_line("  Workload     : Prefill ${prompt_len} tokens -> Decode ${decode_tokens} tokens | KV-Cache: ${kv_dtype_label(kv_dtype)}")
+    out_line("  Workload     : Prefill ${prompt_len} tokens -> Decode ${decode_tokens} tokens | KV-Cache: ${kv_dtype_label(kv_dtype)}${if use_spec { " | Spec: N-gram(draft=${spec_draft})" } else { "" }}")
     out_line("")
 
     if quant == "fp32" || quant == "all" {
-        bench_one_llm_quant("FP32", cfg, .Fp32, prompt_len, decode_tokens, kv_dtype)?
+        bench_one_llm_quant("FP32", cfg, .Fp32, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft)?
     }
     if quant == "f16" || quant == "all" {
-        bench_one_llm_quant("F16 ", cfg, .F16, prompt_len, decode_tokens, kv_dtype)?
+        bench_one_llm_quant("F16 ", cfg, .F16, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft)?
     }
     if quant == "q8" || quant == "all" {
-        bench_one_llm_quant("Q8_0", cfg, .Q8, prompt_len, decode_tokens, kv_dtype)?
+        bench_one_llm_quant("Q8_0", cfg, .Q8, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft)?
     }
     if quant == "q4" || quant == "all" {
-        bench_one_llm_quant("Q4_0", cfg, .Q4, prompt_len, decode_tokens, kv_dtype)?
+        bench_one_llm_quant("Q4_0", cfg, .Q4, prompt_len, decode_tokens, kv_dtype, use_spec, spec_draft)?
     }
 }
 
