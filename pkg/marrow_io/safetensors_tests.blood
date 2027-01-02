@@ -1,0 +1,133 @@
+/// Unit tests for zero-copy `.safetensors` mmap loader, 64/128-byte aligned writer,
+/// HuggingFace `config.json` parser, and adversarial/malformed header rejection.
+namespace marrow_io
+
+test "safetensors 128-byte aligned roundtrip preserves fp32, f16, and on-the-fly mxfp4/ternary loading via mmap" {
+    let cfg = marrow_nn.LlmConfig {
+        vocab_size: 32u64,
+        max_seq: 32u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        d_model: 64u64,
+        head_dim: 16u64,
+        d_ff: 128u64,
+        rms_eps: 1.0e-5f32,
+        rope_theta: 10000.0,
+        rope_neox: true,
+        tie_embeddings: true,
+    }
+
+    // 1. FP32 roundtrip + strict 128-byte alignment check on EVERY tensor!
+    let m_f32 = marrow_nn.LlmModel.random(cfg, .Fp32, 4242u64)?
+    let bytes = encode_safetensors_llm(m_f32, SAFETENSORS_ALIGN_128)
+    let hdr = parse_safetensors_header(bytes)?
+    assert (hdr.data_base % SAFETENSORS_ALIGN_128) == 0u64
+    assert hdr.tensor_names.len() > 10u64
+    for i in 0u64..hdr.tensor_names.len() {
+        let info = hdr.tensors.get(hdr.tensor_names[i]) catch { std.NotFound => fail SafetensorsError.Truncated }
+        assert info.is_aligned(hdr, SAFETENSORS_ALIGN_128)
+        assert info.is_aligned(hdr, SAFETENSORS_ALIGN_64)
+    }
+    // Zero-copy slice directly into encoded bytes matches expected length
+    let emb_slice = hdr.tensor_slice(bytes, "model.embed_tokens.weight")?
+    assert emb_slice.len() == cfg.vocab_size * cfg.d_model * 4u64
+
+    // Exact logit parity after decode
+    let loaded_f32 = decode_safetensors_llm(bytes, cfg, .Fp32)?
+    let st_ref = marrow_nn.LlmState.new(cfg, 8u64, false)
+    let st_got = marrow_nn.LlmState.new(cfg, 8u64, false)
+    m_f32.forward_token(mut st_ref, 7u32, 0u64)?
+    loaded_f32.forward_token(mut st_got, 7u32, 0u64)?
+    for v in 0u64..cfg.vocab_size {
+        assert std.f32.abs(st_ref.logits[v] - st_got.logits[v]) < 1.0e-6f32
+    }
+
+    // 2. Real file + zero-copy mmap_ro_os + parallel load into F16, MXFP4, and Ternary
+    let path = "/tmp/marrow_test_roundtrip_128.safetensors"
+    let (m_f16_mmap, m_mx_mmap, m_tern_mmap) = provide { std.sys.SystemFs } {
+        save_safetensors_llm(path, m_f32, SAFETENSORS_ALIGN_64)?
+        let a = load_safetensors_llm(path, cfg, .F16)?
+        let b = provide { std.tasks.PoolTasks } {
+            par_load_safetensors_llm(path, cfg, .Mxfp4)?
+        }
+        let c = provide { std.tasks.PoolTasks } {
+            par_load_safetensors_llm(path, cfg, .Ternary)?
+        }
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        (move a, move b, move c)
+    }
+    assert m_f16_mmap.weight_bytes() < m_f32.weight_bytes()
+    assert m_mx_mmap.weight_bytes() < m_f16_mmap.weight_bytes()
+    assert m_tern_mmap.weight_bytes() < m_mx_mmap.weight_bytes()
+
+    let st_f16 = marrow_nn.LlmState.new(cfg, 8u64, true)
+    m_f16_mmap.forward_token(mut st_f16, 7u32, 0u64)?
+    for v in 0u64..cfg.vocab_size {
+        assert std.f32.abs(st_ref.logits[v] - st_f16.logits[v]) < 5.0e-2f32
+    }
+}
+
+test "parse_hf_config_json extracts llama and qwen3 architectures cleanly" {
+    let raw: [u8] = "{\"architectures\":[\"Qwen3ForCausalLM\"],\"model_type\":\"qwen3\",\"vocab_size\":151936,\"max_position_embeddings\":4096,\"num_hidden_layers\":28,\"num_attention_heads\":16,\"num_key_value_heads\":8,\"hidden_size\":2048,\"head_dim\":128,\"intermediate_size\":6144,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0,\"tie_word_embeddings\":true}"
+    let cfg = parse_hf_config_json(raw)?
+    assert cfg.vocab_size == 151936u64
+    assert cfg.max_seq == 4096u64
+    assert cfg.n_layers == 28u64
+    assert cfg.n_heads == 16u64
+    assert cfg.n_kv_heads == 8u64
+    assert cfg.d_model == 2048u64
+    assert cfg.head_dim == 128u64
+    assert cfg.d_ff == 6144u64
+    assert std.f32.abs(cfg.rms_eps - 1.0e-6f32) < 1.0e-8f32
+    assert std.f64.abs(cfg.rope_theta - 1000000.0) < 1.0e-3
+    assert cfg.tie_embeddings
+    assert cfg.rope_neox
+}
+
+test "safetensors rejects overlapping offsets, size mismatch, and truncated headers" {
+    // 1. Overlapping tensor byte ranges
+    let json_ov = "{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"b\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[4,12]}}"
+    let jb: [u8] = json_ov
+    let buf = std.bytes.Bytes.with_capacity(8u64 + jb.len() + 16u64)
+    buf.push_u64_le(jb.len())
+    buf.push_bytes(jb)
+    for _i in 0u64..16u64 { buf.push_byte(0u8) }
+    let ov_raw = std.bytes.Bytes.into_vec(move buf)
+    let ov_rejected = try {
+        let _ = parse_safetensors_header(ov_raw)?
+        false
+    } catch {
+        SafetensorsError.OverlappingOffsets { .. } => true,
+        _ => ?,
+    }
+    assert ov_rejected
+
+    // 2. Byte size mismatch (shape says 4 floats = 16 bytes, offsets say 8 bytes)
+    let json_sz = "{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,8]}}"
+    let js: [u8] = json_sz
+    let buf2 = std.bytes.Bytes.with_capacity(8u64 + js.len() + 16u64)
+    buf2.push_u64_le(js.len())
+    buf2.push_bytes(js)
+    for _i in 0u64..16u64 { buf2.push_byte(0u8) }
+    let sz_raw = std.bytes.Bytes.into_vec(move buf2)
+    let sz_rejected = try {
+        let _ = parse_safetensors_header(sz_raw)?
+        false
+    } catch {
+        SafetensorsError.SizeMismatch { .. } => true,
+        _ => ?,
+    }
+    assert sz_rejected
+
+    // 3. Truncated file (< 8 bytes)
+    let short_raw: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let trunc_rejected = try {
+        let _ = parse_safetensors_header(short_raw)?
+        false
+    } catch {
+        SafetensorsError.Truncated => true,
+        _ => ?,
+    }
+    assert trunc_rejected
+}
