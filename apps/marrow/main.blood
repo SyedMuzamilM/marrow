@@ -134,7 +134,7 @@ priv fn run_doctor(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks, marrow_g
     if as_json {
         let m_s = if has_metal { "true" } else { "false" }
         let a_s = if has_accel { "true" } else { "false" }
-        out_line("{\"version\":\"0.0.2\",\"blood\":\"0.0.30\",\"cpu_threads\":${threads},\"metal\":${m_s},\"metal_device\":\"${metal_dev}\",\"cuda_status\":${cuda_st},\"cuda_device\":\"${cuda_dev}\",\"accelerate\":${a_s},\"active_backend\":\"${st.name}\",\"rss_bytes\":${rss},\"peak_rss_bytes\":${peak},\"gguf_types\":[\"F32\",\"F16\",\"BF16\",\"Q8_0\",\"Q4_0\",\"Q4_K\",\"Q6_K\"],\"kv_cache_modes\":[\"fp32\",\"f16\",\"q8\"]}")
+        out_line("{\"version\":\"0.0.2\",\"blood\":\"0.0.30\",\"cpu_threads\":${threads},\"metal\":${m_s},\"metal_device\":\"${metal_dev}\",\"cuda_status\":${cuda_st},\"cuda_device\":\"${cuda_dev}\",\"accelerate\":${a_s},\"active_backend\":\"${st.name}\",\"rss_bytes\":${rss},\"peak_rss_bytes\":${peak},\"gguf_types\":[\"F32\",\"F16\",\"BF16\",\"Q8_0\",\"Q4_0\",\"Q3_K\",\"Q4_K\",\"Q5_K\",\"Q6_K\"],\"kv_cache_modes\":[\"fp32\",\"f16\",\"q8\"]}")
         return
     }
 
@@ -146,7 +146,7 @@ priv fn run_doctor(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks, marrow_g
     out_line("  NVIDIA CUDA     : ${if cuda_st == 1i32 { cuda_dev } else if cuda_st == -1i32 { "init failed (status=-1)" } else { "not available (dlopen ready)" }}")
     out_line("  Accelerate AMX  : ${if has_accel { "available" } else { "not available" }}")
     out_line("  SIMD Kernels    : f32x8/f32x4 FMA + u8x32.usdot (Q4_0) + i8x32.sdot (Q8_0)")
-    out_line("  GGUF Support    : v2/v3 zero-copy mmap, parallel decode (F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q6_K)")
+    out_line("  GGUF Support    : v2/v3 zero-copy mmap, parallel decode (F32, F16, BF16, Q8_0, Q4_0, Q3_K, Q4_K, Q5_K, Q6_K)")
     out_line("  KV-Cache Modes  : FP32 (1x), --kv-f16 (2x), --kv-q8 (4x symmetric INT8)")
     out_line("  Process RSS     : ${fmt_mib(rss)} (peak ${fmt_mib(peak)})")
 }
@@ -719,7 +719,9 @@ priv fn run_bench_llm(rest: [str]) needs { std.sys.Stdio, std.tasks.Tasks } fail
     let use_spec = has_flag(rest, "--spec")
     let spec_draft = parse_flag_u64(rest, "--spec-draft", 5u64)
 
-    let cfg = if size == "1.5b" {
+    let cfg = if size == "1.7b" || size == "qwen3" {
+        marrow_nn.LlmConfig.qwen3_1_7b()
+    } else if size == "1.5b" {
         marrow_nn.LlmConfig.qwen2_1_5b()
     } else if size == "1.1b" {
         marrow_nn.LlmConfig.tinyllama_1_1b()

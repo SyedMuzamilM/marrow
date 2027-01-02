@@ -34,7 +34,9 @@ pub const GGML_TYPE_F32: u32 = 0u32
 pub const GGML_TYPE_F16: u32 = 1u32
 pub const GGML_TYPE_Q4_0: u32 = 2u32
 pub const GGML_TYPE_Q8_0: u32 = 8u32
+pub const GGML_TYPE_Q3_K: u32 = 11u32
 pub const GGML_TYPE_Q4_K: u32 = 12u32
+pub const GGML_TYPE_Q5_K: u32 = 13u32
 pub const GGML_TYPE_Q6_K: u32 = 14u32
 pub const GGML_TYPE_BF16: u32 = 30u32
 
@@ -625,6 +627,50 @@ priv fn load_weight_matrix(
         }
     }
 
+    // GGML Q5_K (256-element superblocks, 176 bytes/block) -> transcoded losslessly to Marrow Q8_0
+    if info.ggml_type == GGML_TYPE_Q5_K {
+        if (n % 256u64) != 0u64 {
+            fail GgufError.ShapeMismatch { name: name.clone(), expected_rows: expected_rows, expected_cols: expected_cols }
+        }
+        let n_super = n / 256u64
+        let byte_len = n_super * 176u64
+        if base + byte_len > data.len() { fail GgufError.Truncated }
+        let scales: Vec<f32> = Vec.with_capacity<f32>(n / 32u64)
+        let quants: Vec<i8> = Vec.with_capacity<i8>(n)
+        let tmp = Vec.filled<f32>(256u64, 0.0f32)
+        for sb in 0u64..n_super {
+            decode_q5k_superblock_f32(data, base + sb * 176u64, mut tmp)
+            append_256_as_q8(tmp, mut scales, mut quants)
+        }
+        return marrow_nn.WeightMatrix.Q8 {
+            rows: rows,
+            cols: cols,
+            tensor: marrow_quant.Q8Tensor { shape: shape, scales: move scales, quants: move quants },
+        }
+    }
+
+    // GGML Q3_K (256-element superblocks, 110 bytes/block) -> transcoded losslessly to Marrow Q8_0
+    if info.ggml_type == GGML_TYPE_Q3_K {
+        if (n % 256u64) != 0u64 {
+            fail GgufError.ShapeMismatch { name: name.clone(), expected_rows: expected_rows, expected_cols: expected_cols }
+        }
+        let n_super = n / 256u64
+        let byte_len = n_super * 110u64
+        if base + byte_len > data.len() { fail GgufError.Truncated }
+        let scales: Vec<f32> = Vec.with_capacity<f32>(n / 32u64)
+        let quants: Vec<i8> = Vec.with_capacity<i8>(n)
+        let tmp = Vec.filled<f32>(256u64, 0.0f32)
+        for sb in 0u64..n_super {
+            decode_q3k_superblock_f32(data, base + sb * 110u64, mut tmp)
+            append_256_as_q8(tmp, mut scales, mut quants)
+        }
+        return marrow_nn.WeightMatrix.Q8 {
+            rows: rows,
+            cols: cols,
+            tensor: marrow_quant.Q8Tensor { shape: shape, scales: move scales, quants: move quants },
+        }
+    }
+
     fail GgufError.UnsupportedTensorType { name: name.clone(), ggml_type: info.ggml_type }
 }
 
@@ -711,7 +757,7 @@ pub fn decode_gguf_llm(data: [u8]) -> (marrow_nn.LlmModel, marrow_nn.BpeTokenize
     let head_dim = get_u64_or(header.meta, str_cat2(arch, ".attention.key_length"), d_model / n_heads)
     let rms_eps = get_f64_or(header.meta, str_cat2(arch, ".attention.layer_norm_rms_epsilon"), 1.0e-5).to_f32()
     let rope_theta = get_f64_or(header.meta, str_cat2(arch, ".rope.freq_base"), 10000.0)
-    let default_neox = arch == "qwen2" || arch == "gemma" || arch == "gemma2" || arch == "phi3" || arch == "gptneox"
+    let default_neox = arch == "qwen2" || arch == "qwen3" || arch == "gemma" || arch == "gemma2" || arch == "phi3" || arch == "gptneox"
     let rope_neox = get_bool_or(header.meta, str_cat2(arch, ".rope.neox"), default_neox)
 
     // Determine vocab_size from token_embd.weight dims[1] (authoritative), falling back to metadata/tokens.
@@ -780,6 +826,20 @@ pub fn decode_gguf_llm(data: [u8]) -> (marrow_nn.LlmModel, marrow_nn.BpeTokenize
             []
         }
 
+        let qn_key = blk_name(l, "attn_q_norm.weight")
+        let kn_key = blk_name(l, "attn_k_norm.weight")
+        let has_qk_norm = header.tensors.contains_str(qn_key) && header.tensors.contains_str(kn_key)
+        let q_norm = if has_qk_norm {
+            load_vec_f32(data, header, qn_key, head_dim)?
+        } else {
+            []
+        }
+        let k_norm = if has_qk_norm {
+            load_vec_f32(data, header, kn_key, head_dim)?
+        } else {
+            []
+        }
+
         let norm2 = load_vec_f32(data, header, blk_name(l, "ffn_norm.weight"), d_model)?
         let w_gate = load_weight_matrix(data, header, blk_name(l, "ffn_gate.weight"), d_ff, d_model)?
         let w_up = load_weight_matrix(data, header, blk_name(l, "ffn_up.weight"), d_ff, d_model)?
@@ -795,6 +855,9 @@ pub fn decode_gguf_llm(data: [u8]) -> (marrow_nn.LlmModel, marrow_nn.BpeTokenize
             bq: move bq,
             bk: move bk,
             bv: move bv,
+            has_qk_norm: has_qk_norm,
+            q_norm_gamma: move q_norm,
+            k_norm_gamma: move k_norm,
             norm2_gamma: move norm2,
             w_gate: move w_gate,
             w_up: move w_up,
@@ -906,6 +969,76 @@ priv fn decode_q4k_superblock_f32(data: [u8], off: u64, mut tmp: [f32]) {
             let qb = data[q_o + l]
             tmp[y_o + l] = d1 * (qb & 0x0Fu8).to_u64().to_f64().to_f32() - min1
             tmp[y_o + 32u64 + l] = d2 * ((qb >> 4u8) & 0x0Fu8).to_u64().to_f64().to_f32() - min2
+        }
+    }
+}
+
+/// Decode one GGML Q5_K superblock (176 bytes -> 256 f32 weights).
+pub fn decode_q5k_superblock_f32(data: [u8], off: u64, mut tmp: [f32]) {
+    let d = marrow_quant.f16_bits_to_f32(read_u16_at(data, off))
+    let dmin = marrow_quant.f16_bits_to_f32(read_u16_at(data, off + 2u64))
+    let sc_base = off + 4u64
+    let qh_base = off + 16u64
+    let qs_base = off + 48u64
+    for chunk in 0u64..4u64 {
+        let j0 = chunk * 2u64
+        let j1 = j0 + 1u64
+        let (sc0, m0) = unpack_k4_scale_min(data, sc_base, j0)
+        let (sc1, m1) = unpack_k4_scale_min(data, sc_base, j1)
+        let d1 = d * sc0.to_f64().to_f32()
+        let min1 = dmin * m0.to_f64().to_f32()
+        let d2 = d * sc1.to_f64().to_f32()
+        let min2 = dmin * m1.to_f64().to_f32()
+        let q_o = qs_base + chunk * 32u64
+        let y_o = chunk * 64u64
+        let u1: u8 = 1u8 << (chunk * 2u64).to_u8()
+        let u2: u8 = 1u8 << (chunk * 2u64 + 1u64).to_u8()
+        for l in 0u64..32u64 {
+            let qb = data[q_o + l]
+            let qhb = data[qh_base + l]
+            let lo = (qb & 0x0Fu8).to_u64() + if (qhb & u1) != 0u8 { 16u64 } else { 0u64 }
+            let hi = ((qb >> 4u8) & 0x0Fu8).to_u64() + if (qhb & u2) != 0u8 { 16u64 } else { 0u64 }
+            tmp[y_o + l] = d1 * lo.to_f64().to_f32() - min1
+            tmp[y_o + 32u64 + l] = d2 * hi.to_f64().to_f32() - min2
+        }
+    }
+}
+
+/// Decode one GGML Q3_K superblock (110 bytes -> 256 f32 weights).
+pub fn decode_q3k_superblock_f32(data: [u8], off: u64, mut tmp: [f32]) {
+    let hm_base = off
+    let qs_base = off + 32u64
+    let sc_base = off + 96u64
+    let d = marrow_quant.f16_bits_to_f32(read_u16_at(data, off + 108u64))
+
+    // Unpack 16 6-bit scales (signed offset -32) from 12 bytes
+    let sc_arr: [i32; 16] = [0i32; 16]
+    for i in 0u64..4u64 {
+        let b0 = data[sc_base + i]
+        let b4 = data[sc_base + 4u64 + i]
+        let b8 = data[sc_base + 8u64 + i]
+        sc_arr[i] = ((b0 & 0x0Fu8).to_i32() | (((b8 & 0x03u8).to_i32()) << 4i32)) - 32i32
+        sc_arr[4u64 + i] = ((b4 & 0x0Fu8).to_i32() | ((((b8 >> 2u8) & 0x03u8).to_i32()) << 4i32)) - 32i32
+        sc_arr[8u64 + i] = (((b0 >> 4u8) & 0x0Fu8).to_i32() | ((((b8 >> 4u8) & 0x03u8).to_i32()) << 4i32)) - 32i32
+        sc_arr[12u64 + i] = (((b4 >> 4u8) & 0x0Fu8).to_i32() | ((((b8 >> 6u8) & 0x03u8).to_i32()) << 4i32)) - 32i32
+    }
+
+    for half in 0u64..2u64 {
+        let q_o = qs_base + half * 32u64
+        for si in 0u64..4u64 {
+            let shift = (si * 2u64).to_u8()
+            let m_bit: u8 = 1u8 << (half * 4u64 + si).to_u8()
+            for sub in 0u64..2u64 {
+                let sc_idx = half * 8u64 + si * 2u64 + sub
+                let dl = d * sc_arr[sc_idx].to_f64().to_f32()
+                let y_o = half * 128u64 + si * 32u64 + sub * 16u64
+                for l in 0u64..16u64 {
+                    let idx = sub * 16u64 + l
+                    let q2 = ((data[q_o + idx] >> shift) & 0x03u8).to_i32()
+                    let hsub = if (data[hm_base + idx] & m_bit) != 0u8 { 0i32 } else { 4i32 }
+                    tmp[y_o + l] = dl * (q2 - hsub).to_f64().to_f32()
+                }
+            }
         }
     }
 }
@@ -1160,6 +1293,76 @@ priv fn par_load_weight_matrix(
         }
     }
 
+    if info.ggml_type == GGML_TYPE_Q5_K {
+        if (n % 256u64) != 0u64 {
+            fail GgufError.ShapeMismatch { name: name.clone(), expected_rows: expected_rows, expected_cols: expected_cols }
+        }
+        let n_super = n / 256u64
+        let byte_len = n_super * 176u64
+        if base + byte_len > data.len() { fail GgufError.Truncated }
+        let scales = Vec.filled<f32>(n_super * 8u64, 0.0f32)
+        let quants = Vec.filled<i8>(n, 0i8)
+        let sb_chunk = (n_super + w - 1u64) / w
+        std.tasks.par_for_chunks_mut(mut scales, sb_chunk * 8u64, |cidx: u64, mut sc_c: [f32]| -> () {
+            let sb0 = cidx * sb_chunk
+            let n_sb = sc_c.len() / 8u64
+            let tmp = Vec.filled<f32>(256u64, 0.0f32)
+            for i in 0u64..n_sb {
+                decode_q5k_superblock_f32(data, base + (sb0 + i) * 176u64, mut tmp)
+                write_256_scales(tmp, mut sc_c, i * 8u64)
+            }
+        })
+        std.tasks.par_for_chunks_mut(mut quants, sb_chunk * 256u64, |cidx: u64, mut q_c: [i8]| -> () {
+            let sb0 = cidx * sb_chunk
+            let n_sb = q_c.len() / 256u64
+            let tmp = Vec.filled<f32>(256u64, 0.0f32)
+            for i in 0u64..n_sb {
+                decode_q5k_superblock_f32(data, base + (sb0 + i) * 176u64, mut tmp)
+                write_256_quants(tmp, scales, (sb0 + i) * 8u64, mut q_c, i * 256u64)
+            }
+        })
+        return marrow_nn.WeightMatrix.Q8 {
+            rows: rows,
+            cols: cols,
+            tensor: marrow_quant.Q8Tensor { shape: shape, scales: move scales, quants: move quants },
+        }
+    }
+
+    if info.ggml_type == GGML_TYPE_Q3_K {
+        if (n % 256u64) != 0u64 {
+            fail GgufError.ShapeMismatch { name: name.clone(), expected_rows: expected_rows, expected_cols: expected_cols }
+        }
+        let n_super = n / 256u64
+        let byte_len = n_super * 110u64
+        if base + byte_len > data.len() { fail GgufError.Truncated }
+        let scales = Vec.filled<f32>(n_super * 8u64, 0.0f32)
+        let quants = Vec.filled<i8>(n, 0i8)
+        let sb_chunk = (n_super + w - 1u64) / w
+        std.tasks.par_for_chunks_mut(mut scales, sb_chunk * 8u64, |cidx: u64, mut sc_c: [f32]| -> () {
+            let sb0 = cidx * sb_chunk
+            let n_sb = sc_c.len() / 8u64
+            let tmp = Vec.filled<f32>(256u64, 0.0f32)
+            for i in 0u64..n_sb {
+                decode_q3k_superblock_f32(data, base + (sb0 + i) * 110u64, mut tmp)
+                write_256_scales(tmp, mut sc_c, i * 8u64)
+            }
+        })
+        std.tasks.par_for_chunks_mut(mut quants, sb_chunk * 256u64, |cidx: u64, mut q_c: [i8]| -> () {
+            let sb0 = cidx * sb_chunk
+            let n_sb = q_c.len() / 256u64
+            let tmp = Vec.filled<f32>(256u64, 0.0f32)
+            for i in 0u64..n_sb {
+                decode_q3k_superblock_f32(data, base + (sb0 + i) * 110u64, mut tmp)
+                write_256_quants(tmp, scales, (sb0 + i) * 8u64, mut q_c, i * 256u64)
+            }
+        })
+        return marrow_nn.WeightMatrix.Q8 {
+            rows: rows,
+            cols: cols,
+            tensor: marrow_quant.Q8Tensor { shape: shape, scales: move scales, quants: move quants },
+        }
+    }
+
     load_weight_matrix(data, header, name, expected_rows, expected_cols)?
 }
 
@@ -1177,7 +1380,7 @@ pub fn par_decode_gguf_llm(data: [u8]) -> (marrow_nn.LlmModel, marrow_nn.BpeToke
     let head_dim = get_u64_or(header.meta, str_cat2(arch, ".attention.key_length"), d_model / n_heads)
     let rms_eps = get_f64_or(header.meta, str_cat2(arch, ".attention.layer_norm_rms_epsilon"), 1.0e-5).to_f32()
     let rope_theta = get_f64_or(header.meta, str_cat2(arch, ".rope.freq_base"), 10000.0)
-    let default_neox = arch == "qwen2" || arch == "gemma" || arch == "gemma2" || arch == "phi3" || arch == "gptneox"
+    let default_neox = arch == "qwen2" || arch == "qwen3" || arch == "gemma" || arch == "gemma2" || arch == "phi3" || arch == "gptneox"
     let rope_neox = get_bool_or(header.meta, str_cat2(arch, ".rope.neox"), default_neox)
 
     let emb_idx = header.tensors.index_of_str("token_embd.weight") catch {
@@ -1245,6 +1448,20 @@ pub fn par_decode_gguf_llm(data: [u8]) -> (marrow_nn.LlmModel, marrow_nn.BpeToke
             []
         }
 
+        let qn_key = blk_name(l, "attn_q_norm.weight")
+        let kn_key = blk_name(l, "attn_k_norm.weight")
+        let has_qk_norm = header.tensors.contains_str(qn_key) && header.tensors.contains_str(kn_key)
+        let q_norm = if has_qk_norm {
+            load_vec_f32(data, header, qn_key, head_dim)?
+        } else {
+            []
+        }
+        let k_norm = if has_qk_norm {
+            load_vec_f32(data, header, kn_key, head_dim)?
+        } else {
+            []
+        }
+
         let norm2 = load_vec_f32(data, header, blk_name(l, "ffn_norm.weight"), d_model)?
         let w_gate = par_load_weight_matrix(data, header, blk_name(l, "ffn_gate.weight"), d_ff, d_model)?
         let w_up = par_load_weight_matrix(data, header, blk_name(l, "ffn_up.weight"), d_ff, d_model)?
@@ -1260,6 +1477,9 @@ pub fn par_decode_gguf_llm(data: [u8]) -> (marrow_nn.LlmModel, marrow_nn.BpeToke
             bq: move bq,
             bk: move bk,
             bv: move bv,
+            has_qk_norm: has_qk_norm,
+            q_norm_gamma: move q_norm,
+            k_norm_gamma: move k_norm,
             norm2_gamma: move norm2,
             w_gate: move w_gate,
             w_up: move w_up,
@@ -1437,6 +1657,9 @@ pub fn encode_gguf_llm(m: marrow_nn.LlmModel, tok: marrow_nn.BpeTokenizer) -> Ve
         if m.blocks[l].has_qkv_bias {
             tensor_count += 3u64
         }
+        if m.blocks[l].has_qk_norm {
+            tensor_count += 2u64
+        }
     }
 
     // Count metadata KVs
@@ -1556,6 +1779,12 @@ pub fn encode_gguf_llm(m: marrow_nn.LlmModel, tok: marrow_nn.BpeTokenizer) -> Ve
             push_f32_tensor_data(mut tdata, blk.bk)
             push_tensor_info_1d(mut out_hdr, blk_name(l, "attn_v.bias"), kv_dim, GGML_TYPE_F32, tdata.len())
             push_f32_tensor_data(mut tdata, blk.bv)
+        }
+        if blk.has_qk_norm {
+            push_tensor_info_1d(mut out_hdr, blk_name(l, "attn_q_norm.weight"), cfg.head_dim, GGML_TYPE_F32, tdata.len())
+            push_f32_tensor_data(mut tdata, blk.q_norm_gamma)
+            push_tensor_info_1d(mut out_hdr, blk_name(l, "attn_k_norm.weight"), cfg.head_dim, GGML_TYPE_F32, tdata.len())
+            push_f32_tensor_data(mut tdata, blk.k_norm_gamma)
         }
 
         push_tensor_info_1d(mut out_hdr, blk_name(l, "ffn_norm.weight"), cfg.d_model, GGML_TYPE_F32, tdata.len())
