@@ -76,7 +76,7 @@ test "f16 conversion uses exact ieee-754 round-to-nearest-even including subnorm
     }
 }
 
-test "q8 and q4 zero-alloc scratch matmul match allocating wrappers" {
+test "q8 and q4 zero-alloc scratch matmul match reference and allocate zero bytes" {
     let rng = std.rand.seeded(44u64)
     let m: u64 = 9u64
     let n: u64 = 17u64
@@ -85,6 +85,7 @@ test "q8 and q4 zero-alloc scratch matmul match allocating wrappers" {
     let w = marrow_core.Tensor.randn(marrow_core.Shape.d2(n, k), 0.0f32, 0.5f32, mut rng)
     let w_q8 = Q8Tensor.quantize(w.shape, w.data)?
     let w_q4 = Q4Tensor.quantize(w.shape, w.data)?
+    let w_q4_deq = w_q4.dequantize()
 
     let s8 = Q8ActScratch.new(m, k)
     let o8a = Vec.filled<f32>(m * n, 0.0f32)
@@ -96,7 +97,36 @@ test "q8 and q4 zero-alloc scratch matmul match allocating wrappers" {
     let s4 = Q4ActScratch.new(m, k)
     let o4a = Vec.filled<f32>(m * n, 0.0f32)
     let o4b = Vec.filled<f32>(m * n, 0.0f32)
+    let o4_ref = Vec.filled<f32>(m * n, 0.0f32)
+    let fp32_ref = Vec.filled<f32>(m * n, 0.0f32)
+    provide { marrow_core.Pure } {
+        marrow_core.Compute.matmul(m, n, k, x.data, w_q4_deq.data, mut o4_ref, false, true, 0.0f32)?
+        marrow_core.Compute.matmul(m, n, k, x.data, w.data, mut fp32_ref, false, true, 0.0f32)?
+    }
     q4_matmul_t(m, n, k, x.data, w_q4, mut o4a)?
     q4_matmul_t_into(m, n, k, x.data, w_q4, mut s4, mut o4b)?
-    for i in 0u64..(m * n) { assert o4a[i] == o4b[i] }
+    for i in 0u64..(m * n) {
+        assert std.f32.abs(o4a[i] - o4_ref[i]) < 1.0e-4f32
+    }
+    assert measure_quant_error(fp32_ref, o4b, w_q4.bytes()).sqnr_db > 15.0f32
+    assert measure_quant_error(o4a, o4b, w_q4.bytes()).sqnr_db > 30.0f32
+
+    let before = std.perf.heap_allocs()
+    q8_matmul_t_into(m, n, k, x.data, w_q8, mut s8, mut o8b)?
+    q4_matmul_t_into(m, n, k, x.data, w_q4, mut s4, mut o4b)?
+    q4_matmul_t(m, n, k, x.data, w_q4, mut o4a)?
+    let after = std.perf.heap_allocs()
+    assert after == before
+}
+
+test "q4_matmul_t preserves fp32 activations on high dynamic range inputs" {
+    let x = Vec.filled<f32>(32u64, 0.0f32)
+    x[0u64] = 1.0f32
+    x[1u64] = 0.001f32
+    let w = Vec.filled<f32>(32u64, 0.0f32)
+    w[1u64] = 1.0f32
+    let w_q4 = Q4Tensor.quantize(marrow_core.Shape.d2(1u64, 32u64), w)?
+    let out = Vec.filled<f32>(1u64, 0.0f32)
+    q4_matmul_t(1u64, 1u64, 32u64, x, w_q4, mut out)?
+    assert std.f32.abs(out[0u64] - 0.001f32) < 1.0e-5f32
 }

@@ -49,4 +49,43 @@ test "mrw checkpoint roundtrip preserves weights and detects bit-flips" {
         _ => true,
     }
     assert !extra_ok
+
+    // Truncated header missing vlen with recomputed checksum -> must return IoError.Truncated
+    let trunc_b = std.bytes.Bytes.with_capacity(64u64)
+    trunc_b.push_bytes(MRW_MAGIC)
+    trunc_b.push_u64_le(1u64)
+    trunc_b.push_u64_le(1u64)
+    trunc_b.push_u64_le(0u64)
+    trunc_b.push_u64_le(1u64)
+    trunc_b.push_u64_le(1u64)
+    trunc_b.push_u64_le(1u64)
+    trunc_b.push_u64_le(fnv1a_64(trunc_b.view_of()))
+    let trunc_data = std.bytes.Bytes.into_vec(move trunc_b)
+    let trunc_ok = try {
+        let _ = decode_gpt_checkpoint(trunc_data)?
+        true
+    } catch {
+        IoError.Truncated => false,
+        _ => true,
+    }
+    assert !trunc_ok
+
+    // Truncated config (partial GptConfig) with recomputed checksum -> must return IoError.Truncated
+    let part_b = std.bytes.Bytes.with_capacity(56u64)
+    part_b.push_bytes(MRW_MAGIC)
+    part_b.push_u64_le(1u64)
+    part_b.push_u64_le(1u64)
+    part_b.push_u64_le(0u64)
+    part_b.push_u64_le(1u64)
+    part_b.push_u64_le(1u64)
+    part_b.push_u64_le(fnv1a_64(part_b.view_of()))
+    let part_data = std.bytes.Bytes.into_vec(move part_b)
+    let part_ok = try {
+        let _ = decode_gpt_checkpoint(part_data)?
+        true
+    } catch {
+        IoError.Truncated => false,
+        _ => true,
+    }
+    assert !part_ok
 }

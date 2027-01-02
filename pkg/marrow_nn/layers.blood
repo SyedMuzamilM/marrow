@@ -157,6 +157,26 @@ pub fn LoraScratch.new(max_m: u64, in_features: u64, out_features: u64, rank: u6
     }
 }
 
+/// Direction-specific scratch allocating only forward buffers (`delta` and `q8_scratch`).
+pub fn LoraScratch.for_forward(max_m: u64, in_features: u64, out_features: u64) -> LoraScratch {
+    LoraScratch {
+        delta: Vec.filled<f32>(max_m * out_features, 0.0f32),
+        sdout: [],
+        dhidden: [],
+        q8_scratch: marrow_quant.Q8ActScratch.new(max_m, in_features),
+    }
+}
+
+/// Direction-specific scratch allocating only backward buffers (`sdout` and `dhidden`).
+pub fn LoraScratch.for_backward(max_m: u64, out_features: u64, rank: u64) -> LoraScratch {
+    LoraScratch {
+        delta: [],
+        sdout: Vec.filled<f32>(max_m * out_features, 0.0f32),
+        dhidden: Vec.filled<f32>(max_m * rank, 0.0f32),
+        q8_scratch: marrow_quant.Q8ActScratch.new(0u64, 0u64),
+    }
+}
+
 /// Zero-alloc forward pass: `out = x @ W_q8^T + bias + scale * (x @ A^T) @ B^T`.
 pub fn LoraLinear.forward_into(
     l: LoraLinear,
@@ -166,6 +186,24 @@ pub fn LoraLinear.forward_into(
     mut scratch: LoraScratch,
     mut out: [f32],
 ) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    let x_need = m * l.in_features
+    let h_need = m * l.rank
+    let o_need = m * l.out_features
+    if x.len() < x_need {
+        fail marrow_core.Error.BufferTooSmall { expected: x_need, actual: x.len() }
+    }
+    if hidden.len() < h_need {
+        fail marrow_core.Error.BufferTooSmall { expected: h_need, actual: hidden.len() }
+    }
+    if out.len() < o_need {
+        fail marrow_core.Error.BufferTooSmall { expected: o_need, actual: out.len() }
+    }
+    if scratch.delta.len() < o_need {
+        fail marrow_core.Error.BufferTooSmall { expected: o_need, actual: scratch.delta.len() }
+    }
+    if scratch.q8_scratch.max_m < m || scratch.q8_scratch.k < l.in_features {
+        fail marrow_core.Error.BufferTooSmall { expected: x_need, actual: scratch.q8_scratch.quants.len() }
+    }
     marrow_quant.q8_matmul_t_into(m, l.out_features, l.in_features, x, l.base_q8, mut scratch.q8_scratch, mut out)?
     if l.has_bias {
         for r in 0u64..m {
@@ -177,8 +215,7 @@ pub fn LoraLinear.forward_into(
     }
     marrow_core.Compute.matmul(m, l.rank, l.in_features, x, l.lora_a.data, mut hidden, false, true, 0.0f32)?
     marrow_core.Compute.matmul(m, l.out_features, l.rank, hidden, l.lora_b.data, mut scratch.delta, false, true, 0.0f32)?
-    let total = m * l.out_features
-    for i in 0u64..total {
+    for i in 0u64..o_need {
         out[i] = out[i] + l.scale * scratch.delta[i]
     }
 }
@@ -192,7 +229,7 @@ pub fn LoraLinear.forward(
     mut hidden: [f32],
     mut out: [f32],
 ) needs { marrow_core.Compute } fails { marrow_core.Error } {
-    let scratch = LoraScratch.new(m, l.in_features, l.out_features, l.rank)
+    let scratch = LoraScratch.for_forward(m, l.in_features, l.out_features)
     l.forward_into(x, m, mut hidden, mut scratch, mut out)?
 }
 
@@ -205,8 +242,25 @@ pub fn LoraLinear.backward_into(
     m: u64,
     mut scratch: LoraScratch,
 ) needs { marrow_core.Compute } fails { marrow_core.Error } {
-    let total = m * l.out_features
-    for i in 0u64..total {
+    let x_need = m * l.in_features
+    let h_need = m * l.rank
+    let o_need = m * l.out_features
+    if x.len() < x_need {
+        fail marrow_core.Error.BufferTooSmall { expected: x_need, actual: x.len() }
+    }
+    if hidden.len() < h_need {
+        fail marrow_core.Error.BufferTooSmall { expected: h_need, actual: hidden.len() }
+    }
+    if dout.len() < o_need {
+        fail marrow_core.Error.BufferTooSmall { expected: o_need, actual: dout.len() }
+    }
+    if scratch.sdout.len() < o_need {
+        fail marrow_core.Error.BufferTooSmall { expected: o_need, actual: scratch.sdout.len() }
+    }
+    if scratch.dhidden.len() < h_need {
+        fail marrow_core.Error.BufferTooSmall { expected: h_need, actual: scratch.dhidden.len() }
+    }
+    for i in 0u64..o_need {
         scratch.sdout[i] = dout[i] * l.scale
     }
     marrow_core.Compute.matmul(l.out_features, l.rank, m, scratch.sdout, hidden, mut l.lora_b.grad, true, false, 1.0f32)?
@@ -222,7 +276,7 @@ pub fn LoraLinear.backward(
     dout: [f32],
     m: u64,
 ) needs { marrow_core.Compute } fails { marrow_core.Error } {
-    let scratch = LoraScratch.new(m, l.in_features, l.out_features, l.rank)
+    let scratch = LoraScratch.for_backward(m, l.out_features, l.rank)
     l.backward_into(x, hidden, dout, m, mut scratch)?
 }
 

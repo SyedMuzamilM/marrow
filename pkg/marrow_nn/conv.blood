@@ -162,6 +162,29 @@ pub fn Conv2dScratch.new(c: Conv2d, batch: u64, h: u64, w: u64) -> Conv2dScratch
     }
 }
 
+/// Direction-specific scratch allocating only the forward buffer (`y_flat`).
+pub fn Conv2dScratch.for_forward(c: Conv2d, batch: u64, h: u64, w: u64) -> Conv2dScratch {
+    let (oh, ow) = c.out_hw(h, w)
+    let spatial = batch * oh * ow
+    Conv2dScratch {
+        y_flat: Vec.filled<f32>(spatial * c.out_ch, 0.0f32),
+        dy_flat: [],
+        dcols: [],
+    }
+}
+
+/// Direction-specific scratch allocating only `dy_flat` (and `dcols` when `compute_dx` is true).
+pub fn Conv2dScratch.for_backward(c: Conv2d, batch: u64, h: u64, w: u64, compute_dx: bool) -> Conv2dScratch {
+    let (oh, ow) = c.out_hw(h, w)
+    let spatial = batch * oh * ow
+    let col_dim = c.in_ch * c.kh * c.kw
+    Conv2dScratch {
+        y_flat: [],
+        dy_flat: Vec.filled<f32>(spatial * c.out_ch, 0.0f32),
+        dcols: if compute_dx { Vec.filled<f32>(spatial * col_dim, 0.0f32) } else { [] },
+    }
+}
+
 /// Zero-alloc forward pass using caller-owned `Conv2dScratch`.
 pub fn Conv2d.forward_into(
     c: Conv2d,
@@ -176,6 +199,21 @@ pub fn Conv2d.forward_into(
     let (oh, ow) = c.out_hw(h, w)
     let spatial = batch * oh * ow
     let col_dim = c.in_ch * c.kh * c.kw
+    let x_need = batch * c.in_ch * h * w
+    let y_need = spatial * c.out_ch
+    let col_need = spatial * col_dim
+    if x.len() < x_need {
+        fail marrow_core.Error.BufferTooSmall { expected: x_need, actual: x.len() }
+    }
+    if cols.len() < col_need {
+        fail marrow_core.Error.BufferTooSmall { expected: col_need, actual: cols.len() }
+    }
+    if scratch.y_flat.len() < y_need {
+        fail marrow_core.Error.BufferTooSmall { expected: y_need, actual: scratch.y_flat.len() }
+    }
+    if out.len() < y_need {
+        fail marrow_core.Error.BufferTooSmall { expected: y_need, actual: out.len() }
+    }
 
     im2col_nchw(x, batch, c.in_ch, h, w, c.kh, c.kw, c.stride, c.pad, mut cols)
     marrow_core.Compute.matmul(spatial, c.out_ch, col_dim, cols, c.w.data, mut scratch.y_flat, false, true, 0.0f32)?
@@ -201,7 +239,7 @@ pub fn Conv2d.forward(
     mut cols: [f32],
     mut out: [f32],
 ) needs { marrow_core.Compute } fails { marrow_core.Error } {
-    let scratch = Conv2dScratch.new(c, batch, h, w)
+    let scratch = Conv2dScratch.for_forward(c, batch, h, w)
     c.forward_into(x, batch, h, w, mut cols, mut scratch, mut out)?
 }
 
@@ -221,6 +259,26 @@ pub fn Conv2d.backward_into(
     let hw = oh * ow
     let spatial = batch * hw
     let col_dim = c.in_ch * c.kh * c.kw
+    let y_need = spatial * c.out_ch
+    let col_need = spatial * col_dim
+    if cols.len() < col_need {
+        fail marrow_core.Error.BufferTooSmall { expected: col_need, actual: cols.len() }
+    }
+    if dout.len() < y_need {
+        fail marrow_core.Error.BufferTooSmall { expected: y_need, actual: dout.len() }
+    }
+    if scratch.dy_flat.len() < y_need {
+        fail marrow_core.Error.BufferTooSmall { expected: y_need, actual: scratch.dy_flat.len() }
+    }
+    if compute_dx {
+        let dx_need = batch * c.in_ch * h * w
+        if scratch.dcols.len() < col_need {
+            fail marrow_core.Error.BufferTooSmall { expected: col_need, actual: scratch.dcols.len() }
+        }
+        if dx.len() < dx_need {
+            fail marrow_core.Error.BufferTooSmall { expected: dx_need, actual: dx.len() }
+        }
+    }
 
     for b in 0u64..batch {
         for pos in 0u64..hw {
@@ -252,7 +310,7 @@ pub fn Conv2d.backward(
     mut dx: [f32],
     compute_dx: bool,
 ) needs { marrow_core.Compute } fails { marrow_core.Error } {
-    let scratch = Conv2dScratch.new(c, batch, h, w)
+    let scratch = Conv2dScratch.for_backward(c, batch, h, w, compute_dx)
     c.backward_into(cols, dout, batch, h, w, mut scratch, mut dx, compute_dx)?
 }
 

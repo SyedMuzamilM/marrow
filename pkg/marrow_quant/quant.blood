@@ -486,8 +486,10 @@ priv fn quantize_q4_activations(m: u64, k: u64, x: [f32], mut scratch: Q4ActScra
     }
 }
 
-/// Zero-alloc, 4-row M-blocked SIMD Q4_0 MatMul: `out[m, n] = x[m, k] @ w_q4[n, k]^T`.
-/// Unpacks 16 packed bytes into two `u8x16` nibble vectors and feeds `u8x16.usdot` directly.
+/// Zero-alloc, 4-row M-blocked SIMD Q4_0 MatMul with opt-in dynamic Q8_0 activation quantization:
+/// `out[m, n] = x[m, k] @ w_q4[n, k]^T`.
+/// Passing `Q4ActScratch` explicitly opts into per-block Q8_0 activation quantization and
+/// `u8x16.usdot` integer SIMD throughput. For exact FP32 activations, use `q4_matmul_t`.
 @overflow(wrap)
 pub fn q4_matmul_t_into(
     m: u64,
@@ -600,7 +602,32 @@ pub fn q4_matmul_t_into(
     }
 }
 
-/// Direct Q4_0 MatMul: `out[m, n] = x[m, k] @ w_q4[n, k]^T` (allocating scratch wrapper).
+priv const Q4_NIBBLE_LUT: [f32; 16] = [
+    -8.0f32, -7.0f32, -6.0f32, -5.0f32,
+    -4.0f32, -3.0f32, -2.0f32, -1.0f32,
+    0.0f32, 1.0f32, 2.0f32, 3.0f32,
+    4.0f32, 5.0f32, 6.0f32, 7.0f32,
+]
+
+@inline
+priv fn unpack_q4_8(packed: [u8], off: u64) -> simd<f32, 8> {
+    let b0 = packed[off].to_u64()
+    let b1 = packed[off + 1u64].to_u64()
+    let b2 = packed[off + 2u64].to_u64()
+    let b3 = packed[off + 3u64].to_u64()
+    std.simd.f32x8.from_array([
+        Q4_NIBBLE_LUT[b0 & 0x0Fu64], Q4_NIBBLE_LUT[(b0 >> 4u64) & 0x0Fu64],
+        Q4_NIBBLE_LUT[b1 & 0x0Fu64], Q4_NIBBLE_LUT[(b1 >> 4u64) & 0x0Fu64],
+        Q4_NIBBLE_LUT[b2 & 0x0Fu64], Q4_NIBBLE_LUT[(b2 >> 4u64) & 0x0Fu64],
+        Q4_NIBBLE_LUT[b3 & 0x0Fu64], Q4_NIBBLE_LUT[(b3 >> 4u64) & 0x0Fu64],
+    ])
+}
+
+/// Direct Q4_0 MatMul: `out[m, n] = x[m, k] @ w_q4[n, k]^T`.
+/// Preserves exact FP32 activations (zero activation quantization, zero heap allocation)
+/// using 4-row M-blocking and `f32x8.fma`. For opt-in Q8_0-activation `u8x16.usdot`
+/// throughput, use `q4_matmul_t_into`.
+@overflow(wrap)
 pub fn q4_matmul_t(
     m: u64,
     n: u64,
@@ -609,8 +636,96 @@ pub fn q4_matmul_t(
     w_q4: Q4Tensor,
     mut out: [f32],
 ) fails { marrow_core.Error } {
-    let scratch = Q4ActScratch.new(m, k)
-    q4_matmul_t_into(m, n, k, x, w_q4, mut scratch, mut out)?
+    if k % BLOCK_SIZE != 0u64 {
+        fail marrow_core.Error.InvalidQuantBlock { detail: "q4_matmul_t requires k % 32 == 0" }
+    }
+    if x.len() < m * k || out.len() < m * n {
+        fail marrow_core.Error.BufferTooSmall { expected: m * n, actual: out.len() }
+    }
+    let blocks_per_row = k / BLOCK_SIZE
+    let half_k = blocks_per_row * 16u64
+    if w_q4.scales.len() < n * blocks_per_row || w_q4.packed.len() < n * half_k {
+        fail marrow_core.Error.BufferTooSmall { expected: n * half_k, actual: w_q4.packed.len() }
+    }
+
+    let r: u64 = 0u64
+    while r + 4u64 <= m {
+        let x0 = r * k
+        let x1 = (r + 1u64) * k
+        let x2 = (r + 2u64) * k
+        let x3 = (r + 3u64) * k
+        let o0 = r * n
+        let o1 = (r + 1u64) * n
+        let o2 = (r + 2u64) * n
+        let o3 = (r + 3u64) * n
+        for col in 0u64..n {
+            let w_bbase = col * blocks_per_row
+            let w_pbase = col * half_k
+            let acc0: f32 = 0.0f32
+            let acc1: f32 = 0.0f32
+            let acc2: f32 = 0.0f32
+            let acc3: f32 = 0.0f32
+            for bk in 0u64..blocks_per_row {
+                let ws = w_q4.scales[w_bbase + bk]
+                let p_off = w_pbase + bk * 16u64
+                let k_off = bk * BLOCK_SIZE
+                let w0 = unpack_q4_8(w_q4.packed, p_off)
+                let w1 = unpack_q4_8(w_q4.packed, p_off + 4u64)
+                let w2 = unpack_q4_8(w_q4.packed, p_off + 8u64)
+                let w3 = unpack_q4_8(w_q4.packed, p_off + 12u64)
+
+                let s0 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, x0 + k_off), w0)
+                s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x0 + k_off + 8u64), w1, s0)
+                s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x0 + k_off + 16u64), w2, s0)
+                s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x0 + k_off + 24u64), w3, s0)
+                acc0 = std.f32.fma(ws, std.simd.f32x8.reduce_add(s0), acc0)
+
+                let s1 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, x1 + k_off), w0)
+                s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x1 + k_off + 8u64), w1, s1)
+                s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x1 + k_off + 16u64), w2, s1)
+                s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x1 + k_off + 24u64), w3, s1)
+                acc1 = std.f32.fma(ws, std.simd.f32x8.reduce_add(s1), acc1)
+
+                let s2 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, x2 + k_off), w0)
+                s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x2 + k_off + 8u64), w1, s2)
+                s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x2 + k_off + 16u64), w2, s2)
+                s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x2 + k_off + 24u64), w3, s2)
+                acc2 = std.f32.fma(ws, std.simd.f32x8.reduce_add(s2), acc2)
+
+                let s3 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, x3 + k_off), w0)
+                s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x3 + k_off + 8u64), w1, s3)
+                s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x3 + k_off + 16u64), w2, s3)
+                s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x3 + k_off + 24u64), w3, s3)
+                acc3 = std.f32.fma(ws, std.simd.f32x8.reduce_add(s3), acc3)
+            }
+            out[o0 + col] = acc0
+            out[o1 + col] = acc1
+            out[o2 + col] = acc2
+            out[o3 + col] = acc3
+        }
+        r += 4u64
+    }
+    while r < m {
+        let x0 = r * k
+        let o0 = r * n
+        for col in 0u64..n {
+            let w_bbase = col * blocks_per_row
+            let w_pbase = col * half_k
+            let acc0: f32 = 0.0f32
+            for bk in 0u64..blocks_per_row {
+                let ws = w_q4.scales[w_bbase + bk]
+                let p_off = w_pbase + bk * 16u64
+                let k_off = bk * BLOCK_SIZE
+                let s0 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, x0 + k_off), unpack_q4_8(w_q4.packed, p_off))
+                s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x0 + k_off + 8u64), unpack_q4_8(w_q4.packed, p_off + 4u64), s0)
+                s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x0 + k_off + 16u64), unpack_q4_8(w_q4.packed, p_off + 8u64), s0)
+                s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, x0 + k_off + 24u64), unpack_q4_8(w_q4.packed, p_off + 12u64), s0)
+                acc0 = std.f32.fma(ws, std.simd.f32x8.reduce_add(s0), acc0)
+            }
+            out[o0 + col] = acc0
+        }
+        r += 1u64
+    }
 }
 
 /// Measure quantization accuracy (SQNR in dB, RMSE, MaxAbsErr, Compression Ratio).

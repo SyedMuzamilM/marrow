@@ -153,8 +153,14 @@ pub fn eval_activation(act: Activation, x: f32) -> f32 {
         .None => x,
         .Relu => if x > 0.0f32 { x } else { 0.0f32 },
         .Silu => {
-            let neg_x = std.f32.clamp(-x, -80.0f32, 80.0f32)
-            x / (1.0f32 + std.f32.exp(neg_x))
+            if x <= -104.0f32 { return 0.0f32 }
+            if x >= 88.0f32 { return x }
+            if x >= 0.0f32 {
+                x / (1.0f32 + std.f32.exp(-x))
+            } else {
+                let e = std.f32.exp(x)
+                (x * e) / (1.0f32 + e)
+            }
         },
         .Tanh => std.f32.tanh(std.f32.clamp(x, -10.0f32, 10.0f32)),
         .Gelu => {
@@ -175,9 +181,18 @@ pub fn eval_activation_grad(act: Activation, x: f32) -> f32 {
         .None => 1.0f32,
         .Relu => if x > 0.0f32 { 1.0f32 } else { 0.0f32 },
         .Silu => {
-            let neg_x = std.f32.clamp(-x, -80.0f32, 80.0f32)
-            let sig = 1.0f32 / (1.0f32 + std.f32.exp(neg_x))
-            sig * (1.0f32 + x * (1.0f32 - sig))
+            if x <= -104.0f32 { return 0.0f32 }
+            if x >= 88.0f32 { return 1.0f32 }
+            if x >= 0.0f32 {
+                let e = std.f32.exp(-x)
+                let sig = 1.0f32 / (1.0f32 + e)
+                sig * (1.0f32 + x * e * sig)
+            } else {
+                let e = std.f32.exp(x)
+                let inv = 1.0f32 / (1.0f32 + e)
+                let sig = e * inv
+                sig * (1.0f32 + x * inv)
+            }
         },
         .Tanh => {
             let t = std.f32.tanh(std.f32.clamp(x, -10.0f32, 10.0f32))
@@ -636,7 +651,7 @@ pub fn pure_adamw_step(
         let vv = std.simd.f32x8.load_slice(v, i)
         let vp = std.simd.f32x8.load_slice(param, i)
         let mi = std.simd.f32x8.fma(v1mb1, vg, std.simd.f32x8.mul(vb1, vm))
-        let vi = std.simd.f32x8.fma(v1mb2, std.simd.f32x8.mul(vg, vg), std.simd.f32x8.mul(vb2, vv))
+        let vi = std.simd.f32x8.fma(std.simd.f32x8.mul(v1mb2, vg), vg, std.simd.f32x8.mul(vb2, vv))
         std.simd.f32x8.store_slice(mi, mut m, i)
         std.simd.f32x8.store_slice(vi, mut v, i)
         let m_hat = std.simd.f32x8.mul(mi, vibc1)

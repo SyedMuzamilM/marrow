@@ -119,26 +119,27 @@ pub fn decode_gpt_checkpoint(data: [u8]) -> (marrow_nn.MarrowGPT, marrow_nn.Char
         fail IoError.ChecksumMismatch { expected: expected, got: got }
     }
 
+    let payload = data[0u64..payload_len]
     let off: u64 = 4u64
     let cfg = marrow_nn.GptConfig {
-        vocab_size: read_u64_le(data, mut off)?,
-        max_seq: read_u64_le(data, mut off)?,
-        n_layers: read_u64_le(data, mut off)?,
-        n_heads: read_u64_le(data, mut off)?,
-        d_model: read_u64_le(data, mut off)?,
-        d_ff: read_u64_le(data, mut off)?,
+        vocab_size: read_u64_le(payload, mut off)?,
+        max_seq: read_u64_le(payload, mut off)?,
+        n_layers: read_u64_le(payload, mut off)?,
+        n_heads: read_u64_le(payload, mut off)?,
+        d_model: read_u64_le(payload, mut off)?,
+        d_ff: read_u64_le(payload, mut off)?,
     }
     if cfg.vocab_size == 0u64 || cfg.max_seq == 0u64 || cfg.n_heads == 0u64 ||
        cfg.d_model == 0u64 || cfg.d_model % cfg.n_heads != 0u64 {
         fail IoError.Truncated
     }
 
-    let vlen = read_u64_le(data, mut off)?
+    let vlen = read_u64_le(payload, mut off)?
     if vlen > payload_len - off { fail IoError.Truncated }
     let vocab: Vec<u8> = Vec.with_capacity<u8>(vlen)
     let byte_to_id = Vec.filled<u32>(256u64, 0u32)
     for i in 0u64..vlen {
-        let b = data[off + i]
+        let b = payload[off + i]
         byte_to_id[b.to_u64()] = i.to_u32()
         vocab.push(b)
     }
@@ -146,20 +147,20 @@ pub fn decode_gpt_checkpoint(data: [u8]) -> (marrow_nn.MarrowGPT, marrow_nn.Char
     let tok = marrow_nn.CharTokenizer { vocab: move vocab, byte_to_id: move byte_to_id }
 
     let m = marrow_nn.MarrowGPT.new(cfg, 0u64)
-    m.tok_emb.weight.data = read_f32_vec_exact(data, payload_len, mut off, m.tok_emb.weight.data.len())?
+    m.tok_emb.weight.data = read_f32_vec_exact(payload, payload_len, mut off, m.tok_emb.weight.data.len())?
     for l in 0u64..m.blocks.len() {
-        m.blocks[l].norm1.gamma.data = read_f32_vec_exact(data, payload_len, mut off, m.blocks[l].norm1.gamma.data.len())?
-        m.blocks[l].wq.w.data = read_f32_vec_exact(data, payload_len, mut off, m.blocks[l].wq.w.data.len())?
-        m.blocks[l].wk.w.data = read_f32_vec_exact(data, payload_len, mut off, m.blocks[l].wk.w.data.len())?
-        m.blocks[l].wv.w.data = read_f32_vec_exact(data, payload_len, mut off, m.blocks[l].wv.w.data.len())?
-        m.blocks[l].wo.w.data = read_f32_vec_exact(data, payload_len, mut off, m.blocks[l].wo.w.data.len())?
-        m.blocks[l].norm2.gamma.data = read_f32_vec_exact(data, payload_len, mut off, m.blocks[l].norm2.gamma.data.len())?
-        m.blocks[l].w_gate.w.data = read_f32_vec_exact(data, payload_len, mut off, m.blocks[l].w_gate.w.data.len())?
-        m.blocks[l].w_up.w.data = read_f32_vec_exact(data, payload_len, mut off, m.blocks[l].w_up.w.data.len())?
-        m.blocks[l].w_down.w.data = read_f32_vec_exact(data, payload_len, mut off, m.blocks[l].w_down.w.data.len())?
+        m.blocks[l].norm1.gamma.data = read_f32_vec_exact(payload, payload_len, mut off, m.blocks[l].norm1.gamma.data.len())?
+        m.blocks[l].wq.w.data = read_f32_vec_exact(payload, payload_len, mut off, m.blocks[l].wq.w.data.len())?
+        m.blocks[l].wk.w.data = read_f32_vec_exact(payload, payload_len, mut off, m.blocks[l].wk.w.data.len())?
+        m.blocks[l].wv.w.data = read_f32_vec_exact(payload, payload_len, mut off, m.blocks[l].wv.w.data.len())?
+        m.blocks[l].wo.w.data = read_f32_vec_exact(payload, payload_len, mut off, m.blocks[l].wo.w.data.len())?
+        m.blocks[l].norm2.gamma.data = read_f32_vec_exact(payload, payload_len, mut off, m.blocks[l].norm2.gamma.data.len())?
+        m.blocks[l].w_gate.w.data = read_f32_vec_exact(payload, payload_len, mut off, m.blocks[l].w_gate.w.data.len())?
+        m.blocks[l].w_up.w.data = read_f32_vec_exact(payload, payload_len, mut off, m.blocks[l].w_up.w.data.len())?
+        m.blocks[l].w_down.w.data = read_f32_vec_exact(payload, payload_len, mut off, m.blocks[l].w_down.w.data.len())?
     }
-    m.final_norm.gamma.data = read_f32_vec_exact(data, payload_len, mut off, m.final_norm.gamma.data.len())?
-    m.lm_head.w.data = read_f32_vec_exact(data, payload_len, mut off, m.lm_head.w.data.len())?
+    m.final_norm.gamma.data = read_f32_vec_exact(payload, payload_len, mut off, m.final_norm.gamma.data.len())?
+    m.lm_head.w.data = read_f32_vec_exact(payload, payload_len, mut off, m.lm_head.w.data.len())?
     if off != payload_len { fail IoError.Truncated }
     (move m, move tok)
 }
