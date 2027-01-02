@@ -16,9 +16,11 @@ Welcome to the official documentation for **Marrow** — a low-memory, GPU-accel
 - [GPU & Hardware Backends](backends/gpu-and-hardware.md) — Apple Metal + `MPSMatrixMultiplication`, NVIDIA CUDA Driver API + NVRTC + dynamic `cuBLAS`, persistent `GpuBuffer` resident VRAM, Apple Accelerate AMX, and Pure-Blood `4×8` SIMD.
 
 ### Guides
-- [LLM Inference & GGUF Models](guides/llm-inference.md) — Zero-alloc KV-cache inference, GGUF v2/v3 zero-copy mmap loading, SentencePiece/GPT-2 BPE tokenizers, `marrow run`, and PyTorch comparison harness.
+- [Building & Training Models (PyTorch → Marrow Guide)](guides/building-models.md) — Side-by-side PyTorch cheat sheet, project setup, custom neural nets from scratch, `MarrowGPT` with `APOLLO-Mini` / `SCALE` + $O(1)$ in-place backprop, Vision CNNs, QLoRA, tabular ModSet, and model export/serving.
+- [Frontier Open-Weight LLM Guide (v0.0.3)](guides/frontier-llm-v003.md) — Code recipes for OCP `MXFP4` + SpinQuant Hadamard, BitNet `b1.58` multiply-free TL1 LUT, zero-copy Safetensors `mmap`, MLA Matrix Absorption, Paged 2-bit `TurboQuant` KV + Radix Prefix Cache, Sparse MoE + Heterogeneous Planner, and MTP speculative decoding.
+- [LLM Inference & GGUF Models](guides/llm-inference.md) — Zero-alloc KV-cache inference, GGUF v2/v3 zero-copy mmap loading, SentencePiece/GPT-2 BPE tokenizers, `marrow run`, `marrow serve`, `marrow ppl`, and PyTorch comparison harness.
 - [Quantization & QLoRA](guides/quantization-and-lora.md) — `F16`, `Q8_0` (`std.simd.i8x16.sdot`), `Q4_0`, `QuantizedGPT`, and `LoraLinear` low-memory fine-tuning.
-- [Working Examples](guides/examples.md) — End-to-end walkthrough of all 5 classic examples (MNIST CNN, Regression, VAE, Word LM, Sentiment QLoRA).
+- [Working Examples](guides/examples.md) — End-to-end walkthrough of all classic examples (MNIST CNN, Regression, VAE, Word LM, Sentiment QLoRA, Live GGUF LLM).
 
 ### Benchmarks
 - [Measured Benchmarks](benchmarks/results.md) — Verified Apple M3, Linux x86_64 LLM inference, and NVIDIA RTX 3060 measurements plus honest physical hardware-floor analysis.
