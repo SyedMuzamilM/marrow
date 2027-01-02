@@ -595,6 +595,9 @@ pub fn TabMQuantileNet.forward_raw_train(
     if m == 0u64 || m > net.cfg.max_batch {
         fail marrow_core.Error.InvalidShape { detail: "TabM batch size out of range" }
     }
+    if net.cfg.k_heads == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "TabMQuantileNet requires k_heads > 0" }
+    }
     let kh = net.cfg.k_heads
     let rows = m * kh
     let eff_in = net.in_proj.in_features
@@ -604,6 +607,9 @@ pub fn TabMQuantileNet.forward_raw_train(
         net.encoder.encode_batch(x_in, m, mut net.in_enc_buf)?
         broadcast_rows(net.in_enc_buf, m, kh, eff_in, mut net.x_bcast)
     } else {
+        if x_in.len() < m * eff_in {
+            fail marrow_core.Error.BufferTooSmall { expected: m * eff_in, actual: x_in.len() }
+        }
         broadcast_rows(x_in, m, kh, eff_in, mut net.x_bcast)
     }
 
@@ -833,6 +839,9 @@ pub fn TabMQuantileNet.predict_batch_into(
     mut out_preds: [QuantilePrediction],
 ) needs { marrow_core.Compute } fails { marrow_core.Error } {
     if m == 0u64 { return }
+    if net.cfg.k_heads == 0u64 {
+        fail marrow_core.Error.InvalidShape { detail: "TabMQuantileNet requires k_heads > 0" }
+    }
     if m > scratch.max_m || out_preds.len() < m {
         fail marrow_core.Error.BufferTooSmall { expected: m, actual: out_preds.len() }
     }
@@ -845,6 +854,9 @@ pub fn TabMQuantileNet.predict_batch_into(
         net.encoder.encode_batch(x, m, mut scratch.enc_buf)?
         broadcast_rows(scratch.enc_buf, m, kh, eff_in, mut scratch.x_bcast)
     } else {
+        if x.len() < m * eff_in {
+            fail marrow_core.Error.BufferTooSmall { expected: m * eff_in, actual: x.len() }
+        }
         broadcast_rows(x, m, kh, eff_in, mut scratch.x_bcast)
     }
 

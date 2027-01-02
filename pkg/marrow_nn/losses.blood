@@ -87,7 +87,6 @@ pub fn huber_loss(
         for i in 0u64..n { dpred[i] = 0.0f32 }
         return 0.0f32
     }
-    let inv_w = (1.0 / sum_w).to_f32()
     let has_w = weights.len() != 0u64
     let loss_sum: f64 = 0.0
 
@@ -97,15 +96,16 @@ pub fn huber_loss(
         } else {
             1.0f32
         }
+        let wn = (w.to_f64() / sum_w).to_f32()
         let e = pred[i] - target[i]
         let ae = abs_f32(e)
         if ae <= delta {
             loss_sum = loss_sum + (w.to_f64() * 0.5 * e.to_f64() * e.to_f64())
-            dpred[i] = e * w * inv_w
+            dpred[i] = e * wn
         } else {
             loss_sum = loss_sum + w.to_f64() * delta.to_f64() * (ae.to_f64() - 0.5 * delta.to_f64())
             let g = if e > 0.0f32 { delta } else { -delta }
-            dpred[i] = g * w * inv_w
+            dpred[i] = g * wn
         }
     }
     (loss_sum / sum_w).to_f32()
@@ -132,7 +132,6 @@ pub fn pinball_loss(
         for i in 0u64..n { dpred[i] = 0.0f32 }
         return 0.0f32
     }
-    let inv_w = (1.0 / sum_w).to_f32()
     let has_w = weights.len() != 0u64
     let loss_sum: f64 = 0.0
 
@@ -142,13 +141,14 @@ pub fn pinball_loss(
         } else {
             1.0f32
         }
+        let wn = (w.to_f64() / sum_w).to_f32()
         let e = target[i] - pred[i]
         if e > 0.0f32 {
             loss_sum = loss_sum + w.to_f64() * tau.to_f64() * e.to_f64()
-            dpred[i] = -tau * w * inv_w
+            dpred[i] = -tau * wn
         } else if e < 0.0f32 {
             loss_sum = loss_sum + w.to_f64() * (tau.to_f64() - 1.0) * e.to_f64()
-            dpred[i] = (1.0f32 - tau) * w * inv_w
+            dpred[i] = (1.0f32 - tau) * wn
         } else {
             dpred[i] = 0.0f32
         }
@@ -274,7 +274,6 @@ pub fn quantile_head3_loss_backward(
         for i in 0u64..need { draw[i] = 0.0f32 }
         return 0.0f32
     }
-    let inv_w = (1.0 / sum_w).to_f32()
     let has_w = weights.len() != 0u64
     let loss_sum: f64 = 0.0
 
@@ -285,7 +284,7 @@ pub fn quantile_head3_loss_backward(
         } else {
             1.0f32
         }
-        let ws = w * inv_w
+        let ws = (w.to_f64() / sum_w).to_f32()
         let y = target[r]
 
         let (l_lo, g_lo_raw) = smooth_pinball_elem_grad(q_out[off], y, cfg.tau_lo, cfg.smooth_delta)

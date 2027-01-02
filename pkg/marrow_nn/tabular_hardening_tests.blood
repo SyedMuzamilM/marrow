@@ -153,6 +153,13 @@ test "modset predict and batched loo execute with zero heap allocations" {
         let q8_bytes = qnet.weight_bytes()
         assert q8_bytes * 2u64 < fp32_bytes
         assert std.f32.abs(p2.q_mid - qp.q_mid) < 0.05f32
+        for i in 0u64..mod_ids.len() {
+            assert qattrs[i].mod_index == attrs[i].mod_index
+            assert qattrs[i].mod_id == attrs[i].mod_id
+            assert std.f32.abs(qattrs[i].log_delta - attrs[i].log_delta) < 0.08f32
+            assert qattrs[i].exp_delta > 0.0f32
+            assert std.f32.abs(qattrs[i].exp_delta - std.f32.exp(qattrs[i].log_delta)) < 1.0e-4f32
+        }
     }
 }
 
@@ -379,6 +386,13 @@ test "modset v2 fp32 and q8/f16 batched loo match subsets with zero allocs" {
         let qp = call_q8_loo_zero_alloc(qnet, num_x, mod_ids, mod_vals, mut qsc, mut qattrs)?
         assert std.f32.abs(base.q_mid - qp.q_mid) < 0.08f32
         assert qnet.weight_bytes() * 2u64 < net.numel() * 4u64
+        for i in 0u64..mod_ids.len() {
+            assert qattrs[i].mod_index == attrs[i].mod_index
+            assert qattrs[i].mod_id == attrs[i].mod_id
+            assert std.f32.abs(qattrs[i].log_delta - attrs[i].log_delta) < 0.08f32
+            assert qattrs[i].exp_delta > 0.0f32
+            assert std.f32.abs(qattrs[i].exp_delta - std.f32.exp(qattrs[i].log_delta)) < 1.0e-4f32
+        }
     }
 }
 
@@ -601,5 +615,219 @@ test "attention blocks reject zero or non-divisible head counts" {
             marrow_core.Error.BackendError { .. } => false,
         }
         assert block_bad
+    }
+}
+
+test "ple handles small-scale distinct values, constant values, and backward max_batch" {
+    provide { marrow_core.Pure } {
+        let small: [f32; 4] = [0.0f32, 5.0e-8f32, 0.0f32, 5.0e-8f32]
+        let targets: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, 1.0f32]
+        let enc_q = PleEncoder.fit(small, 4u64, 1u64, 2u64)?
+        let enc_g = PleEncoder.fit_guided(small, targets, 4u64, 1u64, 2u64, 1u64)?
+        let out_q0 = Vec.filled<f32>(enc_q.total_bins, 0.0f32)
+        let out_q1 = Vec.filled<f32>(enc_q.total_bins, 0.0f32)
+        enc_q.encode_row([0.0f32], mut out_q0)?
+        enc_q.encode_row([5.0e-8f32], mut out_q1)?
+        assert std.f32.abs(out_q0[0u64] - 0.0f32) < 1.0e-6f32
+        assert std.f32.abs(out_q1[0u64] - 1.0f32) < 1.0e-6f32
+
+        let out_g0 = Vec.filled<f32>(enc_g.total_bins, 0.0f32)
+        let out_g1 = Vec.filled<f32>(enc_g.total_bins, 0.0f32)
+        enc_g.encode_row([0.0f32], mut out_g0)?
+        enc_g.encode_row([5.0e-8f32], mut out_g1)?
+        assert std.f32.abs(out_g0[0u64] - 0.0f32) < 1.0e-6f32
+        assert std.f32.abs(out_g1[0u64] - 1.0f32) < 1.0e-6f32
+
+        let const_vals: [f32; 2] = [5.0e-8f32, 5.0e-8f32]
+        let enc_c = PleEncoder.fit(const_vals, 2u64, 1u64, 2u64)?
+        let out_c = Vec.filled<f32>(enc_c.total_bins, 9.0f32)
+        enc_c.encode_row([5.0e-8f32], mut out_c)?
+        assert out_c[0u64] == 0.0f32
+
+        let rng = std.rand.seeded(11u64)
+        let pe = PleEmbedding.new(move enc_c, 1u64, 1u64, .None, mut rng)
+        let bad_bwd = try {
+            pe.backward([1.0f32, 2.0f32], 2u64)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { expected, actual } => expected == 2u64 && actual == 1u64,
+            marrow_core.Error.InvalidShape { .. } => false,
+            marrow_core.Error.ShapeMismatch { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.IndexOutOfBounds { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert bad_bwd
+    }
+}
+
+test "MaybeQ8Linear preserves bias-only layers and keeps disabled layers empty" {
+    provide { marrow_core.Pure } {
+        let bias_only = Linear {
+            in_features: 0u64,
+            out_features: 1u64,
+            has_bias: true,
+            w: Param.zeros(marrow_core.Shape.d2(1u64, 0u64)),
+            b: Param.from_tensor(marrow_core.Tensor.from_vec(marrow_core.Shape.d1(1u64), [2.0f32])?),
+        }
+        let qb = MaybeQ8Linear.from_linear(bias_only)?
+        assert qb.in_features == 0u64 && qb.out_features == 1u64
+        assert qb.has_bias && qb.storage == STORAGE_FP32
+        let sc = marrow_quant.Q8ActScratch.new(1u64, 32u64)
+        let out: [f32; 1] = [99.0f32]
+        qb.forward_into([], 1u64, .None, mut sc, mut out)?
+        assert std.f32.abs(out[0u64] - 2.0f32) < 1.0e-6f32
+
+        let disabled = Linear {
+            in_features: 4u64,
+            out_features: 0u64,
+            has_bias: false,
+            w: Param.zeros(marrow_core.Shape.d2(0u64, 4u64)),
+            b: Param.zeros(marrow_core.Shape.d1(0u64)),
+        }
+        let qd = MaybeQ8Linear.from_linear(disabled)?
+        assert qd.in_features == 0u64 && qd.out_features == 0u64 && !qd.has_bias
+    }
+}
+
+test "TabM validates non-PLE short inputs and rejects zero heads" {
+    provide { marrow_core.Pure } {
+        let cfg = TabMConfig {
+            d_in: 4u64,
+            d_hidden: 8u64,
+            n_blocks: 1u64,
+            k_heads: 2u64,
+            dropout_p: 0.0f32,
+            max_batch: 2u64,
+            q_cfg: QuantileConfig.default_20_50_80(),
+        }
+        let net = TabMQuantileNet.new(cfg, 3u64)
+        let rng = std.rand.seeded(5u64)
+        let short_one = try {
+            let _ = net.predict_one([1.0f32, 2.0f32])?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { expected, actual } => expected == 4u64 && actual == 2u64,
+            marrow_core.Error.InvalidShape { .. } => false,
+            marrow_core.Error.ShapeMismatch { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.IndexOutOfBounds { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert short_one
+
+        let short_batch = try {
+            let _ = net.predict_batch([1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32], 2u64)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { expected, actual } => expected == 8u64 && actual == 5u64,
+            marrow_core.Error.InvalidShape { .. } => false,
+            marrow_core.Error.ShapeMismatch { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.IndexOutOfBounds { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert short_batch
+
+        let short_train = try {
+            net.forward_raw_train([1.0f32, 2.0f32], 1u64, mut rng)?
+            false
+        } catch {
+            marrow_core.Error.BufferTooSmall { expected, actual } => expected == 4u64 && actual == 2u64,
+            marrow_core.Error.InvalidShape { .. } => false,
+            marrow_core.Error.ShapeMismatch { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.IndexOutOfBounds { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert short_train
+
+        let zcfg = TabMConfig {
+            d_in: 4u64,
+            d_hidden: 8u64,
+            n_blocks: 1u64,
+            k_heads: 0u64,
+            dropout_p: 0.0f32,
+            max_batch: 2u64,
+            q_cfg: QuantileConfig.default_20_50_80(),
+        }
+        let znet = TabMQuantileNet.new(zcfg, 3u64)
+        let bad_k = try {
+            let _ = znet.predict_one([1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+            false
+        } catch {
+            marrow_core.Error.InvalidShape { .. } => true,
+            marrow_core.Error.ShapeMismatch { .. } => false,
+            marrow_core.Error.DimMismatch { .. } => false,
+            marrow_core.Error.DimensionOverflow => false,
+            marrow_core.Error.BufferTooSmall { .. } => false,
+            marrow_core.Error.IndexOutOfBounds { .. } => false,
+            marrow_core.Error.InvalidQuantBlock { .. } => false,
+            marrow_core.Error.BackendError { .. } => false,
+        }
+        assert bad_k
+    }
+}
+
+test "dropout reports short input length and losses stay finite on subnormal weights" {
+    let d = Dropout.new(0.2f32, 8u64)
+    let rng = std.rand.seeded(17u64)
+    let out4 = Vec.filled<f32>(4u64, 0.0f32)
+    let bad_fwd = try {
+        d.forward([1.0f32, 2.0f32, 3.0f32], 4u64, false, mut rng, mut out4)?
+        false
+    } catch {
+        marrow_core.Error.BufferTooSmall { expected, actual } => expected == 4u64 && actual == 3u64,
+        marrow_core.Error.InvalidShape { .. } => false,
+        marrow_core.Error.ShapeMismatch { .. } => false,
+        marrow_core.Error.DimMismatch { .. } => false,
+        marrow_core.Error.DimensionOverflow => false,
+        marrow_core.Error.IndexOutOfBounds { .. } => false,
+        marrow_core.Error.InvalidQuantBlock { .. } => false,
+        marrow_core.Error.BackendError { .. } => false,
+    }
+    assert bad_fwd
+
+    let bad_bwd = try {
+        d.backward([1.0f32, 2.0f32], 4u64, false, mut out4)?
+        false
+    } catch {
+        marrow_core.Error.BufferTooSmall { expected, actual } => expected == 4u64 && actual == 2u64,
+        marrow_core.Error.InvalidShape { .. } => false,
+        marrow_core.Error.ShapeMismatch { .. } => false,
+        marrow_core.Error.DimMismatch { .. } => false,
+        marrow_core.Error.DimensionOverflow => false,
+        marrow_core.Error.IndexOutOfBounds { .. } => false,
+        marrow_core.Error.InvalidQuantBlock { .. } => false,
+        marrow_core.Error.BackendError { .. } => false,
+    }
+    assert bad_bwd
+
+    let g_pin: [f32; 1] = [0.0f32]
+    let _ = pinball_loss([1.0f32], [0.0f32], [1.0e-40f32], 0.5f32, mut g_pin)?
+    assert std.f32.is_finite(g_pin[0u64])
+    assert std.f32.abs(g_pin[0u64] - 0.5f32) < 1.0e-5f32
+
+    let g_hub: [f32; 1] = [0.0f32]
+    let _ = huber_loss([0.5f32], [0.0f32], [1.0e-40f32], 1.0f32, mut g_hub)?
+    assert std.f32.is_finite(g_hub[0u64])
+    assert std.f32.abs(g_hub[0u64] - 0.5f32) < 1.0e-5f32
+
+    let q_out: [f32; 3] = [0.0f32; 3]
+    let draw: [f32; 3] = [0.0f32; 3]
+    let _ = quantile_head3_loss_backward(
+        [1.0f32, 0.0f32, 0.0f32], [0.0f32], [1.0e-40f32], 1u64,
+        QuantileConfig.default_20_50_80(), mut q_out, mut draw,
+    )?
+    for i in 0u64..3u64 {
+        assert std.f32.is_finite(draw[i])
     }
 }

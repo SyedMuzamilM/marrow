@@ -2,6 +2,15 @@
 /// for sharp threshold handling on tabular numerical features.
 namespace marrow_nn
 
+priv fn ple_edges_distinct(lo: f32, hi: f32) -> bool {
+    let width = hi - lo
+    if width <= 0.0f32 { return false }
+    let alo = std.f32.abs(lo)
+    let ahi = std.f32.abs(hi)
+    let scale = if alo > ahi { alo } else { ahi }
+    width > scale * 1.0e-6f32
+}
+
 /// Quantile bin encoder mapping `n_features` scalars into `total_bins` piecewise-linear values in `[0, 1]`.
 pub struct PleEncoder {
     pub n_features: u64
@@ -53,7 +62,7 @@ pub fn PleEncoder.fit(
             let hi = if lo + 1u64 < n_samples { lo + 1u64 } else { lo }
             let frac = (pos - lo.to_f64()).to_f32()
             let edge = col[lo] + (col[hi] - col[lo]) * frac
-            if feat_edges.len() == 0u64 || edge - feat_edges[feat_edges.len() - 1u64] > 1.0e-7f32 {
+            if feat_edges.len() == 0u64 || ple_edges_distinct(feat_edges[feat_edges.len() - 1u64], edge) {
                 feat_edges.push(edge)
             }
         }
@@ -147,7 +156,7 @@ pub fn PleEncoder.fit_guided(
 
         let xmin = col_x[0u64]
         let xmax = col_x[n_samples - 1u64]
-        if xmax - xmin <= 1.0e-7f32 {
+        if !ple_edges_distinct(xmin, xmax) {
             edges.push(xmin)
             edges.push(xmin)
             total_bins += 1u64
@@ -182,7 +191,7 @@ pub fn PleEncoder.fit_guided(
                 let sp_end = hi - eff_min + 1u64
                 for sp in sp_start..sp_end {
                     // Only split strictly between distinct feature values.
-                    if col_x[sp] - col_x[sp - 1u64] <= 1.0e-7f32 { continue }
+                    if !ple_edges_distinct(col_x[sp - 1u64], col_x[sp]) { continue }
                     let l_sum = pref_y[sp] - pref_y[lo]
                     let r_sum = total_sum - l_sum
                     let nl = (sp - lo).to_f64()
@@ -217,7 +226,7 @@ pub fn PleEncoder.fit_guided(
         let feat_edges: Vec<f32> = []
         for i in 0u64..split_vals.len() {
             let e = split_vals[i]
-            if feat_edges.len() == 0u64 || e - feat_edges[feat_edges.len() - 1u64] > 1.0e-7f32 {
+            if feat_edges.len() == 0u64 || ple_edges_distinct(feat_edges[feat_edges.len() - 1u64], e) {
                 feat_edges.push(e)
             }
         }
@@ -266,7 +275,7 @@ pub fn PleEncoder.encode_row(
             let lo = enc.edges[e_start + b]
             let hi = enc.edges[e_start + b + 1u64]
             let width = hi - lo
-            let val = if width <= 1.0e-7f32 {
+            let val = if !ple_edges_distinct(lo, hi) {
                 0.0f32
             } else if x <= lo {
                 0.0f32
@@ -308,7 +317,7 @@ pub fn PleEncoder.encode_batch(
                 let lo = enc.edges[e_start + b]
                 let hi = enc.edges[e_start + b + 1u64]
                 let width = hi - lo
-                let val = if width <= 1.0e-7f32 {
+                let val = if !ple_edges_distinct(lo, hi) {
                     0.0f32
                 } else if xv <= lo {
                     0.0f32
@@ -392,6 +401,9 @@ pub fn PleEmbedding.backward(
     dout: [f32],
     m: u64,
 ) needs { marrow_core.Compute } fails { marrow_core.Error } {
+    if m > pe.max_batch {
+        fail marrow_core.Error.BufferTooSmall { expected: m, actual: pe.max_batch }
+    }
     let d = pe.proj.out_features
     let n = m * d
     if dout.len() < n {

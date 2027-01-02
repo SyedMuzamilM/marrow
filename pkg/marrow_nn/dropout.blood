@@ -30,7 +30,10 @@ pub fn Dropout.forward(
     mut rng: std.rand.Rng,
     mut out: [f32],
 ) fails { marrow_core.Error } {
-    if x.len() < n || out.len() < n {
+    if x.len() < n {
+        fail marrow_core.Error.BufferTooSmall { expected: n, actual: x.len() }
+    }
+    if out.len() < n {
         fail marrow_core.Error.BufferTooSmall { expected: n, actual: out.len() }
     }
     if !training || d.p <= 0.0f32 {
@@ -60,7 +63,10 @@ pub fn Dropout.backward(
     training: bool,
     mut dx: [f32],
 ) fails { marrow_core.Error } {
-    if dout.len() < n || dx.len() < n {
+    if dout.len() < n {
+        fail marrow_core.Error.BufferTooSmall { expected: n, actual: dout.len() }
+    }
+    if dx.len() < n {
         fail marrow_core.Error.BufferTooSmall { expected: n, actual: dx.len() }
     }
     if !training || d.p <= 0.0f32 {

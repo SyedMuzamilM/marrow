@@ -588,8 +588,12 @@ pub fn ModSetQuantileNet.numel(net: ModSetQuantileNet) -> u64 {
 }
 
 /// Forward + backward for one item, ACCUMULATING `max(weight, 0) * grad` (no `zero_grad`, no `step`)
-/// and returning `max(weight, 0) * loss`. To match `accum_bucket_grad` on nonuniformly weighted batches,
-/// divide the summed loss by `sum_w` and call `scale_grad(1.0 / sum_w)`.
+/// and returning `max(weight, 0) * loss`. To normalize nonuniformly weighted batches, guard with
+/// `if sum_w > 0.0` before dividing the summed loss by `sum_w` and calling `scale_grad(1.0 / sum_w)`
+/// (leaving loss and gradients zero when no weight is positive). Exact parity with
+/// `accum_bucket_grad` holds when dropout is disabled (`dropout_p == 0`) or masks match identically;
+/// with `dropout_p > 0`, item-first vs block-first RNG mask order differs, though both remain valid
+/// stochastic estimators.
 pub fn ModSetQuantileNet.accum_item_grad(
     mut net: ModSetQuantileNet,
     num_x: [f32],

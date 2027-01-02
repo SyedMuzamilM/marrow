@@ -41,8 +41,20 @@ pub fn MaybeQ8Linear.empty() -> MaybeQ8Linear {
 }
 
 pub fn MaybeQ8Linear.from_linear(l: Linear) -> MaybeQ8Linear fails { marrow_core.Error } {
-    if l.in_features == 0u64 || l.out_features == 0u64 {
+    if l.out_features == 0u64 {
         return MaybeQ8Linear.empty()
+    }
+    if l.in_features == 0u64 {
+        return MaybeQ8Linear {
+            in_features: 0u64,
+            out_features: l.out_features,
+            has_bias: l.has_bias,
+            storage: STORAGE_FP32,
+            w_q8: empty_q8_tensor(),
+            w_f16: empty_f16_tensor(),
+            w_fp32: [],
+            b: l.b.data.clone(),
+        }
     }
     if l.in_features % marrow_quant.BLOCK_SIZE == 0u64 && l.out_features >= 8u64 {
         let q = marrow_quant.Q8Tensor.quantize(l.w.shape, l.w.data)?
