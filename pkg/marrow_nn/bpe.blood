@@ -254,8 +254,18 @@ pub fn BpeTokenizer.vocab_size(tok: BpeTokenizer) -> u64 {
     tok.vocab.len()
 }
 
-/// Encode `text` into token IDs. When `prepend_bos` is true and `tok.bos_id != NO_TOKEN`,
-/// prepends `tok.bos_id`.
+/// Encode a plain text segment (without special-token boundaries) using the active BPE algorithm.
+priv fn encode_segment(tok: BpeTokenizer, seg: [u8], is_first: bool, mut out: Vec<u32>) {
+    if seg.len() == 0u64 { return }
+    match tok.kind {
+        .SentencePiece => encode_sentencepiece(tok, seg, is_first, mut out),
+        .Gpt2 => encode_gpt2(tok, seg, mut out),
+    }
+}
+
+/// Encode `text` into token IDs, matching special tokens (`<|im_start|>`, `<|im_end|>`,
+/// `<s>`, `</s>`, `<|eot_id|>`, etc.) present in `tok.piece_to_id` before running BPE merges.
+/// When `prepend_bos` is true and `tok.bos_id != NO_TOKEN`, prepends `tok.bos_id`.
 pub fn BpeTokenizer.encode(tok: BpeTokenizer, text: str, prepend_bos: bool) -> Vec<u32> {
     let out: Vec<u32> = []
     if prepend_bos && tok.bos_id != NO_TOKEN {
@@ -265,17 +275,59 @@ pub fn BpeTokenizer.encode(tok: BpeTokenizer, text: str, prepend_bos: bool) -> V
     if raw.len() == 0u64 {
         return out
     }
-    match tok.kind {
-        .SentencePiece => encode_sentencepiece(tok, raw, mut out),
-        .Gpt2 => encode_gpt2(tok, raw, mut out),
+    let seg_start = 0u64
+    let pos = 0u64
+    let first_seg = true
+    while pos < raw.len() {
+        let matched_len = 0u64
+        let matched_id = NO_TOKEN
+        if raw[pos] == 60u8 { // '<'
+            let max_end = if pos + 32u64 < raw.len() { pos + 32u64 } else { raw.len() }
+            let k = pos + 1u64
+            while k < max_end {
+                if raw[k] == 62u8 { // '>'
+                    let cand = raw[pos..(k + 1u64)]
+                    // Only treat as special token if it's `<|...|>`, `<s>`, or `</s>` and exists in vocab
+                    let is_special = (cand.len() >= 4u64 && cand[1u64] == 124u8 && cand[cand.len() - 2u64] == 124u8)
+                        || (cand.len() == 3u64 && cand[1u64] == 115u8)
+                        || (cand.len() == 4u64 && cand[1u64] == 47u8 && cand[2u64] == 115u8)
+                    if is_special {
+                        match tok.piece_to_id.lookup_bytes(cand) {
+                            .Some { value } => {
+                                matched_len = cand.len()
+                                matched_id = value
+                            },
+                            .None => {},
+                        }
+                    }
+                    break
+                }
+                k += 1u64
+            }
+        }
+        if matched_len > 0u64 {
+            if pos > seg_start {
+                encode_segment(tok, raw[seg_start..pos], first_seg, mut out)
+                first_seg = false
+            }
+            out.push(matched_id)
+            pos += matched_len
+            seg_start = pos
+            first_seg = false
+        } else {
+            pos += 1u64
+        }
+    }
+    if seg_start < raw.len() {
+        encode_segment(tok, raw[seg_start..raw.len()], first_seg, mut out)
     }
     out
 }
 
-priv fn encode_sentencepiece(tok: BpeTokenizer, raw: [u8], mut out: Vec<u32>) {
-    // 1. Preprocess: optionally prepend `▁` (0xE2 0x96 0x81) and map ASCII space -> `▁`.
+priv fn encode_sentencepiece(tok: BpeTokenizer, raw: [u8], is_first: bool, mut out: Vec<u32>) {
+    // 1. Preprocess: optionally prepend `▁` (0xE2 0x96 0x81) on first segment and map ASCII space -> `▁`.
     let norm = std.bytes.Bytes.with_capacity(raw.len() * 3u64 + 4u64)
-    if tok.add_space_prefix {
+    if tok.add_space_prefix && is_first {
         norm.push_byte(226u8)
         norm.push_byte(150u8)
         norm.push_byte(129u8)

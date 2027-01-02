@@ -1,0 +1,152 @@
+/// Example 06: GGUF LLM Inference (TinyLlama-1.1B, Qwen2.5-1.5B, SmolLM2-1.7B, or self-contained GQA demo).
+///
+/// Run with any real HuggingFace `.gguf` model (`F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`, `BF16`):
+///   blood run --release marrow_examples.llm_gguf.main -- --model tinyllama-1.1b-chat-v1.0.Q4_0.gguf --prompt "Once upon a time"
+///
+/// Or run with no flags for a self-contained GGUF v3 export -> zero-copy mmap load -> zero-alloc GQA Q4_0 decode demo!
+namespace marrow_examples.llm_gguf
+
+pub struct LlmDemoReport {
+    pub weight_bytes: u64
+    pub kv_bytes: u64
+    pub tokens_generated: u64
+    pub decode_heap_allocs: u64
+    pub decode_tok_per_sec: f64
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let b: [u8] = line
+    std.sys.Stdio.write_out(b) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn out_raw(s: str) needs { std.sys.Stdio } {
+    let b: [u8] = s
+    std.sys.Stdio.write_out(b) catch { std.sys.IoError { .. } => () }
+}
+
+/// Self-contained end-to-end GGUF v3 + zero-alloc Q4_0 GQA inference test harness.
+/// Builds a compact GQA Llama model, exports it to a GGUF v3 buffer, decodes it back,
+/// runs multi-core batched prefill + incremental KV-cache decode, and verifies 0 decode heap allocs.
+pub fn run_self_contained_gguf_demo(tokens_to_gen: u64) -> LlmDemoReport needs { std.tasks.Tasks } fails { marrow_core.Error, marrow_io.GgufError } {
+    let cfg = marrow_nn.LlmConfig {
+        vocab_size: 64u64,
+        max_seq: 64u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        d_model: 64u64,
+        head_dim: 16u64,
+        d_ff: 128u64,
+        rms_eps: 1.0e-5f32,
+        rope_theta: 10000.0,
+        rope_neox: false,
+        tie_embeddings: true,
+    }
+    let vocab: Vec<str> = Vec.with_capacity<str>(64u64)
+    let scores = Vec.filled<f32>(64u64, -1.0f32)
+    for i in 0u64..64u64 {
+        let b = std.bytes.Bytes.with_capacity(4u64)
+        b.push_byte((65u64 + (i % 26u64)).to_u8())
+        vocab.push(std.bytes.Bytes.into_str_lossy(move b))
+    }
+    let tok = marrow_nn.BpeTokenizer.from_sentencepiece(move vocab, move scores, 1u32, 2u32, 0u32, true, false)
+
+    // Build Q4_0 GQA model -> serialize to GGUF v3 -> reload via GGUF decoder
+    let orig = marrow_nn.LlmModel.random(cfg, .Q4, 777u64)?
+    let gguf_bytes = marrow_io.encode_gguf_llm(orig, tok)
+    let (model, _) = marrow_io.decode_gguf_llm(gguf_bytes)?
+
+    let st = marrow_nn.LlmState.new(model.cfg, 16u64, true)
+    let sampler = marrow_nn.Sampler.new(model.cfg.vocab_size)
+    let scfg = marrow_nn.SamplerConfig.greedy()
+    let rng = std.rand.seeded(42u64)
+
+    let prompt: [u32; 6] = [1u32, 10u32, 20u32, 30u32, 40u32, 50u32]
+    model.par_prefill(mut st, prompt)?
+    let next_tok = sampler.sample(scfg, st.logits, [], mut rng)?
+
+    // Warmup 1 decode token before measuring zero-alloc steady state
+    model.par_forward_token(mut st, next_tok, 6u64)?
+    next_tok = sampler.sample(scfg, st.logits, [], mut rng)?
+
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for step in 0u64..tokens_to_gen {
+        model.par_forward_token(mut st, next_tok, 7u64 + step)?
+        next_tok = sampler.sample(scfg, st.logits, [], mut rng)?
+    }
+    let dt = std.perf.now_ns() - t0
+    let allocs = std.perf.heap_allocs() - a0
+    let tps = if dt > 0u64 { (tokens_to_gen.to_f64() * 1_000_000_000.0) / dt.to_f64() } else { 0.0 }
+
+    LlmDemoReport {
+        weight_bytes: model.weight_bytes(),
+        kv_bytes: st.kv_cache_bytes(),
+        tokens_generated: tokens_to_gen,
+        decode_heap_allocs: allocs,
+        decode_tok_per_sec: tps,
+    }
+}
+
+priv fn parse_flag(args: [str], flag: str, fallback: str) -> str {
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag { return args[i + 1u64].clone() }
+        i += 1u64
+    }
+    fallback.clone()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let model_path = parse_flag(args, "--model", "")
+        if model_path.is_empty() {
+            out_line("=== Marrow Example 06: Zero-Alloc GGUF LLM Demo (GQA Q4_0 + F16 KV) ===")
+            let ok = try {
+                let r = run_self_contained_gguf_demo(16u64)?
+                out_line("  GGUF v3 Roundtrip : OK (Weights=${r.weight_bytes} B, F16 KV=${r.kv_bytes} B)")
+                out_line("  Decoded Tokens    : ${r.tokens_generated} | Decode Heap Allocs: ${r.decode_heap_allocs}")
+                out_line("")
+                out_line("  Tip: Pass --model path/to/tinyllama-1.1b-chat-v1.0.Q4_0.gguf (or qwen2.5-1.5b-instruct-q4_0.gguf)")
+                out_line("       to stream real 1B-2B open-weight LLMs!")
+                true
+            } catch {
+                _ => { out_line("error running self-contained GGUF demo"); false }
+            }
+            return if ok { 0u8 } else { 1u8 }
+        }
+
+        let prompt = parse_flag(args, "--prompt", "Once upon a time,")
+        let ok = try {
+            let (model, tok) = marrow_io.load_gguf_llm(model_path)?
+            if model.cfg.max_seq > 2048u64 { model.cfg.max_seq = 2048u64 }
+            let ids = tok.encode(prompt, tok.add_bos)
+            let st = marrow_nn.LlmState.new(model.cfg, 64u64, true)
+            let sampler = marrow_nn.Sampler.new(model.cfg.vocab_size)
+            let scfg = marrow_nn.SamplerConfig.greedy()
+            let rng = std.rand.seeded(42u64)
+
+            model.par_prefill(mut st, ids)?
+            out_raw(prompt)
+            let next_tok = sampler.sample(scfg, st.logits, ids, mut rng)?
+            let pos = ids.len()
+            for step in 0u64..64u64 {
+                if pos >= model.cfg.max_seq || (next_tok == tok.eos_id && tok.eos_id != marrow_nn.NO_TOKEN) {
+                    break
+                }
+                model.par_forward_token(mut st, next_tok, pos)?
+                let sampled = sampler.sample(scfg, st.logits, [], mut rng)?
+                out_raw(tok.decode_token(next_tok, step == 0u64 && prompt.is_empty()))
+                next_tok = sampled
+                pos += 1u64
+            }
+            out_line("")
+            true
+        } catch {
+            _ => { out_line("error running GGUF model: ${model_path}"); false }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

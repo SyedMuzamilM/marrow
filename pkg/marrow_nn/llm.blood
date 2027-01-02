@@ -112,6 +112,42 @@ pub fn LlmConfig.stories_110m() -> LlmConfig {
     }
 }
 
+/// TinyLlama-1.1B-Chat-v1.0 architecture (1.10B params, GQA 32/4, Llama interleaved RoPE).
+pub fn LlmConfig.tinyllama_1_1b() -> LlmConfig {
+    LlmConfig {
+        vocab_size: 32000u64,
+        max_seq: 2048u64,
+        n_layers: 22u64,
+        n_heads: 32u64,
+        n_kv_heads: 4u64,
+        d_model: 2048u64,
+        head_dim: 64u64,
+        d_ff: 5632u64,
+        rms_eps: 1.0e-5f32,
+        rope_theta: 10000.0,
+        rope_neox: false,
+        tie_embeddings: false,
+    }
+}
+
+/// Qwen2.5-1.5B architecture (1.54B params, GQA 12/2, NeoX RoPE, 151,936 vocab).
+pub fn LlmConfig.qwen2_1_5b() -> LlmConfig {
+    LlmConfig {
+        vocab_size: 151936u64,
+        max_seq: 2048u64,
+        n_layers: 28u64,
+        n_heads: 12u64,
+        n_kv_heads: 2u64,
+        d_model: 1536u64,
+        head_dim: 128u64,
+        d_ff: 8960u64,
+        rms_eps: 1.0e-6f32,
+        rope_theta: 1000000.0,
+        rope_neox: true,
+        tie_embeddings: true,
+    }
+}
+
 /// Unified weight matrix `[rows, cols]` supporting FP32, F16, Q8_0, and Q4_0 storage.
 pub enum WeightMatrix {
     Fp32 { rows: u64, cols: u64, data: Vec<f32> },

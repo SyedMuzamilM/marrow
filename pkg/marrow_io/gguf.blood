@@ -34,6 +34,9 @@ pub const GGML_TYPE_F32: u32 = 0u32
 pub const GGML_TYPE_F16: u32 = 1u32
 pub const GGML_TYPE_Q4_0: u32 = 2u32
 pub const GGML_TYPE_Q8_0: u32 = 8u32
+pub const GGML_TYPE_Q4_K: u32 = 12u32
+pub const GGML_TYPE_Q6_K: u32 = 14u32
+pub const GGML_TYPE_BF16: u32 = 30u32
 
 @derive(std.Eq, std.Hash, std.Show)
 pub enum GgufError {
@@ -252,9 +255,19 @@ pub fn parse_gguf_header(data: [u8]) -> GgufHeader fails { GgufError } {
                     scores.push(g_read_f32_le(data, mut off)?)
                 }
             } else if key == "tokenizer.ggml.merges" && elem_type == GGUF_TYPE_STRING {
-                merges = Vec.with_capacity<str>(count)
-                for _j in 0u64..count {
-                    merges.push(g_read_str(data, mut off)?)
+                let is_sp = match str_kv.lookup_str("tokenizer.ggml.model") {
+                    .Some { value } => value == "llama",
+                    .None => false,
+                }
+                if is_sp {
+                    for _j in 0u64..count {
+                        g_skip_value(data, mut off, elem_type)?
+                    }
+                } else {
+                    merges = Vec.with_capacity<str>(count)
+                    for _j in 0u64..count {
+                        merges.push(g_read_str(data, mut off)?)
+                    }
                 }
             } else {
                 for _j in 0u64..count {
@@ -496,7 +509,155 @@ priv fn load_weight_matrix(
         }
     }
 
+    if info.ggml_type == GGML_TYPE_BF16 {
+        let byte_len = n * 2u64
+        if base + byte_len > data.len() { fail GgufError.Truncated }
+        let bits: Vec<u16> = Vec.with_capacity<u16>(n)
+        let off = base
+        for _i in 0u64..n {
+            let bf = g_read_u16_le(data, mut off)?
+            let fv = std.f32.from_bits(bf.to_u32() << 16u32)
+            bits.push(marrow_quant.f32_to_f16_bits(fv))
+        }
+        return marrow_nn.WeightMatrix.F16 {
+            rows: rows,
+            cols: cols,
+            tensor: marrow_quant.F16Tensor { shape: shape, bits: move bits },
+        }
+    }
+
+    // GGML Q6_K (256-element superblocks, 210 bytes/block) -> transcoded losslessly to Marrow Q8_0
+    // so it runs on SIMD u8x32.usdot GEMV with 1 byte/weight and full 6-bit precision!
+    if info.ggml_type == GGML_TYPE_Q6_K {
+        if (n % 256u64) != 0u64 {
+            fail GgufError.ShapeMismatch { name: name.clone(), expected_rows: expected_rows, expected_cols: expected_cols }
+        }
+        let n_super = n / 256u64
+        let byte_len = n_super * 210u64
+        if base + byte_len > data.len() { fail GgufError.Truncated }
+        let scales: Vec<f32> = Vec.with_capacity<f32>(n / 32u64)
+        let quants: Vec<i8> = Vec.with_capacity<i8>(n)
+        let tmp = Vec.filled<f32>(256u64, 0.0f32)
+        let off = base
+        for _sb in 0u64..n_super {
+            let ql_base = off
+            let qh_base = off + 128u64
+            let sc_base = off + 192u64
+            let d_off = off + 208u64
+            let d = marrow_quant.f16_bits_to_f32(g_read_u16_le(data, mut d_off)?)
+            for half in 0u64..2u64 {
+                let y_off = half * 128u64
+                let ql_o = ql_base + half * 64u64
+                let qh_o = qh_base + half * 32u64
+                let sc_o = sc_base + half * 8u64
+                for l in 0u64..32u64 {
+                    let is_idx = l / 16u64
+                    let ql0 = data[ql_o + l]
+                    let ql1 = data[ql_o + l + 32u64]
+                    let qh = data[qh_o + l]
+                    let q1 = ((ql0 & 0x0Fu8).to_i32() | (((qh & 3u8).to_i32()) << 4i32)) - 32i32
+                    let q2 = ((ql1 & 0x0Fu8).to_i32() | ((((qh >> 2u8) & 3u8).to_i32()) << 4i32)) - 32i32
+                    let q3 = (((ql0 >> 4u8) & 0x0Fu8).to_i32() | ((((qh >> 4u8) & 3u8).to_i32()) << 4i32)) - 32i32
+                    let q4 = (((ql1 >> 4u8) & 0x0Fu8).to_i32() | ((((qh >> 6u8) & 3u8).to_i32()) << 4i32)) - 32i32
+                    let s0 = u8_to_signed_i8(data[sc_o + is_idx]).to_i32().to_f64().to_f32()
+                    let s2 = u8_to_signed_i8(data[sc_o + is_idx + 2u64]).to_i32().to_f64().to_f32()
+                    let s4 = u8_to_signed_i8(data[sc_o + is_idx + 4u64]).to_i32().to_f64().to_f32()
+                    let s6 = u8_to_signed_i8(data[sc_o + is_idx + 6u64]).to_i32().to_f64().to_f32()
+                    tmp[y_off + l] = d * s0 * q1.to_f64().to_f32()
+                    tmp[y_off + l + 32u64] = d * s2 * q2.to_f64().to_f32()
+                    tmp[y_off + l + 64u64] = d * s4 * q3.to_f64().to_f32()
+                    tmp[y_off + l + 96u64] = d * s6 * q4.to_f64().to_f32()
+                }
+            }
+            append_256_as_q8(tmp, mut scales, mut quants)
+            off += 210u64
+        }
+        return marrow_nn.WeightMatrix.Q8 {
+            rows: rows,
+            cols: cols,
+            tensor: marrow_quant.Q8Tensor { shape: shape, scales: move scales, quants: move quants },
+        }
+    }
+
+    // GGML Q4_K (256-element superblocks, 144 bytes/block) -> transcoded to Marrow Q8_0
+    // preserving Q4_K's asymmetric per-subblock min/scale precision at SIMD Q8_0 speed!
+    if info.ggml_type == GGML_TYPE_Q4_K {
+        if (n % 256u64) != 0u64 {
+            fail GgufError.ShapeMismatch { name: name.clone(), expected_rows: expected_rows, expected_cols: expected_cols }
+        }
+        let n_super = n / 256u64
+        let byte_len = n_super * 144u64
+        if base + byte_len > data.len() { fail GgufError.Truncated }
+        let scales: Vec<f32> = Vec.with_capacity<f32>(n / 32u64)
+        let quants: Vec<i8> = Vec.with_capacity<i8>(n)
+        let tmp = Vec.filled<f32>(256u64, 0.0f32)
+        let off = base
+        for _sb in 0u64..n_super {
+            let d_off = off
+            let d = marrow_quant.f16_bits_to_f32(g_read_u16_le(data, mut d_off)?)
+            let dmin = marrow_quant.f16_bits_to_f32(g_read_u16_le(data, mut d_off)?)
+            let sc_base = off + 4u64
+            let qs_base = off + 16u64
+            for chunk in 0u64..4u64 {
+                let j0 = chunk * 2u64
+                let j1 = j0 + 1u64
+                let (sc0, m0) = unpack_k4_scale_min(data, sc_base, j0)
+                let (sc1, m1) = unpack_k4_scale_min(data, sc_base, j1)
+                let d1 = d * sc0.to_f64().to_f32()
+                let min1 = dmin * m0.to_f64().to_f32()
+                let d2 = d * sc1.to_f64().to_f32()
+                let min2 = dmin * m1.to_f64().to_f32()
+                let q_o = qs_base + chunk * 32u64
+                let y_o = chunk * 64u64
+                for l in 0u64..32u64 {
+                    let qb = data[q_o + l]
+                    tmp[y_o + l] = d1 * (qb & 0x0Fu8).to_u64().to_f64().to_f32() - min1
+                    tmp[y_o + 32u64 + l] = d2 * ((qb >> 4u8) & 0x0Fu8).to_u64().to_f64().to_f32() - min2
+                }
+            }
+            append_256_as_q8(tmp, mut scales, mut quants)
+            off += 144u64
+        }
+        return marrow_nn.WeightMatrix.Q8 {
+            rows: rows,
+            cols: cols,
+            tensor: marrow_quant.Q8Tensor { shape: shape, scales: move scales, quants: move quants },
+        }
+    }
+
     fail GgufError.UnsupportedTensorType { name: name.clone(), ggml_type: info.ggml_type }
+}
+
+priv fn unpack_k4_scale_min(data: [u8], sc_base: u64, j: u64) -> (u32, u32) {
+    if j < 4u64 {
+        let sc = (data[sc_base + j] & 63u8).to_u32()
+        let m = (data[sc_base + j + 4u64] & 63u8).to_u32()
+        (sc, m)
+    } else {
+        let sc = ((data[sc_base + j + 4u64] & 0x0Fu8).to_u32())
+            | (((data[sc_base + j - 4u64] >> 6u8).to_u32()) << 4u32)
+        let m = (((data[sc_base + j + 4u64] >> 4u8) & 0x0Fu8).to_u32())
+            | (((data[sc_base + j] >> 6u8).to_u32()) << 4u32)
+        (sc, m)
+    }
+}
+
+priv fn append_256_as_q8(src: [f32], mut scales: Vec<f32>, mut quants: Vec<i8>) {
+    for bk in 0u64..8u64 {
+        let off = bk * 32u64
+        let amax = 0.0f32
+        for j in 0u64..32u64 {
+            let a = std.f32.abs(src[off + j])
+            if a > amax { amax = a }
+        }
+        let sc = if amax > 0.0f32 { amax / 127.0f32 } else { 0.0f32 }
+        let inv = if sc > 0.0f32 { 127.0f32 / amax } else { 0.0f32 }
+        scales.push(sc)
+        for j in 0u64..32u64 {
+            let qv = std.f32.clamp(std.f32.round(src[off + j] * inv), -127.0f32, 127.0f32).to_i32()
+            quants.push(qv.to_i8())
+        }
+    }
 }
 
 /// Build a `BpeTokenizer` from parsed GGUF metadata.
@@ -505,13 +666,14 @@ priv fn build_tokenizer_from_meta(meta: GgufMetadata) -> marrow_nn.BpeTokenizer 
         .Some { value } => value,
         .None => "llama",
     }
-    let bos_id = get_u64_or(meta, "tokenizer.ggml.bos_token_id", 1u64).to_u32()
+    let use_gpt2 = model_kind == "gpt2" || (model_kind != "llama" && meta.merges.len() > 0u64)
+    let bos_id = get_u64_or(meta, "tokenizer.ggml.bos_token_id", if use_gpt2 { marrow_nn.NO_TOKEN.to_u64() } else { 1u64 }).to_u32()
     let eos_id = get_u64_or(meta, "tokenizer.ggml.eos_token_id", 2u64).to_u32()
     let unk_id = get_u64_or(meta, "tokenizer.ggml.unknown_token_id", 0u64).to_u32()
-    let add_bos = get_bool_or(meta, "tokenizer.ggml.add_bos_token", true)
-    let add_sp = get_bool_or(meta, "tokenizer.ggml.add_space_prefix", true)
+    let add_bos = get_bool_or(meta, "tokenizer.ggml.add_bos_token", !use_gpt2)
+    let add_sp = get_bool_or(meta, "tokenizer.ggml.add_space_prefix", !use_gpt2)
     let toks = meta.tokens.clone()
-    if model_kind == "gpt2" || meta.merges.len() > 0u64 {
+    if use_gpt2 {
         let mrgs = meta.merges.clone()
         marrow_nn.BpeTokenizer.from_gpt2(
             move toks,
